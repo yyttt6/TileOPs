@@ -16,8 +16,10 @@ import abc
 import ast
 import copy
 import enum
+import functools
 import inspect
 import itertools
+import os
 import string
 import threading
 from collections.abc import Mapping
@@ -959,6 +961,20 @@ def _observer_source(sig: Signature) -> str:
     names = [f"_i{i}" for i in range(len(sig.inputs))]
     lines = ["def observe(op, inputs, writes, execution, direct):"]
     lines.append("    grad = direct and _grad_enabled()")
+    if (
+        _MHC_NATIVE_OBSERVER and sig.name in ("MHCPreFwdOp", "MHCPostFwdOp")
+        and len(names) == 3 and not sig.ctor_tensors
+        and all(not t.cpu and t.optional is False for t in sig.inputs.values())
+    ):
+        lines.append("    if direct and not writes and not execution:")
+        lines.append(f"        keys = _mhc_input_keys()(inputs, _Tensor, grad, {VECTOR_ACCESS_BYTES})")
+        lines.append("        if keys is not None:")
+        parts = ["*keys"]
+        for index, param in enumerate(sig.params):
+            lines.append(f"            t = getattr(op, {param!r}, None)")
+            lines.append(f"            _p{index} = (type(t), t) if type(t) in _SCALARS else _snapshot(t)")
+            parts.append(f"_p{index}")
+        lines.append(f"            return ({', '.join(parts)},)" if sig.params else "            return keys")
     if names:
         lines.append(f"    {', '.join(names)}{',' if len(names) == 1 else ''} = inputs")
     dispatching = "{t}.is_meta or {t}.is_conj() or {t}.is_neg() or (grad and {t}.requires_grad)"
@@ -977,6 +993,17 @@ def _observer_source(sig: Signature) -> str:
         )
         lines.append("    else:")
         lines.append("        return None")
+    placing = [n for n, t in zip(names, sig.inputs.values(), strict=True) if not t.cpu]
+    unplaced = " and ".join(f"{n} is None" for n in placing) or "True"
+    if placing and not sig.ctor_tensors:
+        # A placed call without writes or execution args has a fixed key layout.
+        lines.append(f"    if not writes and not execution and not ({unplaced}):")
+        parts = [f"_k{n}" for n in names]
+        for index, param in enumerate(sig.params):
+            lines.append(f"        t = getattr(op, {param!r}, None)")
+            lines.append(f"        _p{index} = (type(t), t) if type(t) in _SCALARS else _snapshot(t)")
+            parts.append(f"_p{index}")
+        lines.append(f"        return ({', '.join(parts)},)")
     lines.append(f"    key = [{''.join(f'_k{n}, ' for n in names)}]")
     lines.append("    for t in writes.values():")
     lines.append(
@@ -1007,8 +1034,6 @@ def _observer_source(sig: Signature) -> str:
     lines.append("        except TypeError:")
     lines.append("            return None")
     lines.append("        key.append(arguments)")
-    placing = [n for n, t in zip(names, sig.inputs.values(), strict=True) if not t.cpu]
-    unplaced = " and ".join(f"{n} is None" for n in placing) or "True"
     lines.append(f"    if {unplaced}:")
     lines.append("        key.append(_now_device())")
     lines.append("    return tuple(key)")
@@ -1051,7 +1076,8 @@ class _SignaturePlan:
             "observe",
             _observer_source(sig),
             f"{sig.name} observer",
-            {"_SCALARS": _SCALARS, "_snapshot": _snapshot, "_now_device": _now_device},
+            {"_SCALARS": _SCALARS, "_snapshot": _snapshot, "_now_device": _now_device,
+             "_mhc_input_keys": _mhc_input_keys},
         )
         self.constructions, self.checks, self.shapes, self.effects, self.roofs = {}, {}, {}, {}, {}
         # The `validate_inputs` check of each call point's packed offsets; a point with none
@@ -1240,6 +1266,38 @@ class _SignaturePlan:
         return fn
 
 
+_MHC_NATIVE_RESULT_CHECK = os.getenv("TILEOPS_MHC_NATIVE_RESULT_CHECK") == "1"
+_MHC_NATIVE_OBSERVER = os.getenv("TILEOPS_MHC_NATIVE_OBSERVER") == "1"
+_MHC_BOUND_EAGER = os.getenv("TILEOPS_MHC_BOUND_EAGER") == "1"
+_MHC_NATIVE_STORAGE_CHECK = os.getenv("TILEOPS_MHC_NATIVE_STORAGE_CHECK") == "1"
+_MHC_POST_NATIVE_STORAGE_CHECK = os.getenv("TILEOPS_MHC_POST_NATIVE_STORAGE_CHECK") == "1"
+
+
+@functools.cache
+def _mhc_native_checks():
+    from pathlib import Path
+
+    from torch.utils.cpp_extension import load
+
+    module = load(
+        name="tileops_mhc_storage_check",
+        sources=[str(Path(__file__).with_name("_mhc_storage_check.cpp"))],
+        extra_cflags=["-O2", "-g0"],
+        with_cuda=False,
+    )
+    return module
+
+
+@functools.cache
+def _mhc_storage_checker():
+    return _mhc_native_checks().independent_storage
+
+
+@functools.cache
+def _mhc_input_keys():
+    return _mhc_native_checks().input_keys
+
+
 class ResultCheck:
     """What one checked call's implementation must return, settled once from the call.
 
@@ -1252,7 +1310,7 @@ class ResultCheck:
     # What one output slot must hold.
     _ABSENT, _OUT, _ALIAS, _FRESH = 0, 1, 2, 3
 
-    __slots__ = ("name", "slots", "multiple", "device", "held", "single")
+    __slots__ = ("name", "slots", "multiple", "device", "held", "single", "fresh_tuple", "native_check")
 
     def __init__(self, sig: Signature, call: SignatureCall):
         """Settle the slots of *sig*'s outputs at the effect branch *call* took."""
@@ -1279,6 +1337,21 @@ class ResultCheck:
         # `(name, shape, dtype, contiguous)`.
         fresh = len(slots) == 1 and slots[0][1] == self._FRESH and not self.held
         self.single = (slots[0][0], *slots[0][3:]) if fresh else None
+        self.fresh_tuple = (
+            tuple(slot[3:] for slot in slots)
+            if self.multiple and not self.held and all(slot[1] == self._FRESH for slot in slots)
+            else ()
+        )
+
+        self.native_check = None
+        if _MHC_NATIVE_RESULT_CHECK and self.device is not None and self.device.type == "npu":
+            specs = ()
+            if self.name == "MHCPreFwdOp" and self.fresh_tuple:
+                specs = self.fresh_tuple
+            elif self.name == "MHCPostFwdOp" and self.single is not None:
+                specs = (self.single[1:],)
+            if specs and not torch.compiler.is_compiling():
+                self.native_check = _mhc_native_checks().bind_result_checker(specs, self.device, torch.Tensor)
 
     def __call__(self, result, inputs: tuple, writes: dict, op) -> None:
         """Check *result*, what the implementation returned for *inputs* in signature order
@@ -1291,6 +1364,10 @@ class ResultCheck:
             CheckError: A slot holds anything other than what the call predicts for it.
             RuntimeError: A fresh output aliases an input or another output.
         """
+        if self.native_check is not None and not writes and not torch.compiler.is_compiling():
+            outputs = result if self.multiple else (result,)
+            if type(outputs) is tuple and self.native_check(inputs, outputs):
+                return
         single = self.single
         if single is not None and not writes and type(result) is torch.Tensor:
             slot, shape, dtype, contiguous = single
@@ -1299,12 +1376,72 @@ class ResultCheck:
                 and result.dtype is dtype
                 and (self.device is None or result.device == self.device)
                 and (not contiguous or result.is_contiguous())
-                and self._apart(slot, result, inputs)
             ):
-                return
+                if _MHC_POST_NATIVE_STORAGE_CHECK and self.name == "MHCPostFwdOp":
+                    if not torch.compiler.is_compiling() and _mhc_storage_checker()(
+                        inputs, (result,), torch.Tensor
+                    ):
+                        return
+                elif self._apart(slot, result, inputs):
+                    return
+        if (
+            self.fresh_tuple and not writes and type(result) is tuple
+            and len(result) == len(self.fresh_tuple) and self._check_fresh_tuple(result, inputs)
+        ):
+            return
         self._check(result, inputs, writes, op)
         held = tuple(getattr(op, name, None) for name in self.held)
         _check_no_alias(self.name, self._fresh(result), (*inputs, *writes.values(), *held))
+
+    def _check_fresh_tuple(self, result: tuple, inputs: tuple) -> bool:
+        """Validate an ordinary eager tuple in one pass over distinct storages.
+
+        Fall back to the general checker for special tensors or any failed check,
+        so it still reports the original error and handles empty aliases.
+        """
+        if torch.compiler.is_compiling():
+            return False
+        if _MHC_NATIVE_STORAGE_CHECK and self.name == "MHCPreFwdOp":
+            for tensor, (shape, dtype, contiguous) in zip(result, self.fresh_tuple, strict=True):
+                if (
+                    type(tensor) is not torch.Tensor
+                    or tensor.shape != shape
+                    or tensor.dtype is not dtype
+                    or (self.device is not None and tensor.device != self.device)
+                    or (contiguous and not tensor.is_contiguous())
+                ):
+                    return False
+            return _mhc_storage_checker()(inputs, result, torch.Tensor)
+        extents = []
+        for tensor in inputs:
+            if tensor is None:
+                continue
+            if type(tensor) is not torch.Tensor or tensor.layout is not torch.strided:
+                return False
+            extent = _extent(tensor)
+            if extent is None or not extent[1] or extent[2] <= extent[1]:
+                return False
+            extents.append(extent)
+        device = self.device
+        for tensor, (shape, dtype, contiguous) in zip(result, self.fresh_tuple, strict=True):
+            if (
+                type(tensor) is not torch.Tensor
+                or tensor.layout is not torch.strided
+                or tensor.shape != shape
+                or tensor.dtype is not dtype
+                or (device is not None and tensor.device != device)
+                or (contiguous and not tensor.is_contiguous())
+            ):
+                return False
+            extent = _extent(tensor)
+            if extent is None or not extent[1] or extent[2] <= extent[1]:
+                return False
+            owner, start, end = extent
+            for other_device, other_start, other_end in extents:
+                if owner == other_device and start < other_end and other_start < end:
+                    return False
+            extents.append(extent)
+        return True
 
     def _apart(self, slot: str, result: torch.Tensor, inputs: tuple) -> bool:
         """Whether the storage check of *result*, the one fresh output, is settled: True once
@@ -1667,6 +1804,15 @@ class _CompileBoundary:
         )
         if key is not None:
             plan = op._plans.get(key)
+            if (
+                _MHC_BOUND_EAGER and plan is not None and not writes and not execution
+                and self.plan.sig.name in ("MHCPreFwdOp", "MHCPostFwdOp")
+                and not plan.effect[0] and not self.branches[plan.effect][4]
+            ):
+                with torch._C._AutoDispatchBelowADInplaceOrView():
+                    result = op._try_bound_eager(plan, inputs)
+                if result is not None:
+                    return result
             effect = plan.effect if plan is not None else self._effect(op, inputs, writes)
             written = effect[0]
             mutated = self.branches[effect][4]

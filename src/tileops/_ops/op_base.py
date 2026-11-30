@@ -777,6 +777,21 @@ class Op(ABC):
             request.resolved = (entries, entry)
         return entry
 
+    def _cached_single_kernel(self, interface: str) -> object | None:
+        """Reuse the first request in a checked plan for a single-kernel forward."""
+        calls = _OPEN_CALLS.__dict__.get("stack")
+        frame = calls[-1] if calls else None
+        if frame is None or frame.op is not self or frame.plan is None or frame.request_index:
+            return None
+        requests = frame.plan.requests
+        if len(requests) != 1 or requests[0].interface != interface:
+            return None
+        resolved = requests[0].resolved
+        if resolved is None or resolved[0] is not self._entries_by_call:
+            return None
+        frame.request_index = 1
+        return resolved[1]
+
     def call_spec(self, interface: str, call: Callable[[], CallSpec]) -> CallSpec:
         """The call spec *call* builds for a request of *interface*, held by the call's plan as
         :meth:`kernel_for` holds it.
@@ -1000,6 +1015,30 @@ class Op(ABC):
                 plans.pop(next(iter(plans), None), None)
             plans[key] = plan
         return plan
+
+    def _try_bound_eager(self, plan: _Plan, inputs: tuple) -> object | None:
+        """Run an opt-in leaf kernel from a warm plain-eager plan."""
+        if (
+            plan.empty or plan.copied or plan.offsets is not None or not plan.positional
+            or self._target_builder is not None or _OPEN_CALLS.__dict__.get("stack")
+            or len(plan.requests) != 1
+        ):
+            return None
+        request = plan.requests[0]
+        runner = type(self).__dict__.get("_bound_eager_runner")
+        if runner is None or request.resolved is None:
+            return None
+        entries, kernel = request.resolved
+        if (
+            entries is not self._entries_by_call
+            or not type(kernel).__dict__.get("_bound_eager_leaf", False)
+            or kernel._fused is None
+        ):
+            return None
+        result = runner(self, kernel, inputs)
+        plan.result_check(result, inputs, {}, self)
+        self._commit(plan, inputs, (), ())
+        return result
 
     def _execute(
         self,
