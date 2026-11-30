@@ -28,43 +28,82 @@ _CONFIGURATIONS = (
     (4, 8192, 64, 2, 64, 256, 8, 32, 0.125),
 )
 
+# Dispatch matches the model profile only: `batch`, `c_seq_len` and `chunk_num` are
+# runtime sizes, so every packed length over one profile shares a binary. Each row is
+# (batch, c_seq_len, heads, heads_kv, dim, chunk_num, selected_blocks, block_size, scale),
+# so the profile keeps indices 2, 3, 4, 6, 7 and 8, deduplicated in order.
+_PROFILES = tuple(
+    dict.fromkeys(
+        (row[2], row[3], row[4], row[6], row[7], row[8]) for row in _CONFIGURATIONS
+    )
+)
+
+# Compressed chunks one binary can rank. Buffers are sized to this capacity, so a
+# shorter compressed history costs a larger footprint but never a recompilation.
+chunk_capacity = 256
+
+# Packed tokens one binary can rank. The step count is a lexical constant derived
+# from this capacity (see the builder), so calls pick the smallest bucket that holds
+# them; a call at a bucket boundary costs no empty steps at all.
+_TOKEN_BUCKETS = (512, 1024, 2048, 4096, 8192, 16384, 32768)
+
+
+def token_bucket(tokens: int) -> int:
+    """The smallest compiled capacity that holds *tokens* packed tokens."""
+    for bucket in _TOKEN_BUCKETS:
+        if tokens <= bucket:
+            return bucket
+    raise ValueError(f"at most {_TOKEN_BUCKETS[-1]} packed tokens per call, got {tokens}")
+
 
 def _make_nsa_topk_varlen_kernel(
     batch: int,
-    tokens: int,
+    token_capacity: int,
     heads: int,
     heads_kv: int,
     dim: int,
-    chunk_num: int,
     selected_blocks: int,
     block_size: int,
     scale: float,
     dtype: str,
     num_blocks: int,
 ):
-    """Pair queries within a request; each AIV ranks one complete importance row."""
+    """Pair queries within a request; each AIV ranks one complete importance row.
+
+    Only the model profile and the chunk capacity are compile-time: the packed
+    length, the request count and the compressed history length are dynamic.
+    """
+    assert batch > 0 and token_capacity > 0
     assert (
-        batch,
-        tokens,
         heads,
         heads_kv,
         dim,
-        chunk_num,
         selected_blocks,
         block_size,
         scale,
-    ) in _CONFIGURATIONS, "Ascend NSA TopK supports the five declared workload configurations"
+    ) in _PROFILES, "Ascend NSA TopK supports the five declared model profiles"
     assert dtype in ("float16", "bfloat16")
     assert num_blocks > 0
     group = heads // heads_kv
-    chunk_pad = max(64, 1 << (chunk_num - 1).bit_length())
+    chunk_pad = chunk_capacity
+    tokens = T.dynamic("tokens")
+    chunk_num = T.dynamic("chunk_num")
     # Compact request-local pairs keep both vectors busy without assigning one
     # permanently inactive parity of token tasks to half of the physical grid.
     # The bound adds at most batch // 2 empty tasks when all lengths are even.
     pair_bound = (tokens + batch) // 2
     tasks = pair_bound * heads_kv
-    grid = min(num_blocks, tasks)
-    steps = (tasks + grid - 1) // grid
+    # The step count and the grid must be lexical constants: with a symbolic
+    # bound, InsertSync cannot prove the two AIVs touch disjoint regions and
+    # rejects the kernel (`uncovered AIV1.V -> AIV0.V dependency`). A capacity
+    # bound keeps one binary per profile at the cost of empty tail steps, which
+    # the `task < tasks` guard already skips.
+    # The step count and the grid must be lexical constants: with a symbolic bound,
+    # InsertSync cannot prove the two AIVs touch disjoint regions and rejects the
+    # kernel (`uncovered AIV1.V -> AIV0.V dependency`). The capacity bound costs only
+    # the empty tail steps of the chosen bucket, which `task < tasks` skips.
+    grid = num_blocks
+    steps = (((token_capacity + batch) // 2) * heads_kv + grid - 1) // grid
 
     def make_compute(width):
         @T.macro
@@ -304,14 +343,15 @@ def _make_nsa_topk_varlen_kernel(
             # Pair compaction gives token = 2 * pair - odd_prefix, with
             # 0 <= odd_prefix <= batch - 1. Keep that explicit bound at the
             # GM access so scheduling can prove successive tasks disjoint.
-            with T.SimtVF(threads=128):
-                for rank in T.Parallel(selected_blocks):
-                    if token + sid < end:
-                        block_indices[
-                            2 * pair - T.min(batch - 1, T.max(2 * pair - token, 0)) + sid,
-                            kv_head,
-                            rank,
-                        ] = selected[rank]
+            if token + sid < end:
+                T.copy(
+                    selected,
+                    block_indices[
+                        2 * pair - T.min(batch - 1, T.max(2 * pair - token, 0)) + sid,
+                        kv_head,
+                        0:selected_blocks,
+                    ],
+                )
 
         return compute
 
@@ -503,25 +543,24 @@ def _make_nsa_topk_varlen_kernel(
 @functools.lru_cache(maxsize=64)
 def _compile_nsa_topk_varlen_kernel(
     batch: int,
-    tokens: int,
+    token_capacity: int,
     heads: int,
     heads_kv: int,
     dim: int,
-    chunk_num: int,
     selected_blocks: int,
     block_size: int,
     scale: float,
     dtype: str,
     num_blocks: int,
 ):
+    """One binary per (model profile, request count, token bucket)."""
     return tilelang.compile(
         _make_nsa_topk_varlen_kernel(
             batch,
-            tokens,
+            token_capacity,
             heads,
             heads_kv,
             dim,
-            chunk_num,
             selected_blocks,
             block_size,
             scale,
@@ -541,22 +580,28 @@ class AscendNSATopKVarlenKernel(Kernel, NSATopKFwdInterface):
 
     @classmethod
     def refusal(cls, call: NSACall) -> str | None:
-        configuration = (
-            call.batch,
-            call.c_seq_len,
+        profile = (
             call.heads,
             call.heads_kv,
             call.dim,
-            call.chunk_num,
             call.selected_blocks,
             call.block_size,
             call.scale,
         )
-        if configuration not in _CONFIGURATIONS or call.dtype not in (
-            torch.float16,
-            torch.bfloat16,
-        ):
-            return "requires one of the ten declared NSATopKVarlenFwdOp manifest calls"
+        if profile not in _PROFILES or call.dtype not in (torch.float16, torch.bfloat16):
+            return "requires one of the five declared NSATopKVarlenFwdOp model profiles"
+        if call.batch <= 0 or call.c_seq_len <= 0 or call.chunk_num <= 0:
+            return "requires positive batch, packed length and compressed chunk count"
+        if call.c_seq_len > _TOKEN_BUCKETS[-1]:
+            return (
+                f"requires at most {_TOKEN_BUCKETS[-1]} packed tokens per call; "
+                f"this call has {call.c_seq_len}"
+            )
+        if call.chunk_num > chunk_capacity:
+            return (
+                f"requires at most {chunk_capacity} compressed chunks; "
+                f"this call has {call.chunk_num}"
+            )
         return super().refusal(call)
 
     def __init__(self, call: NSACall) -> None:
@@ -568,11 +613,10 @@ class AscendNSATopKVarlenKernel(Kernel, NSATopKFwdInterface):
         self.dtype = call.dtype
         self._compiled = _compile_nsa_topk_varlen_kernel(
             call.batch,
-            call.c_seq_len,
+            token_bucket(call.c_seq_len),
             call.heads,
             call.heads_kv,
             call.dim,
-            call.chunk_num,
             call.selected_blocks,
             call.block_size,
             call.scale,
@@ -588,12 +632,22 @@ class AscendNSATopKVarlenKernel(Kernel, NSATopKFwdInterface):
         chunk_offsets: torch.Tensor,
         token_indices: torch.Tensor,
     ) -> torch.Tensor:
+        tokens = q.shape[0]
+        if tokens > token_bucket(self.call.c_seq_len):
+            raise ValueError(
+                f"NSATopKVarlenFwdOp: this binary ranks up to "
+                f"{token_bucket(self.call.c_seq_len)} packed tokens, q has {tokens}"
+            )
+        chunk_num = k_cmp.shape[0]
+        # `batch` sizes the request-boundary tensors *and* the compiled binary, so it
+        # stays pinned to the call; only the packed lengths are free.
+        batch = self.call.batch
         expected = (
-            ("q", q, (self.call.c_seq_len, self.call.heads, self.call.dim), self.dtype),
-            ("k_cmp", k_cmp, (self.call.chunk_num, self.call.heads_kv, self.call.dim), self.dtype),
-            ("offsets", offsets, (self.call.batch + 1,), torch.int32),
-            ("chunk_offsets", chunk_offsets, (self.call.batch + 1,), torch.int32),
-            ("token_indices", token_indices, (self.call.c_seq_len, 2), torch.int32),
+            ("q", q, (tokens, self.call.heads, self.call.dim), self.dtype),
+            ("k_cmp", k_cmp, (chunk_num, self.call.heads_kv, self.call.dim), self.dtype),
+            ("offsets", offsets, (batch + 1,), torch.int32),
+            ("chunk_offsets", chunk_offsets, (batch + 1,), torch.int32),
+            ("token_indices", token_indices, (tokens, 2), torch.int32),
         )
         check_inputs(self, expected)
         normalized = tuple(tensor.contiguous() for _, tensor, _shape, _dtype in expected)
