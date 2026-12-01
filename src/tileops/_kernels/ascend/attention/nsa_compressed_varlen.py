@@ -28,26 +28,32 @@ _CONFIGURATIONS = (
     (2, 1024, 33, 32, 2, 128, 128, 32, 0.08838834764831845, torch.bfloat16),
 )
 
+# What actually has to match for dispatch: the model profile, not the packed
+# length. `batch`, `c_seq_len` and `chunk_num` reach the kernel as runtime sizes,
+# so any request mix over this profile reuses the same compiled binary.
+_PROFILES = (
+    (32, 2, 128, 128, 32, 0.08838834764831845, torch.float16),
+    (32, 2, 128, 128, 32, 0.08838834764831845, torch.bfloat16),
+)
+
 
 def _make_nsa_compressed_varlen_kernel(
-    batch: int,
-    tokens: int,
     heads: int,
     heads_kv: int,
     dim_k: int,
     dim_v: int,
-    chunk_num: int,
     block_size: int,
     scale: float,
     dtype: str,
     num_blocks: int,
 ):
-    """Build one persistent token/head-tile program, retaining full GM addresses.
+    """Build one persistent token/head-tile program over *dynamic* packed lengths.
 
-    The runtime closed-chunk count can exceed one tile even at a manifest shape:
-    request boundaries are inputs, not constants of a compiled specialization.
+    Only the model constants are compile-time here: ``tokens``, ``batch`` and
+    ``chunk_num`` are dynamic, so a single binary serves every request mix.  The
+    grid and the step count are runtime values, and the per-task guard keeps the
+    tail empty rather than specialized.
     """
-    assert batch > 0 and tokens > 0 and chunk_num > 0
     assert heads_kv > 0 and heads % heads_kv == 0
     assert heads // heads_kv % 16 == 0
     assert dim_k in (64, 128) and dim_v in (64, 128)
@@ -59,9 +65,12 @@ def _make_nsa_compressed_varlen_kernel(
     softmax_tile = 64
     head_groups = heads // heads_kv // head_tile
     token_tasks = heads_kv * head_groups
+    tokens = T.dynamic("tokens")
+    batch = T.dynamic("batch")
+    chunk_num = T.dynamic("chunk_num")
     tasks = tokens * token_tasks
-    grid = min(num_blocks, tasks)
-    steps = (tasks + grid - 1) // grid
+    grid = T.min(num_blocks, tasks)
+    steps = T.ceildiv(tasks, grid)
     normalize_rows = normalize_cast_rows(vector_rows, dim_v, dtype)
 
     @T.macro
@@ -400,27 +409,22 @@ def _make_nsa_compressed_varlen_kernel(
 
 @functools.lru_cache(maxsize=64)
 def _compile_nsa_compressed_varlen_kernel(
-    batch: int,
-    tokens: int,
     heads: int,
     heads_kv: int,
     dim_k: int,
     dim_v: int,
-    chunk_num: int,
     block_size: int,
     scale: float,
     dtype: str,
     num_blocks: int,
 ):
+    """One binary per model profile; packed lengths stay runtime."""
     return tilelang.compile(
         _make_nsa_compressed_varlen_kernel(
-            batch,
-            tokens,
             heads,
             heads_kv,
             dim_k,
             dim_v,
-            chunk_num,
             block_size,
             scale,
             dtype,
@@ -444,10 +448,7 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
 
     @classmethod
     def refusal(cls, call: NSACall) -> str | None:
-        configuration = (
-            call.batch,
-            call.c_seq_len,
-            call.chunk_num,
+        profile = (
             call.heads,
             call.heads_kv,
             call.dim,
@@ -456,8 +457,13 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
             call.scale,
             call.dtype,
         )
-        if configuration not in _CONFIGURATIONS:
-            return "requires one of the three NSACompressedVarlenFwdOp manifest configurations"
+        if profile not in _PROFILES:
+            return (
+                "requires an NSACompressedVarlenFwdOp model profile "
+                "(heads, heads_kv, dim, dim_v, block_size, scale, dtype)"
+            )
+        if call.batch <= 0 or call.c_seq_len <= 0 or call.chunk_num <= 0:
+            return "requires positive batch, packed length and compressed chunk count"
         return super().refusal(call)
 
     def __init__(self, call: NSACall) -> None:
@@ -468,13 +474,10 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
         self.call = call
         self.dtype = call.dtype
         self._compiled = _compile_nsa_compressed_varlen_kernel(
-            call.batch,
-            call.c_seq_len,
             call.heads,
             call.heads_kv,
             call.dim,
             call.dim_v,
-            call.chunk_num,
             call.block_size,
             call.scale,
             self.dtype_str,
@@ -490,18 +493,31 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
         chunk_offsets: torch.Tensor,
         token_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = q.shape[0]
+        batch = offsets.shape[0] - 1
+        chunk_num = k_cmp.shape[0]
+        if v_cmp.shape[0] != chunk_num:
+            raise ValueError(
+                f"NSACompressedVarlenFwdOp: k_cmp has {chunk_num} compressed chunks, "
+                f"v_cmp has {v_cmp.shape[0]}"
+            )
+        if token_indices.shape[0] != tokens:
+            raise ValueError(
+                f"NSACompressedVarlenFwdOp: q has {tokens} tokens, "
+                f"token_indices has {token_indices.shape[0]}"
+            )
         expected = (
-            ("q", q, (self.call.c_seq_len, self.call.heads, self.call.dim), self.dtype),
-            ("k_cmp", k_cmp, (self.call.chunk_num, self.call.heads_kv, self.call.dim), self.dtype),
+            ("q", q, (tokens, self.call.heads, self.call.dim), self.dtype),
+            ("k_cmp", k_cmp, (chunk_num, self.call.heads_kv, self.call.dim), self.dtype),
             (
                 "v_cmp",
                 v_cmp,
-                (self.call.chunk_num, self.call.heads_kv, self.call.dim_v),
+                (chunk_num, self.call.heads_kv, self.call.dim_v),
                 self.dtype,
             ),
-            ("offsets", offsets, (self.call.batch + 1,), torch.int32),
-            ("chunk_offsets", chunk_offsets, (self.call.batch + 1,), torch.int32),
-            ("token_indices", token_indices, (self.call.c_seq_len, 2), torch.int32),
+            ("offsets", offsets, (batch + 1,), torch.int32),
+            ("chunk_offsets", chunk_offsets, (batch + 1,), torch.int32),
+            ("token_indices", token_indices, (tokens, 2), torch.int32),
         )
         check_inputs(self, expected)
         # The manifest accepts strided inputs. Normalize reads without changing

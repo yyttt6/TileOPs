@@ -29,10 +29,13 @@ _CONFIGURATIONS = (
     (2, 1024, 32, 2, 128, 8, 32, True, 0.08838834764831845, "bfloat16"),
 )
 
+# What dispatch has to match: the model profile. `batch` and `c_seq_len` reach the
+# kernel as runtime sizes, so any packed length over this profile reuses the binary.
+# Fields after the first two of each `_CONFIGURATIONS` row, deduplicated in order.
+_PROFILES = tuple(dict.fromkeys(row[2:] for row in _CONFIGURATIONS))
+
 
 def _make_nsa_varlen_kernel(
-    batch: int,
-    tokens: int,
     heads: int,
     heads_kv: int,
     dim: int,
@@ -43,12 +46,14 @@ def _make_nsa_varlen_kernel(
     dtype: str,
     num_blocks: int,
 ):
-    """Consume each selected-slot prefix once, initializing at its first valid block."""
+    """Consume each selected-slot prefix once, initializing at its first valid block.
+
+    Only the model profile is compile-time: the packed length and the request count
+    are dynamic, and the grid and step count follow from them at run time.
+    """
     from contextlib import nullcontext
 
     assert (
-        batch,
-        tokens,
         heads,
         heads_kv,
         dim,
@@ -57,16 +62,18 @@ def _make_nsa_varlen_kernel(
         is_causal,
         scale,
         dtype,
-    ) in _CONFIGURATIONS, "unified NSA supports only the four manifest call configurations"
+    ) in _PROFILES, "unified NSA supports only the four declared model profiles"
     assert num_blocks > 0, "num_blocks must be positive"
     head_tile = 16
     vector_rows = 8
     key_tile = 32
     softmax_tile = VECTOR_LANES
     kv_versions = 2 if selected_blocks > 1 else 1
+    tokens = T.dynamic("tokens")
+    batch = T.dynamic("batch")
     tasks = tokens * heads_kv
-    grid = min(num_blocks, tasks)
-    steps = (tasks + grid - 1) // grid
+    grid = T.min(num_blocks, tasks)
+    steps = T.ceildiv(tasks, grid)
     normalize = normalize_cast_rows(vector_rows, dim, dtype)
 
     @T.macro
@@ -414,8 +421,6 @@ def _make_nsa_varlen_kernel(
 
 @functools.lru_cache(maxsize=64)
 def _compile_nsa_varlen_kernel(
-    batch: int,
-    tokens: int,
     heads: int,
     heads_kv: int,
     dim: int,
@@ -426,10 +431,9 @@ def _compile_nsa_varlen_kernel(
     dtype: str,
     num_blocks: int,
 ):
+    """One binary per model profile; the packed length stays a runtime value."""
     return tilelang.compile(
         _make_nsa_varlen_kernel(
-            batch,
-            tokens,
             heads,
             heads_kv,
             dim,
@@ -453,9 +457,7 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
 
     @classmethod
     def refusal(cls, call: NSACall) -> str | None:
-        configuration = (
-            call.batch,
-            call.c_seq_len,
+        profile = (
             call.heads,
             call.heads_kv,
             call.dim,
@@ -465,8 +467,10 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
             call.scale,
             Kernel.dtype_to_str(call.dtype),
         )
-        if configuration not in _CONFIGURATIONS:
-            return "requires one of the four declared NSAVarlenFwdOp manifest call configurations"
+        if profile not in _PROFILES:
+            return "requires one of the four declared NSAVarlenFwdOp model profiles"
+        if call.batch <= 0 or call.c_seq_len <= 0:
+            return "requires a positive request count and packed length"
         return super().refusal(call)
 
     def __init__(self, call: NSACall) -> None:
@@ -477,8 +481,6 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
         self.call = call
         self.dtype = call.dtype
         self._compiled = _compile_nsa_varlen_kernel(
-            call.batch,
-            call.c_seq_len,
             call.heads,
             call.heads_kv,
             call.dim,
@@ -500,19 +502,22 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
         offsets: torch.Tensor,
         token_indices: torch.Tensor,
     ) -> torch.Tensor:
+        tokens = q.shape[0]
+        batch = offsets.shape[0] - 1
+        heads_kv = self.call.heads_kv
         expected = (
-            ("q", q, (self.call.c_seq_len, self.call.heads, self.call.dim), self.dtype),
-            ("k", k, (self.call.c_seq_len, self.call.heads_kv, self.call.dim), self.dtype),
-            ("v", v, (self.call.c_seq_len, self.call.heads_kv, self.call.dim), self.dtype),
+            ("q", q, (tokens, self.call.heads, self.call.dim), self.dtype),
+            ("k", k, (tokens, heads_kv, self.call.dim), self.dtype),
+            ("v", v, (tokens, heads_kv, self.call.dim), self.dtype),
             (
                 "block_indices",
                 block_indices,
-                (self.call.c_seq_len, self.call.heads_kv, self.call.selected_blocks),
+                (tokens, heads_kv, self.call.selected_blocks),
                 torch.int32,
             ),
-            ("block_counts", block_counts, (self.call.c_seq_len, self.call.heads_kv), torch.int32),
-            ("offsets", offsets, (self.call.batch + 1,), torch.int32),
-            ("token_indices", token_indices, (self.call.c_seq_len, 2), torch.int32),
+            ("block_counts", block_counts, (tokens, heads_kv), torch.int32),
+            ("offsets", offsets, (batch + 1,), torch.int32),
+            ("token_indices", token_indices, (tokens, 2), torch.int32),
         )
         check_inputs(self, expected)
         return self._compiled(*(tensor.contiguous() for _, tensor, _shape, _dtype in expected))
