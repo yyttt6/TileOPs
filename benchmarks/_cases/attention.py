@@ -5,7 +5,7 @@ from typing import Any
 from benchmarks._cases import Entry, default_binder
 from benchmarks.api import Implementation
 from benchmarks.baselines import private_inputs
-from workloads.attention.dsa import DSADecodeCall, DSAPagedCall
+from workloads.attention.dsa import DSADecodeCall, DSAPagedCall, DSASeparateKVWorkload
 from workloads.attention.fp8_lightning_indexer import FP8LightningIndexerCall
 from workloads.attention.gated_pool_compress import (
     GatedPoolCompressFwdCall,
@@ -98,6 +98,7 @@ ENTRIES = {
     "MLAPagedFwdOp": Entry(MLAPagedCall),
     "DSADenseFwdOp": Entry(DSADecodeCall),
     "DSAPagedFwdOp": Entry(DSAPagedCall),
+    "DSASeparateKVFwdOp": Entry(DSASeparateKVWorkload),
     "NSACompressedVarlenFwdOp": Entry(NSACompressedFwdCall),
     "NSATopKVarlenFwdOp": Entry(NSATopKCall),
     "NSAVarlenFwdOp": Entry(NSAFwdCall),

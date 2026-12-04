@@ -13,6 +13,8 @@ from tileops._kernels.attention.call_spec import (
     DSADecodeCall,
     DSAPagedCall,
     DSAPagedFwdInterface,
+    DSASeparateKVCall,
+    DSASeparateKVFwdInterface,
     SparseMLADecodeFwdInterface,
 )
 from tileops._kernels.attention.dsa.paged_mma import DSAPagedMMAKernel
@@ -21,7 +23,7 @@ from tileops._ops.op_base import Op
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
-__all__ = ["DSADenseFwdOp", "DSAPagedFwdOp"]
+__all__ = ["DSADenseFwdOp", "DSAPagedFwdOp", "DSASeparateKVFwdOp"]
 
 
 class DSADenseFwdOp(Op):
@@ -139,6 +141,63 @@ class DSADenseFwdOp(Op):
 
     def roof_key(self) -> str:
         """FLOPs are matmul contractions; priced on tensor cores."""
+        return tensor_core_roof(self.last_call.tensors["q"][1])
+
+
+class DSASeparateKVFwdOp(Op):
+    """Sparse forward attention with separate per-head K and V on Ascend 950.
+
+    Q, K and V are contiguous BF16 tensors in BHSD layout with 64 heads and
+    head dimension 256. Each query shares its unique, in-range int32 indices
+    and bool mask across heads. True keeps a KV position. The scale is 0.0625
+    and a fully masked query returns zero. Output uses BSHD layout.
+    """
+
+    interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {
+        "dsa_separate_kv": DSASeparateKVFwdInterface,
+    }
+
+    def __init__(self, *, target: Target = None) -> None:
+        """Build the op.
+
+        Args:
+            target: Kernel selection target. By default, dispatch from the input device.
+        """
+        super().__init__(target=target)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply sparse attention to the selected and unmasked KV positions.
+
+        Args:
+            q: BF16 query with shape [B, 64, S, 256].
+            k: BF16 keys with shape [B, 64, S_kv, 256].
+            v: BF16 values with shape [B, 64, S_kv, 256].
+            indices: INT32 [B, S, min(2048, S_kv)], unique and in range per row.
+            attention_mask: Bool [B, 1, S, S_kv], with True for positions to keep.
+
+        Returns:
+            Contiguous BF16 output with shape [B, S, 64, 256].
+        """
+        kernel = self.kernel_for(
+            "dsa_separate_kv",
+            lambda: DSASeparateKVCall(
+                batch=q.shape[0],
+                seq_len=q.shape[2],
+                seq_len_kv=k.shape[2],
+                topk=indices.shape[-1],
+                device=q.device,
+            ),
+        )
+        return kernel(q, k, v, indices, attention_mask)
+
+    def roof_key(self) -> str:
         return tensor_core_roof(self.last_call.tensors["q"][1])
 
 
