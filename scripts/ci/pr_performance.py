@@ -198,6 +198,8 @@ def select(root, base):
         "src/tileops/_kernels/ascend/convolution/conv1d.py": "Conv1dFwdOp",
         "src/tileops/_kernels/ascend/convolution/conv1d_shallow.py": "Conv1dFwdOp",
         "src/tileops/_kernels/ascend/transform/hadamard.py": "HadamardTransformFwdOp",
+        "src/tileops/_kernels/ascend/mamba/selective_scan.py": "SelectiveScanFwdOp",
+        "src/tileops/_kernels/ascend/mamba/selective_scan_decode.py": "SelectiveScanFwdOp",
     }
     from gemm_selection import REGISTRY, WORKLOADS, select_gemm_harness
 
