@@ -42,13 +42,14 @@ def build(m, n, channels, eps):
                             for i in T.unroll(vectors):
                                 front = T.simd.vld(x[r, i * 64])
                                 front = T.simd.vmuls(front, T.float32(0.5 / fold), mask)
-                                if fold + i * 64 < n:
-                                    live = T.simd.update_mask(T.min(64, n - fold - i * 64), 32)
-                                    back = T.simd.vld(x[r, fold + i * 64])
-                                    tail = T.simd.vsel(
-                                        T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
-                                    )
-                                    front = T.simd.vadd(front, tail, mask)
+                                live = T.simd.update_mask(
+                                    T.max(0, T.min(64, n - fold - i * 64)), 32
+                                )
+                                back = T.simd.vld(x[r, T.min(pitch - 64, fold + i * 64)])
+                                tail = T.simd.vsel(
+                                    T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
+                                )
+                                front = T.simd.vadd(front, tail, mask)
                                 acc[i] = T.simd.vdupv(T.simd.vcadd(front, mask), mask)
                             for level in T.unroll(levels):
                                 for i in T.unroll(vectors >> (level + 1)):
@@ -60,15 +61,16 @@ def build(m, n, channels, eps):
                                 centered = T.simd.vsub(front, mean, mask)
                                 front = T.simd.vmul(centered, centered, mask)
                                 front = T.simd.vmuls(front, T.float32(0.5 / fold), mask)
-                                if fold + i * 64 < n:
-                                    live = T.simd.update_mask(T.min(64, n - fold - i * 64), 32)
-                                    back = T.simd.vld(x[r, fold + i * 64])
-                                    tail_centered = T.simd.vsub(back, mean, mask)
-                                    back = T.simd.vmul(tail_centered, tail_centered, mask)
-                                    tail = T.simd.vsel(
-                                        T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
-                                    )
-                                    front = T.simd.vadd(front, tail, mask)
+                                live = T.simd.update_mask(
+                                    T.max(0, T.min(64, n - fold - i * 64)), 32
+                                )
+                                back = T.simd.vld(x[r, T.min(pitch - 64, fold + i * 64)])
+                                tail_centered = T.simd.vsub(back, mean, mask)
+                                back = T.simd.vmul(tail_centered, tail_centered, mask)
+                                tail = T.simd.vsel(
+                                    T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
+                                )
+                                front = T.simd.vadd(front, tail, mask)
                                 acc[i] = T.simd.vdupv(T.simd.vcadd(front, mask), mask)
                             for level in T.unroll(levels):
                                 for i in T.unroll(vectors >> (level + 1)):
