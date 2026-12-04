@@ -76,7 +76,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                     T.simd.vsts(stats[0, 0], mean, mask)
                     T.simd.vsts(stats[1, 0], variance, mask)
                 with T.SimtVF(threads=32):
-                    for u in T.Parallel(1):
+                    for _lane in T.Parallel(1):
                         P[0, b, c, tile] = stats[0, 0]
                         P[1, b, c, tile] = stats[1, 0]
 
@@ -88,7 +88,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
         Mean: T.Tensor((channels,), "float32"),
         Inv: T.Tensor((channels,), "float32"),
     ):
-        with T.Kernel(min(channels, blocks)) as bx:
+        with T.Kernel(min(channels, blocks)) as bx:  # noqa: SIM117 - separate TileLang scopes
             with T.SimtVF(threads=min(256, reduce_width)):
                 for step in T.serial(T.ceildiv(channels, min(channels, blocks))):
                     c = step * min(channels, blocks) + bx
@@ -111,7 +111,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                                 )
                         ss = T.alloc_fragment((1,), "float32")
                         T.finalize_reducer(variance, ss)
-                        for u in T.Parallel(1):
+                        for _lane in T.Parallel(1):
                             var = ss[0] / parts
                             Mean[c] = mean
                             Inv[c] = T.rsqrt(var + eps)

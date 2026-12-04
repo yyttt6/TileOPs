@@ -129,7 +129,7 @@ def propagate_chunks(B, S, H, K, V, C):
         A: T.Tensor((B, N, H, K, V), "float32"),
         DI: T.Tensor((B, H, K, V), "float32"),
     ):
-        with T.Kernel(grid) as bx:
+        with T.Kernel(grid) as bx:  # noqa: SIM117 - separate TileLang scopes
             with T.SimtVF(threads=256):
                 for step in T.serial(T.ceildiv(jobs, grid)):
                     job = step * grid + bx

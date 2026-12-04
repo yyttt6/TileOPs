@@ -47,7 +47,7 @@ def build(B, H, HV, K, V, dtype, scale, initial):
                             q[i] = T.cast(Q[b, 0, qh, i], "float32") * scale
                             k[i] = KK[b, 0, qh, i]
                             v[i] = VV[b, 0, h, i]
-                        for i in T.Parallel(1):
+                        for _lane in T.Parallel(1):
                             params[0] = T.cast(Beta[b, 0, h], "float32")
                             if initial:
                                 params[1] = T.exp(T.cast(G[b, 0, h], "float32"))

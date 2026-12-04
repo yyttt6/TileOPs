@@ -24,7 +24,7 @@ def build(batch, channels, dtype, eps, momentum, tracked, weighted, biased):
         Mean: T.Tensor((channels,), "float32"),
         Rstd: T.Tensor((channels,), "float32"),
     ):
-        with T.Kernel(blocks) as bx:
+        with T.Kernel(blocks) as bx:  # noqa: SIM117 - separate TileLang scopes
             with T.SimtVF(threads=256):
                 for step in T.serial(T.ceildiv(groups, blocks)):
                     group = bx + step * blocks

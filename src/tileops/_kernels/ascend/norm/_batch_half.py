@@ -36,7 +36,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                     for b in T.serial(batch):
                         T.copy(X[b, c, :], x[b, :spatial])
                     with T.SimtVF(threads=32):
-                        for z in T.Parallel(1):
+                        for _lane in T.Parallel(1):
                             if weighted:
                                 params[0] = W[c]
                             if biased:
@@ -131,7 +131,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                                     y[b, tile * 128], T.reinterpret(both, dtype + "x128"), narrow
                                 )
                     with T.SimtVF(threads=32):
-                        for z in T.Parallel(1):
+                        for _lane in T.Parallel(1):
                             Mean[c] = stats[0, 0]
                             Rstd[c] = stats[2, 0]
                             if tracked:
