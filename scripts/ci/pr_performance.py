@@ -165,16 +165,12 @@ def select(root, base):
     )
     if shared and (product_tree(root, base), product_tree(root, "HEAD")) in REVIEWED_ADDITIONS:
         specs = [
-            p
-            for p in changed
-            if p.startswith("src/tileops/manifest/spec/") and p.endswith(".yaml")
+            p for p in changed if p.startswith("src/tileops/manifest/spec/") and p.endswith(".yaml")
         ]
         old_ops = declared_ops(root, base, specs)
         new_ops = declared_ops(root, "HEAD", specs)
         if not old_ops < new_ops:
-            raise ValueError(
-                "Reviewed additive transition no longer describes a manifest addition"
-            )
+            raise ValueError("Reviewed additive transition no longer describes a manifest addition")
         added = sorted(new_ops - old_ops)
         return dict(
             changed=changed,
