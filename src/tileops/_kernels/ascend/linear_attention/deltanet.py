@@ -22,6 +22,61 @@ def _pick(index, values):
 
 
 @functools.lru_cache(maxsize=128)
+def fresh_decode(B, H, K, V, dtype, scale):
+    # With one token and zero initial state, the update is an outer product.
+    # Tile K so the entire state is written in contiguous bursts.
+    rows = 32
+    tiles = K // rows
+    jobs = B * H * tiles
+    grid = min(64, jobs)
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((B, 1, H, K), dtype),
+        KK: T.Tensor((B, 1, H, K), dtype),
+        VV: T.Tensor((B, 1, H, V), dtype),
+        Beta: T.Tensor((B, 1, H), dtype),
+        O: T.Tensor((B, 1, H, V), dtype),
+        HT: T.Tensor((B, H, K, V), "float32"),
+    ):
+        with T.Kernel(grid) as bx:
+            state = T.alloc_shared((rows, V), "float32")
+            residual = T.alloc_shared((V,), "float32")
+            for step in T.serial((jobs + grid - 1) // grid):
+                job = bx + step * grid
+                if job < jobs:
+                    b = job // (H * tiles)
+                    h = job // tiles % H
+                    tile = job % tiles
+                    start = tile * rows
+                    with T.SimtVF(threads=128):
+                        for j in T.Parallel(V):
+                            residual[j] = T.cast(Beta[b, 0, h], "float32") * T.cast(
+                                VV[b, 0, h, j], "float32"
+                            )
+                    with T.SimtVF(threads=256):
+                        for i, j in T.Parallel(rows, V):
+                            state[i, j] = T.cast(KK[b, 0, h, start + i], "float32") * residual[j]
+                    T.copy(state, HT[b, h, start : start + rows, :])
+                    if tile == 0:
+                        with T.SimtVF(threads=128):
+                            dot = T.alloc_reducer((1,), "float32", op="sum")
+                            T.reducer_init(dot)
+                            for i in T.Parallel(K):
+                                T.reducer_update(
+                                    dot[0],
+                                    T.cast(Q[b, 0, h, i], "float32")
+                                    * T.cast(KK[b, 0, h, i], "float32"),
+                                )
+                            accum = T.alloc_fragment((1,), "float32")
+                            T.finalize_reducer(dot, accum)
+                            for j in T.Parallel(V):
+                                O[b, 0, h, j] = accum[0] * residual[j] * scale
+
+    return tilelang.compile(main, target="ascend", out_idx=[4, 5])
+
+
+@functools.lru_cache(maxsize=128)
 def build(B, S, H, K, V, dtype, scale, initial, l2norm, offsets, tuning_cols=0):
     packed = bool(offsets)
     N = len(offsets) - 1 if packed else B
@@ -252,6 +307,19 @@ class AscendDeltaNetKernel(Kernel, DeltaNetFwdInterface):
                 raise ValueError(
                     "cu_seqlens must be nondecreasing prefix offsets covering the sequence"
                 )
+        if (
+            c.seq_len == 1
+            and initial_state is None
+            and cu_seqlens is None
+            and not c.l2norm
+            and c.dim_k == 128
+            and c.dim_v == 128
+            and c.batch * c.heads >= 64
+        ):
+            self.compiled = fresh_decode(
+                c.batch, c.heads, c.dim_k, c.dim_v, str(c.dtype).removeprefix("torch."), c.scale
+            )
+            return self.compiled(q, k, v, beta)
         self.compiled = select_pipeline(
             c.batch,
             c.seq_len,
