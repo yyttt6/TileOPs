@@ -31,6 +31,17 @@ else:
             from tileops._kernels.ascend.norm._batch_fc import build as fc
 
             return fc(batch, channels, dtype, eps, momentum, tracked, weighted, biased)
+        if (
+            training
+            and dtype in ("float16", "bfloat16")
+            and spatial >= 512
+            and spatial % 16 == 0
+            and channels >= 64
+            and 4 * batch * ((spatial + 127) // 128 * 128) + 1024 < 208 * 1024
+        ):
+            from tileops._kernels.ascend.norm._batch_half import build as half
+
+            return half(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, biased)
         total = batch * channels * spatial
         if (
             not training
