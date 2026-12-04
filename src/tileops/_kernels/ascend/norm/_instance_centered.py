@@ -9,6 +9,10 @@ import tilelang.ascend.language as T
 @functools.lru_cache(maxsize=64)
 def build(m, n, channels, eps):
     rows = 8
+    fold = 1 << ((n - 1).bit_length() - 1)
+    vectors = fold // 64
+    levels = vectors.bit_length() - 1
+    assert 128 <= fold <= 512
     pitch = (n + 63) // 64 * 64
     assert m % rows == 0 and n % 8 == 0 and 16 * rows * pitch < 208 * 1024
     blocks = min(64, m // rows)
@@ -32,35 +36,44 @@ def build(m, n, channels, eps):
                         mask = T.simd.pset(32)
                         zero = T.simd.vdup(T.float32(0), "float32")
                         for r in range(rows):
-                            total = T.simd.alloc_local(1, "float32")
-                            var = T.simd.alloc_local(1, "float32")
-                            total[0] = zero
-                            var[0] = zero
-                            for i in range(pitch // 64):
-                                live = T.simd.update_mask(T.min(64, n - i * 64), 32)
-                                total[0] = T.simd.vadd(
-                                    total[0],
-                                    T.simd.vsel(T.simd.vld(x[r, i * 64]), zero, live),
-                                    mask,
-                                )
-                            mean = T.simd.vdiv(
-                                T.simd.vdupv(T.simd.vcadd(total[0], mask), mask),
-                                T.simd.vdup(T.float32(n), "float32"),
-                                mask,
-                            )
-                            for i in range(pitch // 64):
-                                live = T.simd.update_mask(T.min(64, n - i * 64), 32)
-                                centered = T.simd.vsel(
-                                    T.simd.vsub(T.simd.vld(x[r, i * 64]), mean, mask), zero, live
-                                )
-                                var[0] = T.simd.vadd(
-                                    var[0], T.simd.vmul(centered, centered, mask), mask
-                                )
-                            variance = T.simd.vdiv(
-                                T.simd.vdupv(T.simd.vcadd(var[0], mask), mask),
-                                T.simd.vdup(T.float32(n), "float32"),
-                                mask,
-                            )
+                            # Fold the tail, reduce each vector, then combine adjacent
+                            # partials to preserve FP32 rounding on high-offset rows.
+                            acc = T.simd.alloc_local(vectors, "float32")
+                            for i in T.unroll(vectors):
+                                front = T.simd.vld(x[r, i * 64])
+                                front = T.simd.vmuls(front, T.float32(0.5 / fold), mask)
+                                if fold + i * 64 < n:
+                                    live = T.simd.update_mask(T.min(64, n - fold - i * 64), 32)
+                                    back = T.simd.vld(x[r, fold + i * 64])
+                                    tail = T.simd.vsel(
+                                        T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
+                                    )
+                                    front = T.simd.vadd(front, tail, mask)
+                                acc[i] = T.simd.vdupv(T.simd.vcadd(front, mask), mask)
+                            for level in T.unroll(levels):
+                                for i in T.unroll(vectors >> (level + 1)):
+                                    acc[i] = T.simd.vadd(acc[2 * i], acc[2 * i + 1], mask)
+                            mean = T.simd.vmuls(acc[0], T.float32(2.0 * fold / n), mask)
+                            acc = T.simd.alloc_local(vectors, "float32")
+                            for i in T.unroll(vectors):
+                                front = T.simd.vld(x[r, i * 64])
+                                centered = T.simd.vsub(front, mean, mask)
+                                front = T.simd.vmul(centered, centered, mask)
+                                front = T.simd.vmuls(front, T.float32(0.5 / fold), mask)
+                                if fold + i * 64 < n:
+                                    live = T.simd.update_mask(T.min(64, n - fold - i * 64), 32)
+                                    back = T.simd.vld(x[r, fold + i * 64])
+                                    tail_centered = T.simd.vsub(back, mean, mask)
+                                    back = T.simd.vmul(tail_centered, tail_centered, mask)
+                                    tail = T.simd.vsel(
+                                        T.simd.vmuls(back, T.float32(0.5 / fold), mask), zero, live
+                                    )
+                                    front = T.simd.vadd(front, tail, mask)
+                                acc[i] = T.simd.vdupv(T.simd.vcadd(front, mask), mask)
+                            for level in T.unroll(levels):
+                                for i in T.unroll(vectors >> (level + 1)):
+                                    acc[i] = T.simd.vadd(acc[2 * i], acc[2 * i + 1], mask)
+                            variance = T.simd.vmuls(acc[0], T.float32(2.0 * fold / n), mask)
                             inv = T.simd.vdiv(
                                 T.simd.vdup(T.float32(1), "float32"),
                                 T.simd.vsqrt(T.simd.vadds(variance, T.float32(eps), mask), mask),

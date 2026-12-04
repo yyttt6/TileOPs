@@ -37,7 +37,7 @@ else:
             and not weighted
             and not biased
             and (batch * channels) % 8 == 0
-            and 0 < spatial <= 1024
+            and 128 < spatial <= 1024
             and spatial % 8 == 0
         ):
             from tileops._kernels.ascend.norm._instance_centered import build
