@@ -21,6 +21,16 @@ else:
 
     @functools.lru_cache(maxsize=128)
     def build(batch, channels, spatial, dtype, eps, momentum, training, tracked, weighted, biased):
+        if (
+            training
+            and spatial == 1
+            and dtype == "float16"
+            and 1 < batch <= 64
+            and channels % 8 == 0
+        ):
+            from tileops._kernels.ascend.norm._batch_fc import build as fc
+
+            return fc(batch, channels, dtype, eps, momentum, tracked, weighted, biased)
         total = batch * channels * spatial
         if (
             not training
