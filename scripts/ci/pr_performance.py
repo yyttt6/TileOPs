@@ -163,28 +163,27 @@ def select(root, base):
     shared = any(
         path.startswith(("src/tileops/backend/", "src/tileops/manifest/")) for path in changed
     )
-    if shared:
-        if (product_tree(root, base), product_tree(root, "HEAD")) in REVIEWED_ADDITIONS:
-            specs = [
-                p
-                for p in changed
-                if p.startswith("src/tileops/manifest/spec/") and p.endswith(".yaml")
-            ]
-            old_ops = declared_ops(root, base, specs)
-            new_ops = declared_ops(root, "HEAD", specs)
-            if not old_ops < new_ops:
-                raise ValueError(
-                    "Reviewed additive transition no longer describes a manifest addition"
-                )
-            added = sorted(new_ops - old_ops)
-            return dict(
-                changed=changed,
-                operators=added,
-                reasons={"reviewed-additive-transition": added},
-                target_base=target_base,
-                comparison_base=base,
-                target_is_ancestor=base == target_base,
+    if shared and (product_tree(root, base), product_tree(root, "HEAD")) in REVIEWED_ADDITIONS:
+        specs = [
+            p
+            for p in changed
+            if p.startswith("src/tileops/manifest/spec/") and p.endswith(".yaml")
+        ]
+        old_ops = declared_ops(root, base, specs)
+        new_ops = declared_ops(root, "HEAD", specs)
+        if not old_ops < new_ops:
+            raise ValueError(
+                "Reviewed additive transition no longer describes a manifest addition"
             )
+        added = sorted(new_ops - old_ops)
+        return dict(
+            changed=changed,
+            operators=added,
+            reasons={"reviewed-additive-transition": added},
+            target_base=target_base,
+            comparison_base=base,
+            target_is_ancestor=base == target_base,
+        )
     kernels = root / "src/tileops/_kernels/ascend"
     files = list(kernels.rglob("*.py"))
     selected = set()
