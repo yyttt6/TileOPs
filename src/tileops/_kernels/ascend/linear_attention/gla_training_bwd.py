@@ -262,6 +262,45 @@ def combine(B, S, H, K, tiles):
     total = B * S * H * K
     grid = min(64, (total + 255) // 256)
 
+    if K == 64 and H * tiles <= 64:
+        jobs = B * S
+        grid = min(64, jobs)
+
+        @T.prim_func
+        def contiguous(
+            P: T.Tensor((3, B, S, H, tiles, K), "float32"),
+            DQ: T.Tensor((B, S, H, K), "float32"),
+            DK: T.Tensor((B, S, H, K), "float32"),
+            DG: T.Tensor((B, S, H, K), "float32"),
+        ):
+            with T.Kernel(grid) as bx:
+                parts = T.alloc_shared((3, H, tiles, K), "float32")
+                out = T.alloc_shared((3, H, K), "float32")
+                T.annotate_buffer_versions({parts: 2, out: 2})
+                for step in T.Pipelined(T.ceildiv(jobs, grid), num_stages=2):
+                    job = step * grid + bx
+                    if job < jobs:
+                        b = job // S
+                        t = job % S
+                        for d in T.unroll(3):
+                            T.copy(P[d, b, t, :, :, :], parts[d, :, :, :])
+                        with T.SimdVF():
+                            mask = T.simd.pset(32)
+                            for d in T.unroll(3):
+                                for h in range(H):
+                                    acc = T.simd.alloc_local(1, "float32")
+                                    acc[0] = T.simd.vld(parts[d, h, 0, 0])
+                                    for tile in T.unroll(1, tiles):
+                                        acc[0] = T.simd.vadd(
+                                            acc[0], T.simd.vld(parts[d, h, tile, 0]), mask
+                                        )
+                                    T.simd.vsts(out[d, h, 0], acc[0], mask)
+                        T.copy(out[0, :, :], DQ[b, t, :, :])
+                        T.copy(out[1, :, :], DK[b, t, :, :])
+                        T.copy(out[2, :, :], DG[b, t, :, :])
+
+        return contiguous
+
     @T.prim_func
     def main(
         P: T.Tensor((3, B, S, H, tiles, K), "float32"),
