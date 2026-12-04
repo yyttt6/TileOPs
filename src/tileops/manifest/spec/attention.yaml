@@ -495,6 +495,7 @@ DSASeparateKVFwdOp:
   - {B: 1, S: 17, S_kv: 2049, K: 2048, label: unaligned-mask}
   - {B: 2, S: 32, S_kv: 512, K: 512, label: batch-two}
   - {B: 1, S: 4, S_kv: 32769, K: 2048, label: long-mask-cache}
+  - {B: 1, S: 448, S_kv: 4096, K: 2048, label: prefill-448-kv4k}
   roofline:
     # Nominal QK and PV matmuls over the selected slots, excluding Cube padding.
     flops: "4 * B * S * 64 * K * 256"
