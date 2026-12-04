@@ -79,7 +79,8 @@ def make_fused_topk(
     grid_repeats = num_blocks // launch
     grouped = num_expert_group > 1
     scaled = routed_scaling_factor != 1.0
-    # A padded lane must lose even to the smallest finite selection score.
+    # Sigmoid plus a finite bias stays finite per expert. Group sums may
+    # still underflow to -inf, so group selection tracks kept groups separately.
     negative = -float("inf") if with_bias or experts % _WARP_LANES else _NEG
     group_size = experts // num_expert_group
 
@@ -119,9 +120,6 @@ def make_fused_topk(
 
                     my_scores = T.alloc_local([elems_per_thread], "float32")
                     sel = T.alloc_local([elems_per_thread], "float32")
-                    # Track eligibility separately when bias may produce arbitrary scores.
-                    if with_bias:
-                        available = T.alloc_local([elems_per_thread], "int32")
 
                     for j in T.serial(elems_per_thread):
                         expert = j * _WARP_LANES + lane_id
@@ -162,8 +160,6 @@ def make_fused_topk(
 
                     for j in T.serial(elems_per_thread):
                         expert = j * _WARP_LANES + lane_id
-                        if with_bias:
-                            available[j] = T.if_then_else(expert < experts, 1, 0)
                         if experts % _WARP_LANES == 0 or expert < experts:
                             if with_bias:
                                 sel[j] = my_scores[j] + bias_ub[expert]
@@ -239,10 +235,7 @@ def make_fused_topk(
                         for j in T.unroll(elems_per_thread):
                             for gidx in T.unroll(num_expert_group):
                                 if group_of(j, lane_id) == gidx and kept[gidx] == 0:
-                                    if with_bias:
-                                        available[j] = 0
-                                    else:
-                                        sel[j] = negative
+                                    sel[j] = negative
 
                     local_max = T.alloc_var(T.float32)
                     local_idx = T.alloc_var(T.int32)
@@ -258,16 +251,9 @@ def make_fused_topk(
                         local_max = negative
                         local_idx = T.int32(experts)
                         for j in T.serial(elems_per_thread):
-                            if with_bias:
-                                if available[j] != 0 and (
-                                    local_idx == experts or sel[j] > local_max
-                                ):
-                                    local_max = sel[j]
-                                    local_idx = j * _WARP_LANES + lane_id
-                            else:
-                                if sel[j] > local_max:
-                                    local_max = sel[j]
-                                    local_idx = j * _WARP_LANES + lane_id
+                            if sel[j] > local_max:
+                                local_max = sel[j]
+                                local_idx = j * _WARP_LANES + lane_id
 
                         l_best_val = T.warp_reduce_max(local_max)
                         idx_cand = T.if_then_else(local_max == l_best_val, local_idx, experts)
@@ -279,10 +265,7 @@ def make_fused_topk(
 
                         for j in T.serial(elems_per_thread):
                             if j * _WARP_LANES + lane_id == l_best_idx:
-                                if with_bias:
-                                    available[j] = 0
-                                else:
-                                    sel[j] = negative
+                                sel[j] = negative
 
                     # The weights are the unbiased scores of the winners. Recomputing
                     # them from the logits keeps that exact for any finite bias, where
