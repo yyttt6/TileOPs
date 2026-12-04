@@ -19,6 +19,8 @@ __all__ = [
     "DSADecodeCall",
     "DSAPagedCall",
     "DSAPagedFwdInterface",
+    "DSASeparateKVCall",
+    "DSASeparateKVFwdInterface",
     "GQABwdInterface",
     "GQADenseFwdInterface",
     "GQAPagedFwdInterface",
@@ -230,6 +232,16 @@ class DSAPagedCall(CallSpec):
     topk: int = 0
     page_size: int = 0
     sm_scale: Optional[float] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class DSASeparateKVCall(CallSpec):
+    """A BF16 sparse forward call with one independent K/V pair per query head."""
+
+    batch: int = 0
+    seq_len: int = 0
+    seq_len_kv: int = 0
+    topk: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -749,6 +761,34 @@ class SparseMLADecodeFwdInterface(KernelInterface):
 
         Returns:
             A new ``(batch, seq_len, heads, dim)`` output.
+        """
+
+
+class DSASeparateKVFwdInterface(KernelInterface):
+    """Sparse attention with separate K/V tensors and a True-means-keep mask."""
+
+    request = DSASeparateKVCall
+
+    @abstractmethod
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attend to the intersection of the sparse indices and the mask.
+
+        Args:
+            q: BF16 queries in BHSD layout.
+            k: BF16 keys in BHSD layout.
+            v: BF16 values in BHSD layout.
+            indices: Unique INT32 indices per query.
+            attention_mask: Bool keep mask shared by the heads.
+
+        Returns:
+            A new contiguous BF16 [B, S, 64, 256] tensor.
         """
 
 

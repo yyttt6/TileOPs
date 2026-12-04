@@ -461,6 +461,45 @@ DSADenseFwdOp:
   roofline:
     func: tileops._perf.formulas.dsa_decode_roofline
 
+DSASeparateKVFwdOp:
+  family: attention
+  status: implemented
+  signature:
+    forall: {B: Dim, S: Dim, S_kv: Dim, K: Dim}
+    inputs:
+      q: {dtype: bfloat16, shape: "[B, 64, S, 256]", contiguous: true}
+      k: {dtype: bfloat16, shape: "[B, 64, S_kv, 256]", contiguous: true}
+      v: {dtype: bfloat16, shape: "[B, 64, S_kv, 256]", contiguous: true}
+      # Each query's K distinct entries are shared by all 64 heads.
+      indices:
+        dtype: int32
+        shape: "[B, S, K]"
+        contiguous: true
+        values: "attn.sparse_row_indices(B, S, K, S_kv)"
+        requires: ["in_range(0, S_kv)"]
+      # True keeps a KV position. The caller supplies all mask restrictions.
+      attention_mask:
+        dtype: bool
+        shape: "[B, 1, S, S_kv]"
+        contiguous: true
+    outputs:
+      o: {dtype: bfloat16, shape: "[B, S, 64, 256]", contiguous: true}
+    shape_rules:
+    - "0 < B and B <= 128"
+    - "0 < S and S <= 16384"
+    - "0 < S_kv and S_kv <= 1048576"
+    - "K == (S_kv if S_kv < 2048 else 2048)"
+  workloads:
+  - {B: 1, S: 8, S_kv: 257, K: 257, label: partial-index-tile}
+  - {B: 1, S: 16, S_kv: 2048, K: 2048, label: aligned-mask}
+  - {B: 1, S: 17, S_kv: 2049, K: 2048, label: unaligned-mask}
+  - {B: 2, S: 32, S_kv: 512, K: 512, label: batch-two}
+  - {B: 1, S: 4, S_kv: 32769, K: 2048, label: long-mask-cache}
+  - {B: 1, S: 448, S_kv: 4096, K: 2048, label: prefill-448-kv4k}
+  roofline:
+    # Nominal QK and PV matmuls over the selected slots, excluding Cube padding.
+    flops: "4 * B * S * 64 * K * 256"
+
 # Native Sparse Attention (NSA) runs as three passes over one packed batch: compress the
 # keys and values per block, select the blocks each token keeps, then attend to those
 # blocks only. `cu_seqlens` carries the request boundaries through all three.

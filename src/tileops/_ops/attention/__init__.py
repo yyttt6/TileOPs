@@ -1,4 +1,4 @@
-from tileops._ops.attention.dsa import DSADenseFwdOp, DSAPagedFwdOp
+from tileops._ops.attention.dsa import DSADenseFwdOp, DSAPagedFwdOp, DSASeparateKVFwdOp
 from tileops._ops.attention.fp8_lightning_indexer import FP8LightningIndexerFwdOp
 from tileops._ops.attention.gated_pool_compress import GatedPoolCompressFwdOp
 from tileops._ops.attention.gqa.bwd import GQADenseBwdOp
@@ -27,6 +27,7 @@ from tileops._ops.attention.topk_select import TopKSelectFwdOp
 __all__ = [
     "DSADenseFwdOp",
     "DSAPagedFwdOp",
+    "DSASeparateKVFwdOp",
     "FP8LightningIndexerFwdOp",
     "GQADenseBwdOp",
     "GQADenseFwdOp",
