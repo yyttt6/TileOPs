@@ -8,7 +8,9 @@ import tilelang.ascend.language as T
 
 @functools.lru_cache(maxsize=32)
 def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, biased):
-    width = 8192
+    width = (
+        32768 if spatial % 32768 == 0 and batch * channels * (spatial // 32768) % 64 == 0 else 8192
+    )
     blocks = 64
     chunks = spatial // width
     jobs = batch * channels * chunks
@@ -121,6 +123,10 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                                     count / (count - 1)
                                 )
 
+    out_width = min(width, 16384)
+    out_chunks = spatial // out_width
+    out_jobs = batch * channels * out_chunks
+
     @T.prim_func
     def normalize(
         X: T.Tensor((batch, channels, spatial), dtype),
@@ -131,8 +137,8 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
         Y: T.Tensor((batch, channels, spatial), dtype),
     ):
         with T.Kernel(blocks) as bx:
-            x = T.alloc_shared((width,), dtype)
-            y = T.alloc_shared((width,), dtype)
+            x = T.alloc_shared((out_width,), dtype)
+            y = T.alloc_shared((out_width,), dtype)
             m = T.alloc_shared((channels,), "float32")
             r = T.alloc_shared((channels,), "float32")
             w = T.alloc_shared((channels,), "float32")
@@ -144,18 +150,18 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                 T.copy(W, w)
             if biased:
                 T.copy(B, bias)
-            for step in T.Pipelined(jobs // blocks, num_stages=2):
+            for step in T.Pipelined(out_jobs // blocks, num_stages=2):
                 job = step * blocks + bx
-                b = job // (channels * chunks)
-                c = job // chunks % channels
-                tile = job % chunks
-                T.copy(X[b, c, tile * width : (tile + 1) * width], x)
+                b = job // (channels * out_chunks)
+                c = job // out_chunks % channels
+                tile = job % out_chunks
+                T.copy(X[b, c, tile * out_width : (tile + 1) * out_width], x)
                 with T.SimdVF():
                     mask = T.simd.pset(32)
                     narrow = T.simd.pset(16)
                     mean = T.simd.vld(m[c], dist="BRC_B32")
                     inv = T.simd.vld(r[c], dist="BRC_B32")
-                    for i in range(width // 128):
+                    for i in range(out_width // 128):
                         value = T.simd.vld(x[i * 128])
                         lo = T.simd.vmul(
                             T.simd.vsub(T.simd.vcvt(value, "float32", part=0), mean, mask),
@@ -183,7 +189,7 @@ def build(batch, channels, spatial, dtype, eps, momentum, tracked, weighted, bia
                             narrow,
                         )
                         T.simd.vsts(y[i * 128], T.reinterpret(both, dtype + "x128"), narrow)
-                T.copy(y, Y[b, c, tile * width : (tile + 1) * width])
+                T.copy(y, Y[b, c, tile * out_width : (tile + 1) * out_width])
 
     partials = tilelang.compile(partial, target="ascend", out_idx=[1])
     stats_kernel = tilelang.compile(finish_stats, target="ascend", out_idx=[3, 4])
