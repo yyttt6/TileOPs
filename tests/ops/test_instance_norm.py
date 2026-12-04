@@ -340,3 +340,15 @@ def test_instance_norm_reads_input_off_the_vector_boundary(stats: bool) -> None:
     ).to(x.dtype)
     y = InstanceNormFwdOp()(x, rm, rv, weight, bias)
     compare_outputs(y, y_ref, normalization_verification("InstanceNormFwdOp", x.dtype))
+
+
+@pytest.mark.smoke
+def test_ascend_instance_norm_nearly_constant_float_rows():
+    """Rounding in the mean is visible after normalizing a high-offset row."""
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("Ascend FP32 instance reduction")
+    generator = torch.Generator().manual_seed(1904)
+    x = (10000.0 + 0.02 * torch.randn((1, 8, 28, 28), generator=generator)).to(run_device())
+    actual = InstanceNormFwdOp()(x)
+    expected = F.instance_norm(x)
+    torch.testing.assert_close(actual, expected, **reference_tolerance(torch.float32))

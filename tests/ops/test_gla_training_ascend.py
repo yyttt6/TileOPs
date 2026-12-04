@@ -34,7 +34,7 @@ def test_ascend_gla_training_preserves_fp32_boundaries(chunk, keys, values, dtyp
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("chunk,keys,values", [(3, 17, 19), (32, 64, 64)])
+@pytest.mark.parametrize("chunk,keys,values", [(3, 17, 19), (32, 64, 64), (64, 64, 64)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_ascend_gla_initial_gradient_matches_direct_autograd(chunk, keys, values, dtype):
     if str(run_device()).split(":")[0] != "npu":
