@@ -103,54 +103,92 @@ def dense_attention_next(
                         nd[:rows, :],
                     )
             elif COALESCE_KV:
-                for group in T.Serial(rows // 4):
-                    first = 4 * group
-                    i0 = T.int32(idx[row_start + first])
-                    i1 = T.int32(idx[row_start + first + 1])
-                    i2 = T.int32(idx[row_start + first + 2])
-                    i3 = T.int32(idx[row_start + first + 3])
-                    stride = i1 - i0
-                    T.assume(i0 >= 0)
-                    T.assume(i0 < i1)
-                    T.assume(i1 < i2)
-                    T.assume(i2 < i3)
-                    T.assume(i3 < kv_len)
-                    if (i2 - i1 == stride) and (i3 - i2 == stride):
+                if rows == 16:
+                    # Four groups of four cover the full chunk with no remainder.
+                    for group in T.Serial(4):
+                        first = 4 * group
+                        i0 = T.int32(idx[row_start + first])
+                        i1 = T.int32(idx[row_start + first + 1])
+                        i2 = T.int32(idx[row_start + first + 2])
+                        i3 = T.int32(idx[row_start + first + 3])
+                        stride = i1 - i0
+                        T.assume(i0 >= 0)
+                        T.assume(i0 < i1)
+                        T.assume(i1 < i2)
+                        T.assume(i2 < i3)
+                        T.assume(i3 < kv_len)
+                        if (i2 - i1 == stride) and (i3 - i2 == stride):
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first, 0], "w"),
+                                T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
+                                4,
+                                stride,
+                            )
+                        else:
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first, 0], "w"),
+                                T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
+                                2,
+                                stride,
+                            )
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first + 2, 0], "w"),
+                                T.access_ptr(KV[batch_id, i2, 0, 0], "r"),
+                                2,
+                                i3 - i2,
+                            )
+                else:
+                    for group in T.Serial(rows // 4):
+                        first = 4 * group
+                        i0 = T.int32(idx[row_start + first])
+                        i1 = T.int32(idx[row_start + first + 1])
+                        i2 = T.int32(idx[row_start + first + 2])
+                        i3 = T.int32(idx[row_start + first + 3])
+                        stride = i1 - i0
+                        T.assume(i0 >= 0)
+                        T.assume(i0 < i1)
+                        T.assume(i1 < i2)
+                        T.assume(i2 < i3)
+                        T.assume(i3 < kv_len)
+                        if (i2 - i1 == stride) and (i3 - i2 == stride):
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first, 0], "w"),
+                                T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
+                                4,
+                                stride,
+                            )
+                        else:
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first, 0], "w"),
+                                T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
+                                2,
+                                stride,
+                            )
+                            _copy_kv_rows(
+                                T.access_ptr(nd[first + 2, 0], "w"),
+                                T.access_ptr(KV[batch_id, i2, 0, 0], "r"),
+                                2,
+                                i3 - i2,
+                            )
+                    rest = (rows // 4) * 4
+                    if rows % 4 >= 2:
+                        i0 = T.int32(idx[row_start + rest])
+                        i1 = T.int32(idx[row_start + rest + 1])
+                        T.assume(i0 >= 0)
+                        T.assume(i0 < i1)
+                        T.assume(i1 < kv_len)
                         _copy_kv_rows(
-                            T.access_ptr(nd[first, 0], "w"),
+                            T.access_ptr(nd[rest, 0], "w"),
                             T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
-                            4,
-                            stride,
+                            2,
+                            i1 - i0,
                         )
-                    else:
-                        _copy_pair(
-                            T.access_ptr(nd[first, 0], "w"),
-                            T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
-                            stride,
-                        )
-                        _copy_pair(
-                            T.access_ptr(nd[first + 2, 0], "w"),
-                            T.access_ptr(KV[batch_id, i2, 0, 0], "r"),
-                            i3 - i2,
-                        )
-                rest = (rows // 4) * 4
-                if rows % 4 >= 2:
-                    i0 = T.int32(idx[row_start + rest])
-                    i1 = T.int32(idx[row_start + rest + 1])
-                    T.assume(i0 >= 0)
-                    T.assume(i0 < i1)
-                    T.assume(i1 < kv_len)
-                    _copy_pair(
-                        T.access_ptr(nd[rest, 0], "w"),
-                        T.access_ptr(KV[batch_id, i0, 0, 0], "r"),
-                        i1 - i0,
-                    )
-                if rows % 2 != 0:
-                    tail = rows - 1
-                    index = T.int32(idx[row_start + tail])
-                    T.assume(index >= 0)
-                    T.assume(index < kv_len)
-                    T.copy(KV[batch_id, index, 0, :], nd[tail, :])
+                    if rows % 2 != 0:
+                        tail = rows - 1
+                        index = T.int32(idx[row_start + tail])
+                        T.assume(index >= 0)
+                        T.assume(index < kv_len)
+                        T.copy(KV[batch_id, index, 0, :], nd[tail, :])
             else:
                 for pair in T.Serial(rows // 2):
                     i0 = T.int32(idx[row_start + 2 * pair])
@@ -181,92 +219,15 @@ def dense_attention_next(
             T.copy(nd, nz[:16, :])
             T.copy(nz[:16, :], l1[row_start : row_start + 16, :])
 
-    @T.macro
-    def softmax_pack(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, valid_count):
-        # Linear work-size estimate from the validated 32-row hint, not a
-        # measured H128 cycle count. Device profiling remains authoritative.
-        with T.SimdVF(latency=735 * HEADS_PER_AIV // 32):
-            fp32_mask = S.pset(32, "PAT_ALL")
-            scalar_mask = S.pset(32, "PAT_VL1")
-            bf16_mask = S.pset(16, "PAT_VL128")
-            # A finite negative sentinel makes masked exp(score - max) zero
-            # for normal logits; it is not IEEE -inf.
-            mask_value = S.vdup(T.float32(-3.402823e38), accum_dtype, fp32_mask)
-            p_nz_ptr = S.make_ubuf_ptr(
-                T.access_ptr(P_nz_ub[0, 0], "w", HEADS_PER_AIV + 1, BLOCK_TOP_K),
-                dtype,
-            )
-            nz_stride = T.int32(((HEADS_PER_AIV + 1) << 16) | 1)
-            valid_lo = S.update_mask(T.uint32(T.min(valid_count, VECTOR_LANES)), width=32)
-            valid_hi = S.update_mask(T.uint32(T.max(valid_count - VECTOR_LANES, 0)), width=32)
+    from tileops._kernels.ascend.attention.dsa_attention_common import (
+        make_qk_blocks,
+        make_softmax_pack,
+    )
 
-            for head in range(HEADS_PER_AIV):
-                scores_lo = S.vmuls(
-                    S.vld(S_ub[head, 0], "NORM"), T.float32(SOFTMAX_SCALE), fp32_mask
-                )
-                scores_hi = S.vmuls(
-                    S.vld(S_ub[head, VECTOR_LANES], "NORM"),
-                    T.float32(SOFTMAX_SCALE),
-                    fp32_mask,
-                )
-                masked_lo = S.vsel(scores_lo, mask_value, valid_lo)
-                masked_hi = S.vsel(scores_hi, mask_value, valid_hi)
-                S.vsts(S_ub[head, 0], masked_lo, fp32_mask, "NORM_B32")
-                S.vsts(S_ub[head, VECTOR_LANES], masked_hi, fp32_mask, "NORM_B32")
-                max_acc = T.alloc_var("float32x64")
-                max_acc = S.vmax(masked_lo, masked_hi, fp32_mask)
-                # Online softmax: m_new = max(m_old, block_max).
-                old_max = S.vld(m_ub[head], "BRC_B32")
-                S.vsts(old_m_ub[head], old_max, scalar_mask, "ONEPT_B32")
-                max_acc = S.vmax(max_acc, old_max, fp32_mask)
-                row_max = S.vcmax(max_acc, fp32_mask)
-                S.vsts(m_ub[head], row_max, scalar_mask, "ONEPT_B32")
-
-            S.mem_bar("VST_VLD")
-
-            # Pack unnormalized P = exp(score - m_new) directly in BF16 NZ.
-            zeros = S.vdup(T.float32(0), accum_dtype, fp32_mask)
-            even_valid = S.update_mask(T.uint32((valid_count + 1) // 2), width=32)
-            odd_valid = S.update_mask(T.uint32(valid_count // 2), width=32)
-            for head in range(HEADS_PER_AIV):
-                row_max = S.vld(m_ub[head], "BRC_B32")
-                even_scores, odd_scores = S.vld2(S_ub[head, 0], "DINTLV_B32")
-                even_prob = S.vexpdif(even_scores, row_max, fp32_mask)
-                odd_prob = S.vexpdif(odd_scores, row_max, fp32_mask)
-                # Explicit zeroing is essential for all-empty rows: finite
-                # sentinel minus itself otherwise produces exp(0) == 1.
-                even_prob = S.vsel(even_prob, zeros, even_valid)
-                odd_prob = S.vsel(odd_prob, zeros, odd_valid)
-                sum_acc = S.vadd(even_prob, odd_prob, fp32_mask)
-                even_bf16 = S.vcvt(even_prob, dtype, fp32_mask, sat=False, part=0)
-                odd_bf16 = S.vcvt(odd_prob, dtype, fp32_mask, sat=False, part=1)
-                packed = S.vor(
-                    T.reinterpret(even_bf16, "uint16x128"),
-                    T.reinterpret(odd_bf16, "uint16x128"),
-                    bf16_mask,
-                )
-                p_nz_ptr = S.vsstb(
-                    T.reinterpret(packed, "bfloat16x128"),
-                    p_nz_ptr,
-                    nz_stride,
-                    bf16_mask,
-                    update=True,
-                )
-                prob_sum = S.vcadd(sum_acc, fp32_mask)
-                # alpha = exp(m_old - m_new); l_new = alpha * l_old + sum(P).
-                alpha = S.vexpdif(S.vld(old_m_ub[head], "BRC_B32"), row_max, fp32_mask)
-                S.vsts(alpha_ub[head], alpha, scalar_mask, "ONEPT_B32")
-                if FMA:
-                    denominator = S.alloc_var("float32")
-                    denominator = S.vld(l_ub[head], "BRC_B32")
-                    S.vmadd(denominator, alpha, prob_sum, scalar_mask)
-                else:
-                    denominator = S.vadd(
-                        S.vmul(S.vld(l_ub[head], "BRC_B32"), alpha, fp32_mask),
-                        prob_sum,
-                        scalar_mask,
-                    )
-                S.vsts(l_ub[head], denominator, scalar_mask, "ONEPT_B32")
+    qk_blocks = make_qk_blocks(512, QK_WIDTH)
+    softmax_pack = make_softmax_pack(
+        HEADS_PER_AIV, BLOCK_TOP_K, VECTOR_LANES, SOFTMAX_SCALE, dtype, accum_dtype, FMA
+    )
 
     @T.macro
     def softmax_registers(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, valid_count):
@@ -442,10 +403,7 @@ def dense_attention_next(
                 count = T.max(T.min(Lengths[b, t, 0] - tile * 128, 128), 0)
                 T.copy(Indices[b, t, 0, tile * 128 : (tile + 1) * 128], idx)
                 gather(b, tile * 128, count, sid, KV, idx, kv_nd, kv_nz, kv_l1)
-                for kd in T.serial(512 // QK_WIDTH):
-                    T.copy(q_l1[:, kd * QK_WIDTH : (kd + 1) * QK_WIDTH], qa)
-                    T.copy(kv_l1[:, kd * QK_WIDTH : (kd + 1) * QK_WIDTH], kb)
-                    T.gemm(qa, kb, score_c, transpose_B=True, clear_accum=kd == 0)
+                qk_blocks(q_l1, kv_l1, qa, kb, score_c)
                 T.dual_copy(score_c, scores[:HEADS_PER_AIV, :])
                 if profile == "registers":
                     softmax_registers(scores, prob, maxima, denom, alpha, count)
@@ -827,13 +785,21 @@ def compact_indices(indices, kv_len, start, vector_cores):
 
 
 @functools.lru_cache(maxsize=32)
-def compile_attention(batch, seq, heads, kv_len, topk, scale, cores, device, wide_qk=False):
+def compile_attention(batch, seq, heads, kv_len, topk, scale, cores, device):
     import tilelang
 
     target = tilelang.tvm.target.Target("ascend")
     with target:
         program = dense_attention_next(
-            batch, seq, heads, kv_len, topk, scale, cores, "reciprocal", wide_qk=wide_qk
+            batch,
+            seq,
+            heads,
+            kv_len,
+            topk,
+            scale,
+            cores,
+            "kv_coalesced_dma" if heads == 128 and topk == 1024 else "reciprocal",
+            wide_qk=False,
         )
         return tilelang.compile(program, target=target, out_idx=[])
 
@@ -846,9 +812,8 @@ def forward_d512(q, kv, indices, start, scale, cube_cores, vector_cores):
     else:
         selected, lengths = compact_indices(indices, kv_len, start, vector_cores)
     out = q.new_empty((batch, seq, heads, 512))
-    wide_qk = heads == 128
     attention = compile_attention(
-        batch, seq, heads, kv_len, selected.shape[-1], scale, cube_cores, q.device.index, wide_qk
+        batch, seq, heads, kv_len, selected.shape[-1], scale, cube_cores, q.device.index
     )
     attention(q.contiguous(), kv.contiguous(), selected, lengths, out)
     return out

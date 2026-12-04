@@ -22,7 +22,7 @@ def paged_attention_core(
     plan = dict(head_tile=64, wide_pv=True, share_scratch=False, staging_versions=1)
     qk_dim = 576
     # Three equal K reductions cover the full 576-dimensional query.
-    qk_chunk = 192
+    qk_chunk = 128 if inline_kv else 64
     if variant != "wide64":
         raise ValueError("PV256 requires H64 wide64")
     if min(batch, seq, kv_len, topk) <= 0 or topk % 128:
@@ -69,99 +69,22 @@ def paged_attention_core(
             decode_shared_kv(raw_codes, raw_scales, raw_rope, nz)
             T.copy(nz[:16, :], l1[row_start : row_start + 16, :])
 
-    @T.macro
-    def softmax_pack(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, valid_count):
-        # Linear work-size estimate from the validated 32-row hint, not a
-        # measured H128 cycle count. Device profiling remains authoritative.
-        with T.SimdVF(latency=735 * HEADS_PER_AIV // 32):
-            fp32_mask = S.pset(32, "PAT_ALL")
-            scalar_mask = S.pset(32, "PAT_VL1")
-            bf16_mask = S.pset(16, "PAT_VL128")
-            # A finite negative sentinel makes masked exp(score - max) zero
-            # for normal logits; it is not IEEE -inf.
-            mask_value = S.vdup(T.float32(-3.402823e38), accum_dtype, fp32_mask)
-            p_nz_ptr = S.make_ubuf_ptr(
-                T.access_ptr(P_nz_ub[0, 0], "w", HEADS_PER_AIV + 1, BLOCK_TOP_K),
-                dtype,
-            )
-            nz_stride = T.int32(((HEADS_PER_AIV + 1) << 16) | 1)
-            valid_lo = S.update_mask(T.uint32(T.min(valid_count, VECTOR_LANES)), width=32)
-            valid_hi = S.update_mask(T.uint32(T.max(valid_count - VECTOR_LANES, 0)), width=32)
+    from tileops._kernels.ascend.attention.dsa_attention_common import (
+        make_qk_blocks,
+        make_softmax_pack,
+    )
 
-            for head in range(HEADS_PER_AIV):
-                scores_lo = S.vmuls(
-                    S.vld(S_ub[head, 0], "NORM"), T.float32(SOFTMAX_SCALE), fp32_mask
-                )
-                scores_hi = S.vmuls(
-                    S.vld(S_ub[head, VECTOR_LANES], "NORM"),
-                    T.float32(SOFTMAX_SCALE),
-                    fp32_mask,
-                )
-                masked_lo = S.vsel(scores_lo, mask_value, valid_lo)
-                masked_hi = S.vsel(scores_hi, mask_value, valid_hi)
-                S.vsts(S_ub[head, 0], masked_lo, fp32_mask, "NORM_B32")
-                S.vsts(S_ub[head, VECTOR_LANES], masked_hi, fp32_mask, "NORM_B32")
-                max_acc = T.alloc_var("float32x64")
-                max_acc = S.vmax(masked_lo, masked_hi, fp32_mask)
-                # Online softmax: m_new = max(m_old, block_max).
-                old_max = S.vld(m_ub[head], "BRC_B32")
-                S.vsts(old_m_ub[head], old_max, scalar_mask, "ONEPT_B32")
-                max_acc = S.vmax(max_acc, old_max, fp32_mask)
-                row_max = S.vcmax(max_acc, fp32_mask)
-                S.vsts(m_ub[head], row_max, scalar_mask, "ONEPT_B32")
-
-            S.mem_bar("VST_VLD")
-
-            # Pack unnormalized P = exp(score - m_new) directly in BF16 NZ.
-            zeros = S.vdup(T.float32(0), accum_dtype, fp32_mask)
-            even_valid = S.update_mask(T.uint32((valid_count + 1) // 2), width=32)
-            odd_valid = S.update_mask(T.uint32(valid_count // 2), width=32)
-            for head in range(HEADS_PER_AIV):
-                row_max = S.vld(m_ub[head], "BRC_B32")
-                even_scores, odd_scores = S.vld2(S_ub[head, 0], "DINTLV_B32")
-                even_prob = S.vexpdif(even_scores, row_max, fp32_mask)
-                odd_prob = S.vexpdif(odd_scores, row_max, fp32_mask)
-                # Explicit zeroing is essential for all-empty rows: finite
-                # sentinel minus itself otherwise produces exp(0) == 1.
-                even_prob = S.vsel(even_prob, zeros, even_valid)
-                odd_prob = S.vsel(odd_prob, zeros, odd_valid)
-                sum_acc = S.vadd(even_prob, odd_prob, fp32_mask)
-                even_bf16 = S.vcvt(even_prob, dtype, fp32_mask, sat=False, part=0)
-                odd_bf16 = S.vcvt(odd_prob, dtype, fp32_mask, sat=False, part=1)
-                packed = S.vor(
-                    T.reinterpret(even_bf16, "uint16x128"),
-                    T.reinterpret(odd_bf16, "uint16x128"),
-                    bf16_mask,
-                )
-                p_nz_ptr = S.vsstb(
-                    T.reinterpret(packed, "bfloat16x128"),
-                    p_nz_ptr,
-                    nz_stride,
-                    bf16_mask,
-                    update=True,
-                )
-                prob_sum = S.vcadd(sum_acc, fp32_mask)
-                # alpha = exp(m_old - m_new); l_new = alpha * l_old + sum(P).
-                alpha = S.vexpdif(S.vld(old_m_ub[head], "BRC_B32"), row_max, fp32_mask)
-                S.vsts(alpha_ub[head], alpha, scalar_mask, "ONEPT_B32")
-                denominator = S.vadd(
-                    S.vmul(S.vld(l_ub[head], "BRC_B32"), alpha, fp32_mask),
-                    prob_sum,
-                    scalar_mask,
-                )
-                S.vsts(l_ub[head], denominator, scalar_mask, "ONEPT_B32")
+    # Inline KV handles the 64-wide RoPE tail separately.
+    qk_blocks = make_qk_blocks(qk_dim - 64 if inline_kv else qk_dim, qk_chunk)
+    softmax_pack = make_softmax_pack(
+        HEADS_PER_AIV, BLOCK_TOP_K, VECTOR_LANES, SOFTMAX_SCALE, dtype, accum_dtype
+    )
 
     @T.macro
     def pv_chunk(vd, kv_l1, pa, vb, cc, partial):
-        T.copy(kv_l1[:, vd * 256 : (vd + 1) * 256], vb)
+        T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb)
         T.gemm(pa, vb, cc, transpose_B=False, clear_accum=True)
-        T.dual_copy(cc, partial[:, vd * 256 : (vd + 1) * 256])
-
-    @T.macro
-    def qk_step(offset, clear, q_l1, kv_l1, qa, kb, score_c):
-        T.copy(q_l1[:, offset : offset + qk_chunk], qa)
-        T.copy(kv_l1[:, offset : offset + qk_chunk], kb[:, :192])
-        T.gemm(qa, kb[:, :192], score_c, transpose_B=True, clear_accum=clear)
+        T.dual_copy(cc, partial[:, vd * 128 : (vd + 1) * 128])
 
     kv_shape = (kv_len, 656) if inline_kv else (batch, kv_len, 1, qk_dim)
     kv_dtype = "uint8" if inline_kv else dtype
@@ -181,15 +104,15 @@ def paged_attention_core(
             kv_l1 = T.alloc_l1((128, qk_dim), dtype)
             p_l1 = T.alloc_l1((M, 128), dtype)
             qa = T.alloc_l0a((M, qk_chunk), dtype)
-            kb = T.alloc_l0b((128, 256), dtype)
+            kb = T.alloc_l0b((128, qk_chunk), dtype)
             pa = T.alloc_l0a((M, 128), dtype)
-            vb = T.view(kb, (128, 256), dtype=dtype)
+            vb = T.alloc_l0b((128, 128), dtype)
             score_c = T.alloc_l0c((M, 128), accum_dtype)
             # Separate ordinary 2D tiles retain the validated MAD interface;
             # no nonzero-origin trailing C slice or higher-rank C is required.
-            values_c = T.alloc_l0c((M, 256), accum_dtype)
+            values_c = T.alloc_l0c((M, 128), accum_dtype)
             if WIDE:
-                values_c1 = T.alloc_l0c((M, 256), accum_dtype)
+                values_c1 = T.alloc_l0c((M, 128), accum_dtype)
             if inline_kv:
                 raw = T.alloc_shared((16, 672), "uint8")
                 raw_words = T.view(raw, (16, 168), dtype="uint32")
@@ -285,15 +208,19 @@ def paged_attention_core(
                         T.copy(KV[b, tile * 128 : (tile + 1) * 128, 0, :], kv_l1)
                     else:
                         gather(b, tile, count, sid, KV, kv_nd, kv_nz, kv_l1)
-                    qk_step(0, True, q_l1, kv_l1, qa, kb, score_c)
-                    qk_step(192, False, q_l1, kv_l1, qa, kb, score_c)
-                    qk_step(384, False, q_l1, kv_l1, qa, kb, score_c)
+                    qk_blocks(q_l1, kv_l1, qa, kb, score_c)
+                    if inline_kv:
+                        T.copy(q_l1[:, 512:576], qa[:, :64])
+                        T.copy(kv_l1[:, 512:576], kb[:, :64])
+                        T.gemm(qa[:, :64], kb[:, :64], score_c, transpose_B=True, clear_accum=False)
                     T.dual_copy(score_c, scores)
                     softmax_pack(scores, prob, maxima, denom, alpha, old_m, count)
                     T.dual_copy(prob[:HEADS_PER_AIV, :], p_l1)
                     T.copy(p_l1, pa)
                     pv_chunk(0, kv_l1, pa, vb, values_c, partial)
                     pv_chunk(1, kv_l1, pa, vb, values_c1, partial)
+                    pv_chunk(2, kv_l1, pa, vb, values_c, partial)
+                    pv_chunk(3, kv_l1, pa, vb, values_c1, partial)
                     if WIDE:
                         # All PV chunks are ready: one VF updates the full numerator.
                         with T.SimdVF():

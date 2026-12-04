@@ -83,8 +83,8 @@ def paged_attention_inline_split(
         raise ValueError("expected H128 fused128")
     plan = dict(head_tile=128, wide_pv=False, share_scratch=True, staging_versions=1)
     qk_dim = 576
-    # Four full latent chunks followed by an exact 64-column RoPE tail.
-    qk_chunk = 192
+    # QK64 and independent L0B allocations avoid cross-layout aliases.
+    qk_chunk = 64
     if min(batch, seq, kv_len, topk) <= 0 or topk % 128:
         raise ValueError("positive dimensions and K multiple of 128 required")
     M = plan["head_tile"]
@@ -101,6 +101,7 @@ def paged_attention_inline_split(
     jobs = batch * seq * head_tiles
     cores = min(jobs, num_blocks)
     blocks = topk // 128
+    fp32_partial = query_splits == 4
     overlap = schedule in ("overlap", "balanced_split")
     balanced_split = schedule == "balanced_split"
     metadata_batch = batch // query_splits if balanced_split else batch
@@ -156,92 +157,20 @@ def paged_attention_inline_split(
                     decode_shared_kv(raw_codes, raw_scales, raw_rope, nz)
                 T.copy(nz[:16, :], l1[row_start : row_start + 16, :])
 
-    @T.macro
-    def softmax_pack(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, valid_count):
-        # Linear work-size estimate from the validated 32-row hint, not a
-        # measured H128 cycle count. Device profiling remains authoritative.
-        with T.SimdVF(latency=735 * HEADS_PER_AIV // 32):
-            fp32_mask = S.pset(32, "PAT_ALL")
-            scalar_mask = S.pset(32, "PAT_VL1")
-            bf16_mask = S.pset(16, "PAT_VL128")
-            # A finite negative sentinel makes masked exp(score - max) zero
-            # for normal logits; it is not IEEE -inf.
-            mask_value = S.vdup(T.float32(-3.402823e38), accum_dtype, fp32_mask)
-            p_nz_ptr = S.make_ubuf_ptr(
-                T.access_ptr(P_nz_ub[0, 0], "w", HEADS_PER_AIV + 1, BLOCK_TOP_K),
-                dtype,
-            )
-            nz_stride = T.int32(((HEADS_PER_AIV + 1) << 16) | 1)
-            valid_lo = S.update_mask(T.uint32(T.min(valid_count, VECTOR_LANES)), width=32)
-            valid_hi = S.update_mask(T.uint32(T.max(valid_count - VECTOR_LANES, 0)), width=32)
+    from tileops._kernels.ascend.attention.dsa_attention_common import (
+        make_qk_blocks,
+        make_softmax_pack,
+    )
 
-            for head in range(HEADS_PER_AIV):
-                scores_lo = S.vmuls(
-                    S.vld(S_ub[head, 0], "NORM"), T.float32(SOFTMAX_SCALE), fp32_mask
-                )
-                scores_hi = S.vmuls(
-                    S.vld(S_ub[head, VECTOR_LANES], "NORM"),
-                    T.float32(SOFTMAX_SCALE),
-                    fp32_mask,
-                )
-                masked_lo = S.vsel(scores_lo, mask_value, valid_lo)
-                masked_hi = S.vsel(scores_hi, mask_value, valid_hi)
-                S.vsts(S_ub[head, 0], masked_lo, fp32_mask, "NORM_B32")
-                S.vsts(S_ub[head, VECTOR_LANES], masked_hi, fp32_mask, "NORM_B32")
-                max_acc = T.alloc_var("float32x64")
-                max_acc = S.vmax(masked_lo, masked_hi, fp32_mask)
-                # Online softmax: m_new = max(m_old, block_max).
-                old_max = S.vld(m_ub[head], "BRC_B32")
-                S.vsts(old_m_ub[head], old_max, scalar_mask, "ONEPT_B32")
-                max_acc = S.vmax(max_acc, old_max, fp32_mask)
-                row_max = S.vcmax(max_acc, fp32_mask)
-                S.vsts(m_ub[head], row_max, scalar_mask, "ONEPT_B32")
-
-            S.mem_bar("VST_VLD")
-
-            # Pack unnormalized P = exp(score - m_new) directly in BF16 NZ.
-            zeros = S.vdup(T.float32(0), accum_dtype, fp32_mask)
-            even_valid = S.update_mask(T.uint32((valid_count + 1) // 2), width=32)
-            odd_valid = S.update_mask(T.uint32(valid_count // 2), width=32)
-            for head in range(HEADS_PER_AIV):
-                row_max = S.vld(m_ub[head], "BRC_B32")
-                even_scores, odd_scores = S.vld2(S_ub[head, 0], "DINTLV_B32")
-                even_prob = S.vexpdif(even_scores, row_max, fp32_mask)
-                odd_prob = S.vexpdif(odd_scores, row_max, fp32_mask)
-                # Explicit zeroing is essential for all-empty rows: finite
-                # sentinel minus itself otherwise produces exp(0) == 1.
-                even_prob = S.vsel(even_prob, zeros, even_valid)
-                odd_prob = S.vsel(odd_prob, zeros, odd_valid)
-                sum_acc = S.vadd(even_prob, odd_prob, fp32_mask)
-                even_bf16 = S.vcvt(even_prob, dtype, fp32_mask, sat=False, part=0)
-                odd_bf16 = S.vcvt(odd_prob, dtype, fp32_mask, sat=False, part=1)
-                packed = S.vor(
-                    T.reinterpret(even_bf16, "uint16x128"),
-                    T.reinterpret(odd_bf16, "uint16x128"),
-                    bf16_mask,
-                )
-                p_nz_ptr = S.vsstb(
-                    T.reinterpret(packed, "bfloat16x128"),
-                    p_nz_ptr,
-                    nz_stride,
-                    bf16_mask,
-                    update=True,
-                )
-                prob_sum = S.vcadd(sum_acc, fp32_mask)
-                # alpha = exp(m_old - m_new); l_new = alpha * l_old + sum(P).
-                alpha = S.vexpdif(S.vld(old_m_ub[head], "BRC_B32"), row_max, fp32_mask)
-                S.vsts(alpha_ub[head], alpha, scalar_mask, "ONEPT_B32")
-                denominator = S.vadd(
-                    S.vmul(S.vld(l_ub[head], "BRC_B32"), alpha, fp32_mask),
-                    prob_sum,
-                    scalar_mask,
-                )
-                S.vsts(l_ub[head], denominator, scalar_mask, "ONEPT_B32")
+    qk_blocks = make_qk_blocks(qk_dim, qk_chunk)
+    softmax_pack = make_softmax_pack(
+        HEADS_PER_AIV, BLOCK_TOP_K, VECTOR_LANES, SOFTMAX_SCALE, dtype, accum_dtype
+    )
 
     @T.macro
     def pv_chunk(vd, kv_l1, pa, vb, cc, partial):
-        T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb[:128, :])
-        T.gemm(pa[:128, :], vb[:128, :], cc, transpose_B=False, clear_accum=True)
+        T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb)
+        T.gemm(pa, vb, cc, transpose_B=False, clear_accum=True)
         T.dual_copy(cc, partial[:, vd * 128 : (vd + 1) * 128])
 
     out_shape = (batch, 2, HEADS_PER_AIV, 512) if balanced_split else (batch, seq, heads, 512)
@@ -253,7 +182,7 @@ def paged_attention_inline_split(
         KV: T.Tensor((kv_len, 656), "uint8"),
         Indices: T.Tensor((metadata_batch, seq, 1, topk), "int32"),
         Lengths: T.Tensor((metadata_batch, seq, 8), "int32"),
-        Output: T.Tensor(out_shape, dtype),
+        Output: T.Tensor(out_shape, accum_dtype if fp32_partial else dtype),
         LSE: T.Tensor(lse_shape, accum_dtype),
     ):
         LSE_flat = T.reshape(LSE, (batch * seq * heads,))
@@ -263,8 +192,8 @@ def paged_attention_inline_split(
             p_l1 = T.alloc_l1((M, 128), dtype)
             qa = T.alloc_l0a((M, qk_chunk), dtype)
             kb = T.alloc_l0b((128, qk_chunk), dtype)
-            pa = T.view(qa, (192, M), dtype=dtype)
-            vb = T.view(kb, (192, 128), dtype=dtype)
+            pa = T.alloc_l0a((M, 128), dtype)
+            vb = T.alloc_l0b((128, 128), dtype)
             score_c = T.alloc_l0c((M, 128), accum_dtype)
             # Separate ordinary 2D tiles retain the validated MAD interface;
             # no nonzero-origin trailing C slice or higher-rank C is required.
@@ -400,14 +329,11 @@ def paged_attention_inline_split(
                         raw_scales,
                         raw_rope,
                     )
-                for kd in T.serial(qk_dim // qk_chunk):
-                    T.copy(q_l1[:, kd * qk_chunk : (kd + 1) * qk_chunk], qa)
-                    T.copy(kv_l1[:, kd * qk_chunk : (kd + 1) * qk_chunk], kb)
-                    T.gemm(qa, kb, score_c, transpose_B=True, clear_accum=kd == 0)
+                qk_blocks(q_l1, kv_l1, qa, kb, score_c)
                 T.dual_copy(score_c, scores)
                 softmax_pack(scores, prob, maxima, denom, alpha, old_m, count)
                 T.dual_copy(prob[:HEADS_PER_AIV, :], p_l1)
-                T.copy(p_l1, pa[:128, :])
+                T.copy(p_l1, pa)
                 if WIDE:
                     pv_chunk(0, kv_l1, pa, vb, values_c, partial)
                     pv_chunk(1, kv_l1, pa, vb, values_c1, partial)
@@ -415,10 +341,8 @@ def paged_attention_inline_split(
                     pv_chunk(3, kv_l1, pa, vb, values_c3, partial)
                 else:
                     for vd in T.unroll(4):
-                        T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb[:128, :])
-                        T.gemm(
-                            pa[:128, :], vb[:128, :], values_c, transpose_B=False, clear_accum=True
-                        )
+                        T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb)
+                        T.gemm(pa, vb, values_c, transpose_B=False, clear_accum=True)
                         T.dual_copy(values_c, partial)
                         with T.SimdVF():
                             mask = S.pset(32, "PAT_ALL")
@@ -460,9 +384,14 @@ def paged_attention_inline_split(
                             inverse = S.vdiv(S.vdup(T.float32(1), "float32", mask), divisor, mask)
                             for col in range(0, 512, 64):
                                 normalized = S.vmul(S.vld(accum[r, col], "NORM"), inverse, mask)
-                                packed_out = S.vcvt(normalized, dtype, mask, sat=False)
-                                S.vsts(output[r, col], packed_out, mask, "PK_B32")
-                    if balanced_split:
+                                if fp32_partial:
+                                    S.vsts(accum[r, col], normalized, mask, "NORM_B32")
+                                else:
+                                    packed_out = S.vcvt(normalized, dtype, mask, sat=False)
+                                    S.vsts(output[r, col], packed_out, mask, "PK_B32")
+                    if fp32_partial:
+                        T.dual_copy(accum, Output[b, t, ht * M : (ht + 1) * M, :])
+                    elif balanced_split:
                         T.copy(output[:HEADS_PER_AIV, :], Output[b, sid, :, :])
                     else:
                         T.dual_copy(
@@ -499,7 +428,7 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
     import tilelang.ascend.language as T
     from tilelang.ascend.language import simd as S
 
-    partial_dtype = "bfloat16" if heads == 128 else "float32"
+    partial_dtype = "bfloat16" if heads == 128 and splits != 4 else "float32"
     first_split_init = first_split_init and heads == 128 and splits > 1
     tile = 16
     jobs = rows * (heads // tile)
@@ -561,7 +490,10 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
                         for r in range(tile):
                             weight = S.vld(weights[0, r], "BRC_B32")
                             for col in range(0, 512, 64):
-                                v = S.vcvt(S.vld(values[r, col], "UNPK_B16"), "float32")
+                                if partial_dtype == "bfloat16":
+                                    v = S.vcvt(S.vld(values[r, col], "UNPK_B16"), "float32")
+                                else:
+                                    v = S.vld(values[r, col], "NORM")
                                 S.vsts(accum[r, col], S.vmul(v, weight, mask), mask, "NORM_B32")
                 for split in T.Serial(1 if first_split_init else 0, splits - 1):
                     T.copy(Part[row, split, start : start + tile, :], values)
@@ -570,7 +502,7 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
                         for r in range(tile):
                             weight = S.vld(weights[split, r], "BRC_B32")
                             for col in range(0, 512, 64):
-                                if heads == 128:
+                                if partial_dtype == "bfloat16":
                                     loaded = S.vcvt(S.vld(values[r, col], "UNPK_B16"), "float32")
                                     value = S.vmul(loaded, weight, mask)
                                 else:
@@ -584,7 +516,7 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
                         weight = S.vld(weights[splits - 1, r], "BRC_B32")
                         inverse = S.vld(inverse_ub[r], "BRC_B32")
                         for col in range(0, 512, 64):
-                            if heads == 128:
+                            if partial_dtype == "bfloat16":
                                 loaded = S.vcvt(S.vld(values[r, col], "UNPK_B16"), "float32")
                             else:
                                 loaded = S.vld(values[r, col], "NORM")
@@ -599,14 +531,98 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
     return main
 
 
+def merge2_register_builder(rows, splits, heads, cores, first_split_init=False):
+    import tilelang.ascend.language as T
+    from tilelang.ascend.language import simd as S
+
+    assert splits == 2 and heads == 128 and first_split_init
+    partial_dtype = "bfloat16" if heads == 128 else "float32"
+    first_split_init = first_split_init and heads == 128 and splits > 1
+    tile = 16
+    jobs = rows * (heads // tile)
+    blocks = min(jobs, cores)
+
+    @T.prim_func
+    def main(
+        Part: T.Tensor((rows, splits, heads, 512), partial_dtype),
+        Log: T.Tensor((rows, splits, heads), "float32"),
+        Out: T.Tensor((rows, heads, 512), "bfloat16"),
+        Lse: T.Tensor((rows, heads), "float32"),
+    ):
+        with T.Kernel(blocks) as bx:
+            logs = T.alloc_shared((splits, 64), "float32")
+            weights = T.alloc_shared((splits, 64), "float32")
+            inverse_ub = T.alloc_shared((64,), "float32")
+            merged_lse = T.alloc_shared((64,), "float32")
+            values = T.alloc_shared((tile, 512), partial_dtype)
+            other = T.alloc_shared((tile, 512), partial_dtype)
+            packed = T.alloc_shared((tile, 512), "bfloat16")
+            for task in T.Serial(T.ceildiv(jobs - bx, blocks)):
+                job = task * blocks + bx
+                row = job // (heads // tile)
+                start = job % (heads // tile) * tile
+                with T.SimdVF():
+                    T.fill(logs, -T.infinity("float32"))
+                for split in T.Serial(splits):
+                    T.copy(Log[row, split, start : start + tile], logs[split, :tile])
+                with T.SimdVF():
+                    mask = S.pset(32, "PAT_ALL")
+                    # Finite max avoids -inf - -inf for an entirely empty head.
+                    mx = T.alloc_var("float32x64")
+                    mx = S.vdup(T.float32(-3.402823e38), "float32", mask)
+                    for split in range(splits):
+                        mx = S.vmax(mx, S.vld(logs[split, 0], "NORM"), mask)
+                    total = T.alloc_var("float32x64")
+                    total = S.vdup(T.float32(0), "float32", mask)
+                    for split in range(splits):
+                        weight = S.vexpdif(S.vld(logs[split, 0], "NORM"), mx, mask)
+                        S.vsts(weights[split, 0], weight, mask, "NORM_B32")
+                        total = S.vadd(total, weight, mask)
+                    divisor = S.vmaxs(total, T.float32(1e-30), mask)
+                    inv = S.vdiv(S.vdup(T.float32(1), "float32", mask), divisor, mask)
+                    S.vsts(inverse_ub[0], inv, mask, "NORM_B32")
+                    log_total = S.vadd(S.vln(total, mask), mx, mask)
+                    positive = S.vcmps(total, T.float32(0), mask, op="gt")
+                    log_total = S.vsel(
+                        log_total,
+                        S.vdup(-T.infinity("float32"), "float32", mask),
+                        positive,
+                    )
+                    S.vsts(merged_lse[0], log_total, mask, "NORM_B32")
+                T.copy(Part[row, 0, start : start + tile, :], values)
+                T.copy(Part[row, 1, start : start + tile, :], other)
+                with T.SimdVF():
+                    mask = S.pset(32, "PAT_ALL")
+                    for r in range(tile):
+                        w0 = S.vld(weights[0, r], "BRC_B32")
+                        w1 = S.vld(weights[1, r], "BRC_B32")
+                        inv = S.vld(inverse_ub[r], "BRC_B32")
+                        for col in range(0, 512, 64):
+                            v0 = S.vcvt(S.vld(values[r, col], "UNPK_B16"), "float32")
+                            v1 = S.vcvt(S.vld(other[r, col], "UNPK_B16"), "float32")
+                            summed = S.vadd(S.vmul(v0, w0, mask), S.vmul(v1, w1, mask), mask)
+                            value = S.vmul(summed, inv, mask)
+                            S.vsts(
+                                packed[r, col],
+                                S.vcvt(value, "bfloat16", mask, sat=False),
+                                mask,
+                                "PK_B32",
+                            )
+                T.copy(packed[:tile, :], Out[row, start : start + tile, :])
+                T.copy(merged_lse[:tile], Lse[row, start : start + tile])
+
+    return main
+
+
 @functools.lru_cache(maxsize=32)
-def compile_merge(rows, splits, heads, cores, device, first_split_init=False):
+def compile_merge(rows, splits, heads, cores, device, first_split_init=False, register_merge=False):
     import tilelang
 
     target = tilelang.tvm.target.Target("ascend")
+    builder = merge2_register_builder if register_merge else merge_builder
     with target:
         return tilelang.compile(
-            merge_builder(rows, splits, heads, cores, first_split_init), target=target, out_idx=[]
+            builder(rows, splits, heads, cores, first_split_init), target=target, out_idx=[]
         )
 
 
@@ -664,7 +680,9 @@ def forward_h128(
     part = physical.shape[-1]
     query = q.reshape(rows, 1, heads, depth).contiguous()
     packed = cache.reshape(-1, 656).contiguous()
-    partial = q.new_empty((rows * splits, 1, heads, 512))
+    partial = q.new_empty(
+        (rows * splits, 1, heads, 512), dtype=torch.float32 if splits == 4 else q.dtype
+    )
     logs = torch.empty((rows * splits, 1, heads), dtype=torch.float32, device=q.device)
     out = q.new_empty((rows, heads, 512))
     lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
@@ -672,8 +690,17 @@ def forward_h128(
     attention = compile_attention(
         rows, packed.shape[0], part, scale, cube_cores, device, splits, schedule
     )
+    register_merge = (
+        schedule == "balanced_split" and splits == 2 and heads == 128 and first_split_init
+    )
     merge = compile_merge(
-        rows, splits, heads, vector_cores, device, first_split_init or splits == 4
+        rows,
+        splits,
+        heads,
+        vector_cores,
+        device,
+        first_split_init or splits == 4,
+        register_merge,
     )
     if schedule == "balanced_split":
         attention(
