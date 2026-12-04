@@ -167,18 +167,29 @@ class DSASeparateKVWorkload(CallWorkload):
 
     def ref_program(self, q, k, v, indices, attention_mask):
         batch, heads, seq, dim = q.shape
-        output = torch.empty((batch, seq, heads, dim), device=q.device, dtype=torch.float32)
+        output = torch.empty((batch, seq, heads, dim), device=q.device, dtype=q.dtype)
+
+        # Bound gathered FP32 scratch by the tile dimensions, even for long prefill.
+        queries_per_tile = 4
+        heads_per_tile = 8
         for b in range(batch):
-            for row in range(seq):
-                selected = indices[b, row].long()
-                key_rows = k[b].index_select(1, selected).float()
-                value_rows = v[b].index_select(1, selected).float()
-                keep = attention_mask[b, 0, row].index_select(0, selected)
-                scores = torch.einsum("hd,hkd->hk", q[b, :, row].float(), key_rows) * 0.0625
-                scores = scores.masked_fill(~keep, float("-inf"))
-                weights = torch.nan_to_num(scores.softmax(dim=-1), nan=0.0)
-                output[b, row] = torch.einsum("hk,hkd->hd", weights, value_rows)
-        return output.to(q.dtype)
+            for row in range(0, seq, queries_per_tile):
+                queries = slice(row, row + queries_per_tile)
+                selected = indices[b, queries].long()
+                keep = attention_mask[b, 0, queries].gather(1, selected)
+                for head in range(0, heads, heads_per_tile):
+                    group = slice(head, head + heads_per_tile)
+                    query_rows = q[b, group, queries].float()
+                    key_rows = k[b, group][:, selected, :].float()
+                    scores = torch.einsum("hqd,hqkd->hqk", query_rows, key_rows) * 0.0625
+                    scores = scores.masked_fill(~keep, float("-inf"))
+                    weights = torch.nan_to_num(scores.softmax(dim=-1), nan=0.0)
+                    del key_rows
+                    value_rows = v[b, group][:, selected, :].float()
+                    result = torch.einsum("hqk,hqkd->qhd", weights, value_rows)
+                    output[b, queries, group] = result.to(q.dtype)
+                    del value_rows
+        return output
 
     def verification(self, *inputs):
         from workloads.numerics import Exact

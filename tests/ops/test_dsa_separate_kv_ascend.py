@@ -28,7 +28,9 @@ def _drop_first_row_and_keep_second(inputs):
 def _check(workload, inputs, batch, seq):
     """Run the op against the workload reference and check the output contract."""
     expected = workload.ref_program(*inputs)
-    actual = DSASeparateKVFwdOp()(*(tensor.to(torch.device(run_device())) for tensor in inputs))
+    op = DSASeparateKVFwdOp()
+    actual = op(*(tensor.to(torch.device(run_device())) for tensor in inputs))
+    assert [type(kernel).__name__ for kernel in op.iter_kernels()] == ["AscendDSASeparateKVKernel"]
     actual = actual.cpu()
     assert actual.shape == (batch, seq, 64, 256)
     assert actual.dtype == torch.bfloat16
