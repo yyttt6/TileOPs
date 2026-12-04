@@ -12,6 +12,9 @@ def build(B, H, HV, K, V, dtype, scale, initial):
     jobs = B * HV
     grid = min(64, jobs)
 
+    initial_shape = (B, HV, K, V) if initial else (B, 1, H, K)
+    initial_dtype = "float32" if initial else dtype
+
     @T.prim_func
     def main(
         Q: T.Tensor((B, 1, H, K), dtype),
@@ -19,7 +22,7 @@ def build(B, H, HV, K, V, dtype, scale, initial):
         VV: T.Tensor((B, 1, HV, V), dtype),
         Beta: T.Tensor((B, 1, HV), dtype),
         G: T.Tensor((B, 1, HV), dtype),
-        H0: T.Tensor((B, HV, K, V), "float32"),
+        H0: T.Tensor(initial_shape, initial_dtype),
         O: T.Tensor((B, 1, HV, V), dtype),
         HT: T.Tensor((B, HV, K, V), "float32"),
     ):
