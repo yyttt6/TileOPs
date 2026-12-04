@@ -252,6 +252,28 @@ class AscendDeltaNetKernel(Kernel, DeltaNetFwdInterface):
                 raise ValueError(
                     "cu_seqlens must be nondecreasing prefix offsets covering the sequence"
                 )
+        if (
+            c.seq_len == 1
+            and initial_state is None
+            and cu_seqlens is None
+            and not c.l2norm
+            and c.dim_k == 128
+            and c.dim_v == 128
+            and c.batch * c.heads >= 64
+        ):
+            from tileops._kernels.ascend.linear_attention._kmajor_decode import build as decode
+
+            self.compiled = decode(
+                c.batch,
+                c.heads,
+                c.heads,
+                c.dim_k,
+                c.dim_v,
+                str(c.dtype).removeprefix("torch."),
+                c.scale,
+                False,
+            )
+            return self.compiled(q, k, v, beta, beta, q)
         self.compiled = select_pipeline(
             c.batch,
             c.seq_len,

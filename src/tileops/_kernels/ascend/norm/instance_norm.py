@@ -31,6 +31,18 @@ else:
             supported,
         )
 
+        if (
+            dtype == "float32"
+            and channels == groups
+            and not weighted
+            and not biased
+            and (batch * channels) % 8 == 0
+            and 128 < spatial <= 1024
+            and spatial % 8 == 0
+        ):
+            from tileops._kernels.ascend.norm._instance_centered import build
+
+            return build(batch * channels, spatial, channels, eps)
         if channels == groups and supported(batch, channels, spatial, dtype, weighted, biased):
             return build_batched(batch, channels, spatial, groups, dtype, eps, weighted, biased)
         return _build_input_stats_fallback(

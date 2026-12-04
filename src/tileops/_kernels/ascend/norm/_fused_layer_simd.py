@@ -8,7 +8,7 @@ import tilelang.ascend.language as T
 
 @functools.lru_cache(maxsize=128)
 def build_simd(m, n, dtype, eps, weighted, biased, rows=1, threads=256):
-    assert rows == 1 and dtype == "float32" and n % 128 == 0
+    assert rows == 1 and dtype in ("float16", "float32") and n % 128 == 0
     size = 4 if dtype == "float32" else 2
     lanes = 64 if dtype == "float32" else 128
     assert 8 * n * size < 208 * 1024
@@ -42,11 +42,15 @@ def build_simd(m, n, dtype, eps, weighted, biased, rows=1, threads=256):
                     with T.SimdVF():
                         mask = T.simd.pset(32)
                         narrow_mask = T.simd.pset(16)
-                        for i in range(n // 64):
+                        for i in range(n // lanes):
                             summed = T.simd.vadd(
-                                T.simd.vld(x[i * 64]), T.simd.vld(residual[i * 64]), mask
+                                T.simd.vld(x[i * lanes]),
+                                T.simd.vld(residual[i * lanes]),
+                                mask if dtype == "float32" else narrow_mask,
                             )
-                            T.simd.vsts(x[i * 64], summed, mask)
+                            T.simd.vsts(
+                                x[i * lanes], summed, mask if dtype == "float32" else narrow_mask
+                            )
                         total = T.simd.alloc_local(1, "float32")
                         variance = T.simd.alloc_local(1, "float32")
                         total[0] = T.simd.vdup(T.float32(0), "float32")
@@ -143,5 +147,7 @@ def build_simd(m, n, dtype, eps, weighted, biased, rows=1, threads=256):
 
 def select_build(original, m, n, dtype, eps, weighted, biased):
     if dtype == "float32" and n % 128 == 0 and 0 < n and 8 * n * 4 < 208 * 1024:  # noqa: SIM300
+        return build_simd(m, n, dtype, eps, weighted, biased)
+    if dtype == "float16" and m >= 64 and 4096 <= n <= 8192 and n % 128 == 0:
         return build_simd(m, n, dtype, eps, weighted, biased)
     return original(m, n, dtype, eps, weighted, biased)

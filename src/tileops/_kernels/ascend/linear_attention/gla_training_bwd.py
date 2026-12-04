@@ -62,6 +62,93 @@ def boundaries(B, S, H, K, V, C, dtype, scale):
     return main
 
 
+def chunk_transforms(B, S, H, K, V, C, dtype, scale):
+    # A reverse chunk maps its incoming adjoint x to shift + decay * x.
+    N = S // C
+    cols = 16
+    tiles = V // cols
+    jobs = B * N * H * tiles
+    grid = min(64, jobs)
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((B, S, H, K), dtype),
+        G: T.Tensor((B, S, H, K), dtype),
+        DO: T.Tensor((B, S, H, V), dtype),
+        Shift: T.Tensor((B, N, H, K, V), "float32"),
+        Decay: T.Tensor((B, N, H, K), "float32"),
+    ):
+        with T.Kernel(grid) as bx:
+            q = T.alloc_shared((C, K), "float32")
+            gate = T.alloc_shared((C, K), "float32")
+            dout = T.alloc_shared((C, cols), "float32")
+            for job_index in T.serial(T.ceildiv(jobs, grid)):
+                job = job_index * grid + bx
+                if job < jobs:
+                    b = job // (N * H * tiles)
+                    n = job // (H * tiles) % N
+                    h = job // tiles % H
+                    tile = job % tiles
+                    j0 = tile * cols
+                    with T.SimtVF(threads=256):
+                        for t, i in T.Parallel(C, K):
+                            q[t, i] = scale * T.cast(Q[b, n * C + t, h, i], "float32")
+                            gate[t, i] = T.exp(T.cast(G[b, n * C + t, h, i], "float32"))
+                        for t, j in T.Parallel(C, cols):
+                            dout[t, j] = DO[b, n * C + t, h, j0 + j]
+                    with T.SimtVF(threads=256):
+                        for i, j in T.Parallel(K, cols):
+                            adj = T.alloc_var("float32")
+                            adj = 0.0
+                            for rev in T.serial(C):
+                                t = C - 1 - rev
+                                adj = (adj + q[t, i] * dout[t, j]) * gate[t, i]
+                            Shift[b, n, h, i, j0 + j] = adj
+                        if tile == 0:
+                            for i in T.Parallel(K):
+                                product = T.alloc_var("float32")
+                                product = 1.0
+                                for rev in T.serial(C):
+                                    product = product * gate[C - 1 - rev, i]
+                                Decay[b, n, h, i] = product
+
+    return main
+
+
+def propagate_chunks(B, S, H, K, V, C):
+    N = S // C
+    rows = 8
+    jobs = B * H * (K // rows)
+    grid = min(64, jobs)
+
+    @T.prim_func
+    def main(
+        Shift: T.Tensor((B, N, H, K, V), "float32"),
+        Decay: T.Tensor((B, N, H, K), "float32"),
+        DHT: T.Tensor((B, H, K, V), "float32"),
+        A: T.Tensor((B, N, H, K, V), "float32"),
+        DI: T.Tensor((B, H, K, V), "float32"),
+    ):
+        with T.Kernel(grid) as bx:  # noqa: SIM117 - separate TileLang scopes
+            with T.SimtVF(threads=256):
+                for step in T.serial(T.ceildiv(jobs, grid)):
+                    job = step * grid + bx
+                    if job < jobs:
+                        b = job // ((K // rows) * H)
+                        h = job // (K // rows) % H
+                        k0 = job % (K // rows) * rows
+                        for i, j in T.Parallel(rows, V):
+                            adj = T.alloc_var("float32")
+                            adj = DHT[b, h, k0 + i, j]
+                            for rev in T.serial(N):
+                                n = N - 1 - rev
+                                A[b, n, h, k0 + i, j] = adj
+                                adj = Shift[b, n, h, k0 + i, j] + Decay[b, n, h, k0 + i] * adj
+                            DI[b, h, k0 + i, j] = adj
+
+    return main
+
+
 def local_gradients(B, S, H, K, V, C, dtype, scale, cols):
     N = S // C
     kp = tilelang.next_power_of_2(K)
@@ -133,9 +220,9 @@ def local_gradients(B, S, H, K, V, C, dtype, scale, cols):
                                 states[t + 1, i, j] = (
                                     states[t, i, j] * gate[t, i] + k[t, i] * v[t, j]
                                 )
-                    for reverse in T.serial(C):
-                        t = C - 1 - reverse
-                        with T.SimtVF(threads=min(1024, kp * cols)):
+                    with T.SimtVF(threads=min(1024, kp * cols)):
+                        for reverse in T.serial(C):
+                            t = C - 1 - reverse
                             rq = T.alloc_reducer((kp,), "float32", op="sum")
                             rk = T.alloc_reducer((kp,), "float32", op="sum")
                             rg = T.alloc_reducer((kp,), "float32", op="sum")
@@ -174,6 +261,45 @@ def local_gradients(B, S, H, K, V, C, dtype, scale, cols):
 def combine(B, S, H, K, tiles):
     total = B * S * H * K
     grid = min(64, (total + 255) // 256)
+
+    if K == 64 and H * tiles <= 64:
+        jobs = B * S
+        grid = min(64, jobs)
+
+        @T.prim_func
+        def contiguous(
+            P: T.Tensor((3, B, S, H, tiles, K), "float32"),
+            DQ: T.Tensor((B, S, H, K), "float32"),
+            DK: T.Tensor((B, S, H, K), "float32"),
+            DG: T.Tensor((B, S, H, K), "float32"),
+        ):
+            with T.Kernel(grid) as bx:
+                parts = T.alloc_shared((3, H, tiles, K), "float32")
+                out = T.alloc_shared((3, H, K), "float32")
+                T.annotate_buffer_versions({parts: 2, out: 2})
+                for step in T.Pipelined(T.ceildiv(jobs, grid), num_stages=2):
+                    job = step * grid + bx
+                    if job < jobs:
+                        b = job // S
+                        t = job % S
+                        for d in T.unroll(3):
+                            T.copy(P[d, b, t, :, :, :], parts[d, :, :, :])
+                        with T.SimdVF():
+                            mask = T.simd.pset(32)
+                            for d in T.unroll(3):
+                                for h in range(H):
+                                    acc = T.simd.alloc_local(1, "float32")
+                                    acc[0] = T.simd.vld(parts[d, h, 0, 0])
+                                    for tile in T.unroll(1, tiles):
+                                        acc[0] = T.simd.vadd(
+                                            acc[0], T.simd.vld(parts[d, h, tile, 0]), mask
+                                        )
+                                    T.simd.vsts(out[d, h, 0], acc[0], mask)
+                        T.copy(out[0, :, :], DQ[b, t, :, :])
+                        T.copy(out[1, :, :], DK[b, t, :, :])
+                        T.copy(out[2, :, :], DG[b, t, :, :])
+
+        return contiguous
 
     @T.prim_func
     def main(
@@ -218,10 +344,23 @@ def build(B, S, H, K, V, C, dtype, scale):
     budget = 192 * 1024 if C == 64 and K == 64 else 180 * 1024
     while cols > 1 and (C + 2) * kp * cols * 4 + C * kp * 12 + C * cols * 8 > budget:
         cols //= 2
-    return (
-        tilelang.compile(
+    if K == V == C == 64:
+        transform = tilelang.compile(
+            chunk_transforms(B, S, H, K, V, C, dtype, scale), target="ascend", out_idx=[3, 4]
+        )
+        propagate = tilelang.compile(
+            propagate_chunks(B, S, H, K, V, C), target="ascend", out_idx=[3, 4]
+        )
+
+        def adjoints(q, g, do, dht):
+            shift, decay = transform(q, g, do)
+            return propagate(shift, decay, dht)
+    else:
+        adjoints = tilelang.compile(
             boundaries(B, S, H, K, V, C, dtype, scale), target="ascend", out_idx=[4, 5]
-        ),
+        )
+    return (
+        adjoints,
         tilelang.compile(
             local_gradients(B, S, H, K, V, C, dtype, scale, cols), target="ascend", out_idx=[7, 8]
         ),

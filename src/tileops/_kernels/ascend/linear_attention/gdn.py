@@ -212,6 +212,30 @@ class AscendGDNKernel(Kernel, GDNFwdInterface):
             if dt_bias is None:
                 dt_bias = A_log
             return self.compiled(q, k, v, g, beta, initial_state, A_log, dt_bias)
+        if (
+            c.seq_len == 1
+            and not offsets
+            and not c.state_v_first
+            and initial_state is not None
+            and c.dim_k == c.dim_v == 128
+            and c.batch * c.value_heads >= 8192
+            and not c.l2norm
+            and not c.gate_in_kernel
+            and not c.beta_sigmoid
+        ):
+            from tileops._kernels.ascend.linear_attention._kmajor_decode import build
+
+            self.compiled = build(
+                c.batch,
+                c.heads,
+                c.value_heads,
+                c.dim_k,
+                c.dim_v,
+                str(c.dtype).removeprefix("torch."),
+                c.scale,
+                True,
+            )
+            return self.compiled(q, k, v, beta, g, initial_state)
         builder = recurrent
         if c.seq_len == 1 and c.state_v_first:
             if not offsets and c.dim_k in (64, 128):

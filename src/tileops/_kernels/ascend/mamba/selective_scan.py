@@ -16,7 +16,9 @@ from tileops._kernels.mamba.call_spec import SelectiveScanFwdInterface
 def build(
     batch, dim, seqlen, n, groups, dtype, has_skip, has_gate, has_bias, has_seq, has_init, softplus
 ):
-    threads = 128
+    resident = n == 32 and seqlen >= 512 and not has_seq and batch * dim >= 8192
+    unroll_states = n if resident else 1
+    threads = 256 if resident else 128
     total = batch * dim
     blocks = min(64, (total + threads - 1) // threads)
 
@@ -38,6 +40,8 @@ def build(
         with T.Kernel(blocks) as bx:  # noqa: SIM117
             with T.SimtVF(threads=threads):
                 state = T.alloc_local((n,), "float32")
+                if resident:
+                    transitions = T.alloc_local((n,), "float32")
                 for step in T.serial(T.ceildiv(total, blocks * threads)):
                     for lane in T.Parallel(threads):
                         row = (step * blocks + bx) * threads + lane
@@ -49,6 +53,9 @@ def build(
                                 state[k] = T.float32(0)
                                 if has_init:
                                     state[k] = Initial[bi, channel, k]
+                            if resident:
+                                for k in T.unroll(n):
+                                    transitions[k] = A[channel, k]
                             for t in T.serial(seqlen):
                                 if has_seq:  # noqa: SIM102
                                     if t > 0:  # noqa: SIM102
@@ -78,11 +85,14 @@ def build(
                                 drive = dt * uf
                                 acc = T.alloc_var("float32")
                                 acc = T.float32(0)
-                                for k in T.serial(n):
-                                    state[k] = T.exp(dt * A[channel, k]) * state[
-                                        k
-                                    ] + drive * T.cast(B[bi, group, k, t], "float32")
-                                    acc = acc + state[k] * T.cast(C[bi, group, k, t], "float32")
+                                for part in T.serial(n // unroll_states):
+                                    for offset in T.unroll(unroll_states):
+                                        k = part * unroll_states + offset
+                                        coefficient = transitions[k] if resident else A[channel, k]
+                                        state[k] = T.exp(dt * coefficient) * state[
+                                            k
+                                        ] + drive * T.cast(B[bi, group, k, t], "float32")
+                                        acc = acc + state[k] * T.cast(C[bi, group, k, t], "float32")
                                 if has_skip:
                                     acc = acc + uf * D[channel]
                                 if has_gate:

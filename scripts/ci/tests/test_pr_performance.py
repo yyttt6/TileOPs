@@ -56,6 +56,8 @@ def test_changed_delegate_retests_supported_composites():
         ("convolution/conv1d.py", "Conv1dFwdOp"),
         ("convolution/conv1d_shallow.py", "Conv1dFwdOp"),
         ("transform/hadamard.py", "HadamardTransformFwdOp"),
+        ("mamba/selective_scan.py", "SelectiveScanFwdOp"),
+        ("mamba/selective_scan_decode.py", "SelectiveScanFwdOp"),
     ],
 )
 def test_builtin_ascend_without_registration_literal_is_selected(tmp_path, path, op):
