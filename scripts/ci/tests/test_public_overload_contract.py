@@ -1,10 +1,13 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from baseline_contracts import comparison_identity as identity
 
 
+@pytest.mark.smoke
 def test_scalar_and_zero_dim_tensor_are_distinct_and_missing_bound_is_explicit():
     tensor = [[32, 8], "float16"]
     old = {"input": tensor, "max": tensor, "output": tensor}
