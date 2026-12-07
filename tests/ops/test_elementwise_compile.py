@@ -23,6 +23,7 @@ from tileops._ops.elementwise import (
     BitwiseOrFwdOp,
     BitwiseXorFwdOp,
     CeilFwdOp,
+    ClampFwdOp,
     ClampScalarFwdOp,
     ClampTensorFwdOp,
     CosFwdOp,
@@ -43,6 +44,7 @@ from tileops._ops.elementwise import (
     IsinfFwdOp,
     IsnanFwdOp,
     LeFwdOp,
+    LerpFwdOp,
     LerpScalarFwdOp,
     LerpTensorFwdOp,
     Log1pFwdOp,
@@ -51,6 +53,7 @@ from tileops._ops.elementwise import (
     LogicalNotFwdOp,
     LogicalOrFwdOp,
     LtFwdOp,
+    MaskedFillFwdOp,
     MaskedFillScalarFwdOp,
     MaskedFillTensorFwdOp,
     MaximumFwdOp,
@@ -1237,3 +1240,26 @@ def _mask(*shape):
 def test_the_traced_graph_holds_only_this_ops_operators(build_case):
     op, inputs = build_case()
     assert_op_owns_graph_nodes(op, *inputs)
+
+
+for _op in (ClampFwdOp, LerpFwdOp, MaskedFillFwdOp):
+    register_compile_contract(_op)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("op_cls", [ClampFwdOp, LerpFwdOp, MaskedFillFwdOp])
+@pytest.mark.parametrize("tensor_member", [False, True])
+def test_unified_argument_compile(op_cls, tensor_member):
+    x = torch.linspace(-2, 2, 64, dtype=torch.float32, device=run_device()).reshape(8, 8)
+    value = torch.tensor(0.25, device=x.device) if tensor_member else 0.25
+    if op_cls is ClampFwdOp:
+        args = (x, value, None)
+        expected = torch.clamp(*args)
+    elif op_cls is LerpFwdOp:
+        args = (x, -x, value)
+        expected = torch.lerp(*args)
+    else:
+        args = (x, x > 0, value)
+        expected = x.masked_fill(*args[1:])
+    actual = torch.compile(op_cls(), fullgraph=True)(*args)
+    torch.testing.assert_close(actual, expected)

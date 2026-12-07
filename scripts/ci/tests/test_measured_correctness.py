@@ -152,7 +152,9 @@ def test_timer_count_mismatch_fails_closed():
         execute(lambda x: x * 2, repeats=20)
 
 
-@pytest.mark.parametrize("bad_result", [True, False], ids=["stop-on-failure", "release-before-next"])
+@pytest.mark.parametrize(
+    "bad_result", [True, False], ids=["stop-on-failure", "release-before-next"]
+)
 def test_device_loop_failure_and_input_lifetime(tmp_path, monkeypatch, bad_result):
     """Stop on an incorrect result and release prior case weights before the next allocation."""
     import json
@@ -184,6 +186,10 @@ def test_device_loop_failure_and_input_lifetime(tmp_path, monkeypatch, bad_resul
     impl = SimpleNamespace(
         run=lambda x: x * (9 if bad_result else 2), args=None, reset=None, noncomparable_reason=None
     )
+    from scripts.ci import ascend_public_scope
+
+    monkeypatch.setattr(ascend_public_scope, "PUBLIC_OPERATORS", {"BrokenOp"})
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/ci"))
     modules = {
         "benchmarks.ascend.guard": SimpleNamespace(require_reservation=lambda: None),
         "benchmarks._cases": SimpleNamespace(
