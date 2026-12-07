@@ -68,16 +68,22 @@ def build_padding_mask(n, batch_stride, width, tile, dtype, fill_bits=None):
                     T.copy(y, Y[begin : begin + tile], l2_cache_ctrl=1)
 
     if fill_bits is None:
+
         @T.prim_func
-        def tensor(X: T.Tensor((n,), dtype), M: T.Tensor((mask_size,), "uint8"),
-                   V: T.Tensor((1,), dtype), Y: T.Tensor((n,), dtype)):
+        def tensor(
+            X: T.Tensor((n,), dtype),
+            M: T.Tensor((mask_size,), "uint8"),
+            V: T.Tensor((1,), dtype),
+            Y: T.Tensor((n,), dtype),
+        ):
             stream(X, M, Y, V)
 
         return tilelang.compile(tensor, target="ascend", out_idx=[3])
 
     @T.prim_func
-    def scalar(X: T.Tensor((n,), dtype), M: T.Tensor((mask_size,), "uint8"),
-               Y: T.Tensor((n,), dtype)):
+    def scalar(
+        X: T.Tensor((n,), dtype), M: T.Tensor((mask_size,), "uint8"), Y: T.Tensor((n,), dtype)
+    ):
         stream(X, M, Y, X)
 
     return tilelang.compile(scalar, target="ascend", out_idx=[2])

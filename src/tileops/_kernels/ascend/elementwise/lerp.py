@@ -214,8 +214,10 @@ if T is not None:
 
         @T.prim_func
         def main(
-            A: T.Tensor((n,), dtype), B: T.Tensor((n,), dtype),
-            W: T.Tensor((channels,), dtype), C: T.Tensor((n,), dtype)
+            A: T.Tensor((n,), dtype),
+            B: T.Tensor((n,), dtype),
+            W: T.Tensor((channels,), dtype),
+            C: T.Tensor((n,), dtype),
         ):
             with T.Kernel(grid) as bx:
                 w = T.alloc_shared((T.ceildiv(channels, 64) * 64,), dtype)
@@ -234,7 +236,6 @@ if T is not None:
                         T.copy(c, C[begin : begin + width], l2_cache_ctrl=1)
 
         return tilelang.compile(main, target="ascend", out_idx=[3])
-
 
     @functools.lru_cache(maxsize=256)
     def build_tensor(n, dtype, tile=8192, blocks=64, stages=3):
@@ -330,11 +331,17 @@ class AscendLerpTensorKernel(Kernel, LerpTensorFwdInterface):
             raise TypeError("lerp supports float16, bfloat16 and float32")
         self.n, self.dtype = n, dtype
         self.padded = (n + 63) // 64 * 64
-        if n:
+        self.compiled = None
+
+    def _dense_kernel(self):
+        if self.compiled is None:
+            dtype = self.dtype
             tile, stages = (4096 if dtype == torch.float32 else 8192), 3
             while (4 * tile * stages + 4 * (self.padded % tile)) * dtype.itemsize > 248 * 1024:
                 tile //= 2
             self.compiled = build_tensor(self.padded, str(dtype).split(".")[-1], tile, 64, stages)
+
+        return self.compiled
 
     def forward(self, input, end, weight):
         if end.dtype != self.dtype:
@@ -350,17 +357,23 @@ class AscendLerpTensorKernel(Kernel, LerpTensorFwdInterface):
             if channels == 1 and self.n % 4096 == 0:
                 span = self.n
                 width = 4096
-            elif (len(shape) == 4 and tuple(weight.shape) == (shape[1], 1, 1)
-                  and channels <= 4096 and shape[2] * shape[3] % 64 == 0
-                  and shape[2] * shape[3] <= 4096):
+            elif (
+                len(shape) == 4
+                and tuple(weight.shape) == (shape[1], 1, 1)
+                and channels <= 4096
+                and shape[2] * shape[3] % 64 == 0
+                and shape[2] * shape[3] <= 4096
+            ):
                 span = width = shape[2] * shape[3]
             if span:
-                kernel = build_broadcast_weight(self.n, channels, span, width, str(self.dtype).split(".")[-1])
+                kernel = build_broadcast_weight(
+                    self.n, channels, span, width, str(self.dtype).split(".")[-1]
+                )
                 return kernel(input.reshape(-1), end.reshape(-1), weight.reshape(-1)).reshape(shape)
         xs = [x.expand(shape).contiguous().reshape(-1) for x in (input, end, weight)]
         if self.padded != self.n:
             xs = [torch.nn.functional.pad(x, (0, self.padded - self.n)) for x in xs]
-        return self.compiled(*xs)[: self.n].reshape(shape)
+        return self._dense_kernel()(*xs)[: self.n].reshape(shape)
 
 
 if T is not None:

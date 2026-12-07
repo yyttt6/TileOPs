@@ -24,7 +24,9 @@ def _strides(shape, output):
 if T is not None:
 
     @T.macro
-    def _body(x, lo, hi, y, width: int, dtype: str, has_min: bool, has_max: bool, channel, broadcast: bool):
+    def _body(
+        x, lo, hi, y, width: int, dtype: str, has_min: bool, has_max: bool, channel, broadcast: bool
+    ):
         with T.SimdVF():
             lanes = 64 if dtype == "float32" else 128
             mask = T.simd.pset(32 if dtype == "float32" else 16)
@@ -32,7 +34,9 @@ if T is not None:
                 value = T.simd.vld(x[i * lanes])
                 if has_min:
                     if broadcast:
-                        lower = T.simd.vld(lo[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16")
+                        lower = T.simd.vld(
+                            lo[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16"
+                        )
                     else:
                         lower = T.simd.vld(lo[i * lanes])
                     selected = T.simd.vsel(lower, value, T.simd.vcmp(value, lower, mask, "le"))
@@ -41,7 +45,9 @@ if T is not None:
                     low = value
                 if has_max:
                     if broadcast:
-                        upper = T.simd.vld(hi[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16")
+                        upper = T.simd.vld(
+                            hi[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16"
+                        )
                     else:
                         upper = T.simd.vld(hi[i * lanes])
                     selected_hi = T.simd.vsel(upper, low, T.simd.vcmp(low, upper, mask, "ge"))
@@ -111,9 +117,17 @@ if T is not None:
                             _body(xt, lt, ut, yt, padded, dtype, has_min, has_max, 0, False)
                             T.copy(yt[:tail], Y[full * tile : n], l2_cache_ctrl=0)
         elif (
-            has_min and has_max and xs == shape and ls == us and len(ls) == 3
-            and ls[1:] == (1, 1) and len(shape) == 4 and shape[1] == ls[0]
-            and 128 <= shape[2] * shape[3] <= 8192 and shape[1] <= 4096
+            has_min
+            and has_max
+            and xs == shape
+            and ls == us
+            and len(ls) == 3
+            and ls[1:] == (1, 1)
+            and len(shape) == 4
+            and shape[1] == ls[0]
+            and 128 <= shape[2] * shape[3] <= 8192
+            and shape[2] * shape[3] % 64 == 0
+            and shape[1] <= 4096
         ):
             channels = shape[1]
             width = shape[2] * shape[3]
@@ -123,8 +137,10 @@ if T is not None:
 
             @T.prim_func
             def main(
-                X: T.Tensor((n,), dtype), L: T.Tensor((channels,), dtype),
-                U: T.Tensor((channels,), dtype), Y: T.Tensor((n,), dtype)
+                X: T.Tensor((n,), dtype),
+                L: T.Tensor((channels,), dtype),
+                U: T.Tensor((channels,), dtype),
+                Y: T.Tensor((n,), dtype),
             ):
                 with T.Kernel(grid) as bx:
                     lo = T.alloc_shared((channels,), dtype)

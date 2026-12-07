@@ -24,7 +24,6 @@ def _strides(shape, out_shape):
 
 
 if T is not None:
-
     from tileops._kernels.ascend.elementwise.masked_fill_broadcast import (
         build_padding_mask,
         padding_mask_layout,
