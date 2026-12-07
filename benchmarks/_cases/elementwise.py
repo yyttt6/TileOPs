@@ -1,9 +1,12 @@
 """Case factories of the elementwise family."""
 
 from benchmarks._cases import Entry
-from workloads.elementwise import ElementwiseCall
+from workloads.elementwise import ElementwiseCall, UnifiedElementwiseCall
 
 ENTRIES = {
+    "ClampFwdOp": Entry(UnifiedElementwiseCall),
+    "LerpFwdOp": Entry(UnifiedElementwiseCall),
+    "MaskedFillFwdOp": Entry(UnifiedElementwiseCall, count_copies=True),
     **{
         name: Entry(ElementwiseCall)
         for name in (

@@ -165,12 +165,12 @@ def test_custom_probe_failure_not_published(tmp_path):
 
 
 def test_policy_complete():
-    from tileops.manifest import load_manifest
+    from scripts.ci.ascend_public_scope import PUBLIC_OPERATORS
 
     p = json.loads((ROOT / "scripts/ci/golden_cache_policy.json").read_text())
-    assert set(p["operators"]) == set(load_manifest())
-    assert len(p["operators"]) == 218
-    assert sum(v in {"high", "medium"} for v in p["operators"].values()) == 49
+    assert set(p["operators"]) == PUBLIC_OPERATORS
+    assert len(p["operators"]) == 212
+    assert sum(v in {"high", "medium"} for v in p["operators"].values()) == 48
 
 
 def test_manual_correctness_cache_and_wrong_output(tmp_path):
@@ -319,6 +319,7 @@ def test_nsa_only_second_fp32_lse_may_contain_negative_infinity(tmp_path):
 
 def test_indexer_requires_finite_live_scores_and_exact_mask():
     from golden_cache import valid_indexer_logits
+
     starts, ends = torch.tensor([1, 2]), torch.tensor([3, 2])
     logits = torch.full((1, 2, 4, 1), float("-inf"))
     logits[0, 0, 1:3, 0] = torch.tensor([0.0, -2.0])

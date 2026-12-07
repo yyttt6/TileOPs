@@ -71,6 +71,7 @@ from tileops._ops.elementwise import (
     TruncFwdOp,
     WhereFwdOp,
 )
+from tileops._ops.elementwise.unified import ClampFwdOp, LerpFwdOp, MaskedFillFwdOp
 
 __all__ = [
     "AbsFwdOp",
@@ -81,6 +82,7 @@ __all__ = [
     "BitwiseOrFwdOp",
     "BitwiseXorFwdOp",
     "CeilFwdOp",
+    "ClampFwdOp",
     "ClampScalarFwdOp",
     "ClampTensorFwdOp",
     "CosFwdOp",
@@ -105,6 +107,7 @@ __all__ = [
     "IsnanFwdOp",
     "LeFwdOp",
     "LeakyReLUFwdOp",
+    "LerpFwdOp",
     "LerpScalarFwdOp",
     "LerpTensorFwdOp",
     "Log1pFwdOp",
@@ -113,6 +116,7 @@ __all__ = [
     "LogicalNotFwdOp",
     "LogicalOrFwdOp",
     "LtFwdOp",
+    "MaskedFillFwdOp",
     "MaskedFillScalarFwdOp",
     "MaskedFillTensorFwdOp",
     "MaximumFwdOp",

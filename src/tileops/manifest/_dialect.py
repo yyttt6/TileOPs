@@ -2,7 +2,10 @@
 
 TYPED_OPS = frozenset(
     {
+        "ClampFwdOp",
         "ConcatFwdOp",
+        "LerpFwdOp",
+        "MaskedFillFwdOp",
         "EmbeddingFwdOp",
         "FP4QuantPerGroupFwdOp",
         "GatedPoolCompressFwdOp",

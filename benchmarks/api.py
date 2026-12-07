@@ -151,7 +151,10 @@ class Case:
             else (tuple(value[0]), value[1])
             for name, value in self._call.tensors.items()
         }
-        return tensors | {name: _report_value(v) for name, v in self._call.params.items()}
+        params = tensors | {name: _report_value(v) for name, v in self._call.params.items()}
+        if self._call.signature.name in {"ClampFwdOp", "LerpFwdOp", "MaskedFillFwdOp"}:
+            params.update(self._call.scalars)
+        return params
 
     def _release(self) -> None:
         """Drop the data this case created; the next access creates it again."""

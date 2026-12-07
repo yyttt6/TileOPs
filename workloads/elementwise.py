@@ -531,6 +531,30 @@ class ElementwiseWorkload(WorkloadBase):
         return Custom(validate, "dropout scaling and six-sigma mask rate")
 
 
+class UnifiedElementwiseCall(CallWorkload):
+    """Draw the tensor or scalar member declared by each manifest workload."""
+
+    def ref_program(self, *inputs):
+        name = self.call.signature.name
+        if name == "ClampFwdOp":
+            return torch.clamp(*inputs)
+        if name == "MaskedFillFwdOp":
+            return inputs[0].masked_fill(*inputs[1:])
+        variant = "LerpTensorFwdOp" if isinstance(inputs[-1], torch.Tensor) else "LerpScalarFwdOp"
+        if variant == "LerpTensorFwdOp":
+            return _REFERENCES[variant]({}, *inputs)
+        return _REFERENCES[variant]({"weight": inputs[-1]}, *inputs[:2])
+
+    def verification(self, *inputs):
+        from workloads.numerics import Exact
+
+        if self.call.signature.name != "LerpFwdOp":
+            return Exact(rtol=0, atol=0)
+        return (
+            Exact() if isinstance(inputs[-1], torch.Tensor) else lerp_verification(inputs[0].dtype)
+        )
+
+
 class ElementwiseCall(CallWorkload, ElementwiseWorkload):
     """One manifest call of an elementwise op: the row's tensors, drawn from the op's value
     domain, and the op's reference.

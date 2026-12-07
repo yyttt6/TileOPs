@@ -32,7 +32,10 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--github-output", type=Path)
     a = p.parse_args()
+    from ascend_public_scope import select_public
+
     result = selection(a.source, a.base, a.pr_head)
+    result["operators"] = select_public(result["operators"])
     a.output.write_text(json.dumps(result, indent=2) + "\n")
     if a.github_output:
         with a.github_output.open("a") as stream:

@@ -17,6 +17,7 @@ def include_composites(direct, delegates):
 
 def registered_coverage():
     """Read kernel and composite metadata without constructing ops or accessing a device."""
+    from scripts.ci.ascend_public_scope import PUBLIC_OPERATORS
     from tileops.backend import _registry as registry
     from tileops.manifest import load_manifest
 
@@ -40,7 +41,7 @@ def registered_coverage():
         children = getattr(cls, "delegate_types", {})
         if children and not getattr(cls, "kernel_types", {}):
             delegates[name] = sorted({child.__name__ for child in children.values()})
-    supported = include_composites(direct, delegates)
+    supported = include_composites(direct, delegates) & PUBLIC_OPERATORS
     return {
         "operators": sorted(supported),
         "unmapped_registrations": unmapped,

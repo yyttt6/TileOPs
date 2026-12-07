@@ -85,6 +85,7 @@ from tileops._ops.elementwise.math_unary import (
 from tileops._ops.elementwise.nan_to_num import NanToNumFwdOp
 from tileops._ops.elementwise.prelu import PReLUFwdOp
 from tileops._ops.elementwise.sinusoidal import SinusoidalFwdOp
+from tileops._ops.elementwise.unified import ClampFwdOp, LerpFwdOp, MaskedFillFwdOp
 from tileops._ops.elementwise.where import WhereFwdOp
 
 __all__ = [
@@ -97,6 +98,7 @@ __all__ = [
     "BitwiseOrFwdOp",
     "BitwiseXorFwdOp",
     "CeilFwdOp",
+    "ClampFwdOp",
     "ClampScalarFwdOp",
     "ClampTensorFwdOp",
     "CosFwdOp",
@@ -122,6 +124,7 @@ __all__ = [
     "IsnanFwdOp",
     "LeFwdOp",
     "LeakyReLUFwdOp",
+    "LerpFwdOp",
     "LerpScalarFwdOp",
     "LerpTensorFwdOp",
     "Log1pFwdOp",
@@ -130,6 +133,7 @@ __all__ = [
     "LogicalNotFwdOp",
     "LogicalOrFwdOp",
     "LtFwdOp",
+    "MaskedFillFwdOp",
     "MaskedFillScalarFwdOp",
     "MaskedFillTensorFwdOp",
     "MaximumFwdOp",
