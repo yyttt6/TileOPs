@@ -9,6 +9,31 @@ from workloads.device import run_device
 from workloads.workload_base import CallWorkload, WorkloadBase
 
 
+def dense_mha_reference(q, k, v):
+    # Query tiles are independent. Bound the reference's memory use for long contexts.
+    return torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                tile[None, None], k[None, None], v[None, None]
+            )[0, 0].float()
+            for tile in q.split(256)
+        ]
+    )
+
+
+class DenseMHAWorkload(CallWorkload):
+    def ref_program(self, q, k, v):
+        return dense_mha_reference(q, k, v)
+
+    def verification(self, *inputs):
+        from workloads.numerics import Custom
+
+        def validate(got, expected):
+            torch.testing.assert_close(got, expected, atol=5e-3, rtol=5e-3)
+
+        return Custom(validate, "BF16 dense attention with FP32 output")
+
+
 class MHADecodePagedWorkload(WorkloadBase):
     def __init__(
         self,

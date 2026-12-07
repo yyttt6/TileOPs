@@ -20,7 +20,7 @@ from workloads.attention.gqa.dense import (
 from workloads.attention.gqa.paged import GQAPagedCall
 from workloads.attention.gqa.varlen import GQAVarlenCall, GQAVarlenScaledCall
 from workloads.attention.merge_states import MergeAttentionStatesCall
-from workloads.attention.mha import MHADecodePagedCall
+from workloads.attention.mha import DenseMHAWorkload, MHADecodePagedCall
 from workloads.attention.mla import (
     MLADecodeCall,
     MLADenseBwdCall,
@@ -90,6 +90,7 @@ ENTRIES = {
     "GQAPagedFwdOp": Entry(GQAPagedCall),
     "PagedKVCacheWriteFwdOp": Entry(PagedKVCacheWriteCall, binder=_paged_cache_write_binder),
     "MHAPagedFwdOp": Entry(MHADecodePagedCall),
+    "DenseMHAFwdOp": Entry(DenseMHAWorkload),
     "MLADenseDecodeFwdOp": Entry(MLADecodeCall, count_copies=True),
     "MLAVarlenFwdOp": Entry(MLAVarlenCall),
     "MLADenseBwdOp": Entry(MLADenseBwdCall),

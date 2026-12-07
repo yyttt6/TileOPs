@@ -7,6 +7,7 @@ from tileops._ops.attention.gqa.paged import GQAPagedFwdOp
 from tileops._ops.attention.gqa.varlen import GQAVarlenFwdOp
 from tileops._ops.attention.merge_states import MergeAttentionStatesFwdOp
 from tileops._ops.attention.mha import MHAPagedFwdOp
+from tileops._ops.attention.mha_dense import DenseMHAFwdOp
 from tileops._ops.attention.mla import (
     MLADenseBwdOp,
     MLADenseDecodeFwdOp,
@@ -27,6 +28,7 @@ from tileops._ops.attention.topk_select import TopKSelectFwdOp
 __all__ = [
     "DSADenseFwdOp",
     "DSAPagedFwdOp",
+    "DenseMHAFwdOp",
     "FP8LightningIndexerFwdOp",
     "GQADenseBwdOp",
     "GQADenseFwdOp",

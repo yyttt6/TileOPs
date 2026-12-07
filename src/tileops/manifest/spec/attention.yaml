@@ -340,6 +340,33 @@ GQADenseBwdOp:
 # attention — decode (single-query against KV cache)
 # ---------------------------------------------------------------------------
 
+DenseMHAFwdOp:
+  family: attention
+  status: implemented
+  ref_api: torch.nn.functional.scaled_dot_product_attention
+  signature:
+    forall: {S_q: Dim, S_kv: Dim}
+    inputs:
+      q: {dtype: bfloat16, shape: "[S_q, 128]"}
+      k: {dtype: bfloat16, shape: "[S_kv, 128]"}
+      v: {dtype: bfloat16, shape: "[S_kv, 128]"}
+    outputs:
+      o: {dtype: float32, shape: "[S_q, 128]"}
+    shape_rules:
+    - "S_q > 0 and S_kv > 0 and S_kv % 128 == 0"
+  workloads:
+  - {S_q: 128, S_kv: 128, label: small}
+  - {S_q: 1024, S_kv: 1024, label: q1k}
+  - {S_q: 4096, S_kv: 4096, label: q4k}
+  - {S_q: 7168, S_kv: 7168, label: even-grid}
+  - {S_q: 8192, S_kv: 16384, label: rectangular}
+  - {S_q: 32768, S_kv: 32768, label: q32k}
+  - {S_q: 65536, S_kv: 65536, label: q64k}
+  - {S_q: 4097, S_kv: 4096, label: q-tail-split}
+  - {S_q: 4097, S_kv: 256, label: q-tail-direct}
+  roofline:
+    flops: "S_q * S_kv * (4 * 128 + 5)"
+
 MHAPagedFwdOp:
   family: attention
   status: implemented
