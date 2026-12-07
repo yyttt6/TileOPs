@@ -25,6 +25,11 @@ def _strides(shape, out_shape):
 
 if T is not None:
 
+    from tileops._kernels.ascend.elementwise.masked_fill_broadcast import (
+        build_padding_mask,
+        padding_mask_layout,
+    )
+
     @T.macro
     def _body(x, m, y, width: int, fill_bits: int, dtype: str):
         if dtype == "int16":
@@ -91,6 +96,9 @@ if T is not None:
 
     @functools.lru_cache(maxsize=256)
     def build(xs, ms, out_shape, dtype, itemsize, fill_bits):
+        layout = padding_mask_layout(xs, ms, out_shape, itemsize)
+        if layout:
+            return build_padding_mask(*layout, dtype, fill_bits)
         n = math.prod(out_shape)
         nx = math.prod(xs)
         nm = math.prod(ms)
