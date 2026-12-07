@@ -35,6 +35,7 @@ from workloads.attention.paged_cache_write import (
     PagedKVCacheWriteCall,
     paged_cache_write_result,
 )
+from workloads.attention.qsa import QSAWorkload
 from workloads.attention.topk_select import TopKSelectCall
 
 
@@ -101,6 +102,7 @@ ENTRIES = {
     "NSACompressedVarlenFwdOp": Entry(NSACompressedFwdCall),
     "NSATopKVarlenFwdOp": Entry(NSATopKCall),
     "NSAVarlenFwdOp": Entry(NSAFwdCall),
+    "QSAFwdOp": Entry(QSAWorkload),
     "TopKSelectFwdOp": Entry(TopKSelectCall),
     "FP8LightningIndexerFwdOp": Entry(FP8LightningIndexerCall, count_copies=True),
 }

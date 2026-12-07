@@ -44,6 +44,8 @@ __all__ = [
     "NSATopKFwdInterface",
     "PagedKVCacheWriteCall",
     "PagedKVCacheWriteFwdInterface",
+    "QSACall",
+    "QSAFwdInterface",
     "SparseMLADecodeFwdInterface",
 ]
 
@@ -230,6 +232,13 @@ class DSAPagedCall(CallSpec):
     topk: int = 0
     page_size: int = 0
     sm_scale: Optional[float] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class QSACall(CallSpec):
+    """Fixed-profile QSA forward call; query rows and KV pool length stay dynamic."""
+
+    dtype: Optional[torch.dtype] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -780,6 +789,34 @@ class DSAPagedFwdInterface(KernelInterface):
         Returns:
             A new ``(batch, seq_len, heads, 512)`` output and its float32
             ``(batch, heads, seq_len)`` natural-log sum of exponentials.
+        """
+
+
+class QSAFwdInterface(KernelInterface):
+    """Fixed-profile Qwen3.8-Flash-Next sparse attention forward over packed TND pools."""
+
+    request = QSACall
+
+    @abstractmethod
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attend each query row to the KV rows listed in ``indices``.
+
+        Every tensor is contiguous on ``call.device``.
+
+        Args:
+            q: ``bfloat16`` ``(T, 24, 256)`` queries.
+            k: ``bfloat16`` ``(S_kv, 2, 256)`` keys.
+            v: ``bfloat16`` ``(S_kv, 2, 256)`` values.
+            indices: ``int32`` ``(T, 2176)`` global KV row ids, ``-1`` padded.
+
+        Returns:
+            A new contiguous ``bfloat16`` ``(T, 24, 256)`` output tensor.
         """
 
 

@@ -566,6 +566,28 @@ def causal_topk_indices(
     return rows
 
 
+def qsa_block_indices(rng: random.Random, queries: int, kv_length: int) -> list[list[int]]:
+    """Sample sorted 4-token blocks per query row, right-padded with -1 to 2176."""
+    if queries <= 0 or kv_length < 4:
+        raise ValueError(
+            f"attn.qsa_block_indices needs T > 0 and S_kv >= 4, got T={queries}, S_kv={kv_length}"
+        )
+    num_blocks = kv_length // 4
+    n_blocks = min(512, num_blocks)
+    tail_len = kv_length % 4
+    tail = list(range(num_blocks * 4, kv_length)) if tail_len else []
+    pad = [-1] * (2176 - n_blocks * 4 - tail_len)
+    rows = []
+    for _ in range(queries):
+        blocks = sorted(rng.sample(range(num_blocks), n_blocks))
+        row = [block * 4 + offset for block in blocks for offset in (0, 1, 2, 3)]
+        if tail:
+            row.extend(tail)
+        row.extend(pad)
+        rows.append(row)
+    return rows
+
+
 def sparse_topk_positions(
     rng: random.Random, lengths: Sequence[int], queries: int, k: int
 ) -> list[list[list[int]]]:
@@ -735,6 +757,7 @@ GENERATORS: dict[str, Callable[..., Any]] = {
     "moe.masked_routed_metadata": moe_masked_routed_metadata,
     "moe.routed_metadata": moe_routed_metadata,
     "causal_topk_indices": causal_topk_indices,
+    "attn.qsa_block_indices": qsa_block_indices,
     "attn.sparse_topk_positions": sparse_topk_positions,
     "key_windows": key_windows,
     "full": full,
@@ -760,6 +783,7 @@ GENERATOR_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "moe.masked_routed_metadata": (("ADT", "Int", "Int"), "Value"),
     "moe.routed_metadata": (("ADT", "Int", "Seq[Int]"), "Value"),
     "causal_topk_indices": (("Int", "Int", "Int", "Int", "Int", "Int", "Int"), "Value"),
+    "attn.qsa_block_indices": (("Int", "Int"), "Value"),
     "attn.sparse_topk_positions": (("Seq[Int]", "Int", "Int"), "Value"),
     "key_windows": (("Seq[Int]", "Int", "Int", "'start' | 'end'"), "Value"),
     "full": (("Seq[Int]", "Int"), "Value"),
@@ -783,6 +807,7 @@ GENERATOR_RANKS = {
     "moe.masked_routed_metadata": 1,
     "moe.routed_metadata": 1,
     "causal_topk_indices": 4,
+    "attn.qsa_block_indices": 2,
     "attn.sparse_topk_positions": 3,
     "key_windows": 1,
 }
@@ -822,6 +847,7 @@ GENERATOR_SHAPES: dict[str, Callable[..., tuple[int, ...]]] = {
         heads,
         k,
     ),
+    "attn.qsa_block_indices": lambda queries, kv_length: (queries, 2176),
     "attn.sparse_topk_positions": lambda L, queries, k: (len(L), queries, k),
     "key_windows": lambda L, first, count, side: (count,),
     "full": lambda shape, value: tuple(shape),
@@ -836,6 +862,7 @@ RANDOM_GENERATORS = frozenset(
         "sample_indices",
         "distinct_ids",
         "causal_topk_indices",
+        "attn.qsa_block_indices",
         "attn.sparse_topk_positions",
     }
 )

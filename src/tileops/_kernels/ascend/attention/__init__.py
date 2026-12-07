@@ -36,6 +36,7 @@ from tileops._kernels.ascend.attention.paged_cache_gather import (
     AscendPagedKVCacheGatherGenericKernel,
     AscendPagedKVCacheGatherKernel,
 )
+from tileops._kernels.ascend.attention.qsa import AscendQSAKernel
 from tileops._kernels.ascend.attention.topk_select import AscendTopKSelectKernel
 
 __all__ = [
@@ -60,5 +61,6 @@ __all__ = [
     "AscendNSATopKVarlenKernel",
     "AscendPagedKVCacheGatherGenericKernel",
     "AscendPagedKVCacheGatherKernel",
+    "AscendQSAKernel",
     "AscendTopKSelectKernel",
 ]

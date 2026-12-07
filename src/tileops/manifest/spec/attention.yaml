@@ -461,6 +461,43 @@ DSADenseFwdOp:
   roofline:
     func: tileops._perf.formulas.dsa_decode_roofline
 
+QSAFwdOp:
+  # Qwen3.8-Flash-Next sparse forward attention over packed TND pools: 24 query heads,
+  # 2 KV heads (GQA 12), head dim 256, BF16, fixed softmax scale 1/16. Each query row
+  # shares up to 512 4-token blocks plus 0 to 3 tail tokens across both KV heads,
+  # right-padded with -1 to 2176 physical slots; an all -1 row returns zeros.
+  family: attention
+  status: implemented
+  signature:
+    forall: {T: Dim, S_kv: Dim}
+    inputs:
+      q: {dtype: bfloat16, shape: "[T, 24, 256]", contiguous: true}
+      k: {dtype: bfloat16, shape: "[S_kv, 2, 256]", contiguous: true}
+      v: {dtype: bfloat16, shape: "[S_kv, 2, 256]", contiguous: true}
+      indices:
+        dtype: int32
+        shape: "[T, 2176]"
+        contiguous: true
+        values: "attn.qsa_block_indices(T, S_kv)"
+        requires: ["in_range(-1, S_kv)"]
+    outputs:
+      o: {dtype: bfloat16, shape: "[T, 24, 256]", contiguous: true}
+    shape_rules:
+    - "0 < T and T <= 262144"
+    - "4 <= S_kv and S_kv <= 4194301"
+  workloads:
+  - {T: 1, S_kv: 24576, label: decode-24k}
+  - {T: 4, S_kv: 24579, label: decode-tail-24k}
+  - {T: 30, S_kv: 122886, label: decode-ragged-120k}
+  - {T: 32, S_kv: 1048576, label: decode-b32-1m}
+  - {T: 128, S_kv: 3145856, label: decode-b128-3m}
+  - {T: 1, S_kv: 262144, label: decode-256k}
+  - {T: 4096, S_kv: 32768, label: prefill-4k-32k}
+  - {T: 4096, S_kv: 262144, label: prefill-4k-256k}
+  roofline:
+    # Nominal QK and PV matmuls over up to 2051 logical sparse slots (excluding Cube padding).
+    flops: "4 * T * 24 * (S_kv if S_kv < 2051 else 2051) * 256"
+
 # Native Sparse Attention (NSA) runs as three passes over one packed batch: compress the
 # keys and values per block, select the blocks each token keeps, then attend to those
 # blocks only. `cu_seqlens` carries the request boundaries through all three.
