@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: yyttt6/TileOPs.github.io
-          ref: 9b1afbec4eeb2e80ba113c413c286ed970cd244a
+          ref: a15b428a633878fe95d7b6346d2cb75bdd747856
           path: baseline-cache
           sparse-checkout: data/baseline-cache
           persist-credentials: false
@@ -100,7 +100,7 @@ jobs:
       - name: Package exact sources for isolated runners
         id: package
         run: |
-          echo "f773ef05b1c5acaca07ba8b44803ee3123811e2990c735b13c0d7044b1d98c3c  baseline-cache/data/baseline-cache/snapshot.json" | sha256sum --check
+          echo "d6eb9db2dd4b3fb2b178beacc3500be776e51662b67272a5b918b3ec3b8694d8  baseline-cache/data/baseline-cache/snapshot.json" | sha256sum --check
           mkdir -p "$RUNNER_TEMP/ci-sources"
           git rev-parse HEAD > "$RUNNER_TEMP/ci-sources/source.commit"
           git archive --format=tar HEAD > "$RUNNER_TEMP/ci-sources/source.tar"
@@ -294,7 +294,7 @@ jobs:
       - name: Verify published baseline snapshot
         working-directory: ${{ runner.temp }}/ci-v010-source-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
         run: |
-          echo "f773ef05b1c5acaca07ba8b44803ee3123811e2990c735b13c0d7044b1d98c3c  baseline-cache/data/baseline-cache/snapshot.json" | sha256sum --check
+          echo "d6eb9db2dd4b3fb2b178beacc3500be776e51662b67272a5b918b3ec3b8694d8  baseline-cache/data/baseline-cache/snapshot.json" | sha256sum --check
       - name: Changed operator performance with final-output correctness
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha || 'origin/ascend950-v0.1.0' }}

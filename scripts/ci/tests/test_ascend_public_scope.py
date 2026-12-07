@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ascend_public_scope import OVERLOADS, PUBLIC_OPERATORS, require_full_inventory, select_public
 
 
+@pytest.mark.smoke
 def test_retirements_and_both_positional_overloads():
     assert len(PUBLIC_OPERATORS) == 212
     assert len(OVERLOADS) == 6
