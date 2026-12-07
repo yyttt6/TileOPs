@@ -306,7 +306,9 @@ def select(root, base):
 
 def affected_composites(selected, registered):
     """Retest supported composites when any of their transitive delegates changes."""
-    affected = set(selected)
+    from ascend_public_scope import OVERLOADS
+
+    affected = {OVERLOADS.get(name, name) for name in selected}
     while True:
         added = {
             name

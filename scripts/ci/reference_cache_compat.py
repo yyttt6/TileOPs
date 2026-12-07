@@ -197,9 +197,70 @@ def _with_overlay(source_digest):
     return result.hexdigest()
 
 
+PUBLIC_212_SOURCE = "af99005e05132ec1df8401ca81ce3d1041cf894044df349debd6d894be62ab82"
+PUBLIC_212_UNCHANGED = frozenset(
+    """
+BatchNormBwdOp
+DSADenseFwdOp
+DSAPagedFwdOp
+DeltaNetChunkBwdOp
+DeltaNetChunkFwdOp
+DeltaNetFwdOp
+EngramGateConvBwdOp
+EngramGateConvFwdOp
+FP8LightningIndexerFwdOp
+FusedMoEExpertsFwdOp
+FusedMoEFwdOp
+FusedMoESharedExpertFwdOp
+GDNFwdOp
+GEMMW4A16FwdOp
+GEMMW4A8FwdOp
+GLAChunkBwdOp
+GLAChunkFwdOp
+GLAFwdOp
+GQADenseBwdOp
+GQADenseFwdOp
+GQADenseWithLSEFwdOp
+GQAPagedFwdOp
+GQAVarlenFwdOp
+GroupedGEMMFwdOp
+HadamardTransformFwdOp
+IndexedExpertMLPFwdOp
+KDAFwdOp
+MHAPagedFwdOp
+MLADenseBwdOp
+MLADenseDecodeFwdOp
+MLAPagedFwdOp
+MLAVarlenBwdOp
+MLAVarlenFwdOp
+Mamba2FwdOp
+MoEExpertMLPFwdOp
+MoEGroupedGEMMFP8FwdOp
+MoEGroupedGEMMFwdOp
+NSACompressedVarlenFwdOp
+NSATopKVarlenFwdOp
+NSAVarlenFwdOp
+SSDChunkScanFwdOp
+SSDChunkStateFwdOp
+SSDStatePassingFwdOp
+SelectiveScanFwdOp
+SharedExpertMLPFwdOp
+TopKMaskFwdOp
+TopKTopPMaskFwdOp
+TopPMaskFwdOp
+""".split()
+)
+
+
 def reuse_unchanged_reference_identity(source, op, identity):
     """Reuse only unchanged independent references; never affected shared math."""
-    if op not in UNCHANGED_OPERATORS | PRIOR_SOURCE_OPERATORS | UPSTREAM12_REUSE:
+    if (
+        op
+        not in UNCHANGED_OPERATORS
+        | PRIOR_SOURCE_OPERATORS
+        | UPSTREAM12_REUSE
+        | PUBLIC_212_UNCHANGED
+    ):
         return identity
     if identity.get("source_mode") != "independent-reference":
         return identity
@@ -208,6 +269,11 @@ def reuse_unchanged_reference_identity(source, op, identity):
         return identity
     if identity.get("source") != _with_overlay(digest):
         return identity
+    # Only the merged elementwise workloads changed. The other references and
+    # input factories in this audited transition retain their prior Golden keys.
+    if digest == PUBLIC_212_SOURCE and op in PUBLIC_212_UNCHANGED:
+        digest = UPSTREAM12_SOURCE
+        identity = dict(identity, source=_with_overlay(digest))
     if digest != UPSTREAM12_SOURCE and op not in UNCHANGED_OPERATORS | PRIOR_SOURCE_OPERATORS:
         return identity
     if digest == UPSTREAM12_SOURCE and op in UPSTREAM12_REUSE:

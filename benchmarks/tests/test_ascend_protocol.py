@@ -235,6 +235,9 @@ def test_composite_discovery_keeps_named_ascend_variants(monkeypatch):
             "LegacyOp": {"ascend": object()},
         },
     )
+    from scripts.ci import ascend_public_scope
+
+    monkeypatch.setattr(ascend_public_scope, "PUBLIC_OPERATORS", {"NamedOp", "DefaultOp"})
     result = registered_coverage()
     assert result["operators"] == ["DefaultOp", "NamedOp"]
     assert result["unmapped_registrations"] == ["LegacyOp"]

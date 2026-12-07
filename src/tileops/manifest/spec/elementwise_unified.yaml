@@ -1,0 +1,116 @@
+# Unified call-time overloads from tile-ai/TileOPs @ 2aa61fbff7bb7bcc778c8554d720543df293ab66.
+MaskedFillFwdOp:
+  # value is a Number, a bool or a 0-dim Tensor. The output shape is the bidirectional broadcast
+  # of input and mask; the unidirectional in-place masked_fill_ is not modelled.
+  ref_api: "torch.Tensor.masked_fill"
+  family: elementwise
+  status: implemented
+
+  signature:
+    forall: {A: Shape, M: Shape, T: "DType[bool | uint8 | int8 | int16 | int32 | int64 | float16 | bfloat16 | float32]"}
+    inputs:
+      input: {dtype: T, shape: "[*A]"}
+      mask: {dtype: bool, shape: "[*M]"}
+      value: {type: "Number | bool | Tensor", dtype: T, shape: "[]"}
+    outputs:
+      output: {dtype: T, shape: "[*broadcast(A, M)]"}
+    shape_rules:
+    - "member(value) not in ('Number', 'bool') or representable(value, T)"
+
+  workloads:
+  - {A: [4096, 4096], M: [4096, 4096], some: [value], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M"}
+  - {A: [16384, 16384], M: [16384, 16384], some: [value], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M"}
+  - {A: [8, 16, 512, 512], M: [8, 1, 1, 512], some: [value], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "attn-padding-mask"}
+  - {A: [4096, 4096], M: [4096, 4096], value: 0.0, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M-number"}
+  - {A: [16384, 16384], M: [16384, 16384], value: 0.0, dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M-number"}
+  - {A: [8, 16, 512, 512], M: [8, 1, 1, 512], value: 0.0, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "attn-padding-number"}
+  - {A: [8, 16, 512, 512], M: [8, 1, 1, 512], value: true, dtype_cases: [{T: bool}], label: "attn-padding-bool"}
+
+  roofline:
+    flops: "prod(broadcast(A, M))"
+
+LerpFwdOp:
+  # weight is a Number, or a Tensor broadcast with input and end. A broadcast operand is read
+  # at stride 0, not expanded first.
+  ref_api: "torch.lerp"
+  family: elementwise
+  status: implemented
+
+  signature:
+    forall: {A: Shape, E: Shape, W: Shape, T: "DType[float16 | bfloat16 | float32]"}
+    inputs:
+      input: {dtype: T, shape: "[*A]"}
+      end: {dtype: T, shape: "[*E]"}
+      weight: {type: "Number | Tensor", dtype: T, shape: "[*W]"}
+    outputs:
+      output: {dtype: T, shape: "LerpOut[A, E, W, member(weight) == 'Tensor']"}
+    types:
+      LerpOut:
+        params: {A: Shape, E: Shape, W: Shape, tw: Bool}
+        match: tw
+        cases:
+        - {when: true, is: "[*broadcast(A, E, W)]"}
+        - {when: false, is: "[*broadcast(A, E)]"}
+
+  workloads:
+  - {A: [4096, 4096], E: [4096, 4096], W: [4096, 4096], some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M"}
+  - {A: [16384, 16384], E: [16384, 16384], W: [16384, 16384], some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M"}
+  - {A: [16, 256, 56, 56], E: [16, 256, 56, 56], W: [256, 1, 1], some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "cnn-feat-channel-weight"}
+  - {A: [4096, 4096], E: [4096, 4096], W: [], some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M-scalar-weight"}
+  - {A: [2048, 4096], E: [2048, 4096], weight: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "hidden-state-prefill"}
+  - {A: [16, 256, 56, 56], E: [256, 1, 1], weight: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "cnn-feat-broadcast"}
+  - {A: [1024, 11008], E: [1024, 11008], weight: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "llama-7b-ffn"}
+  - {A: [1024, 4096], E: [1, 4096], weight: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "linear-bias"}
+  - {A: [1024, 4096], E: [1024, 4096], weight: 0.5, dtype_cases: [{T: float16}], label: "llama-7b-hidden"}
+  - {A: [1024, 10240], E: [1024, 10240], weight: 0.5, dtype_cases: [{T: float16}], label: "phi-2-ffn"}
+
+  roofline:
+    flops: "3 * (prod(broadcast(A, E, W)) if member(weight) == 'Tensor' else prod(broadcast(A, E)))"
+
+ClampFwdOp:
+  # Each bound is a Number, a Tensor broadcast with input, or absent. At least one is passed,
+  # and a Number bound never pairs with a Tensor one, as in torch.clamp's two overloads.
+  ref_api: "torch.clamp"
+  family: elementwise
+  status: implemented
+
+  signature:
+    forall: {A: Shape, L: Shape, U: Shape, T: "DType[float16 | bfloat16 | float32]"}
+    inputs:
+      input: {dtype: T, shape: "[*A]"}
+      min: {type: "Number | Tensor | None", dtype: T, shape: "[*L]", default: null}
+      max: {type: "Number | Tensor | None", dtype: T, shape: "[*U]", default: null}
+    outputs:
+      output: {dtype: T, shape: "ClampOut[A, L, U, member(min) == 'Tensor', member(max) == 'Tensor']"}
+    types:
+      ClampOut:
+        params: {A: Shape, L: Shape, U: Shape, tl: Bool, tu: Bool}
+        match: [tl, tu]
+        cases:
+        - {when: [true, true], is: "[*broadcast(A, L, U)]"}
+        - {when: [true, false], is: "[*broadcast(A, L)]"}
+        - {when: [false, true], is: "[*broadcast(A, U)]"}
+        - {when: [false, false], is: "[*A]"}
+    shape_rules:
+    - "present(min) or present(max)"
+    - "member(min) != 'Number' or member(max) != 'Tensor'"
+    - "member(min) != 'Tensor' or member(max) != 'Number'"
+    - "member(min) != 'Number' or representable(min, T)"
+    - "member(max) != 'Number' or representable(max, T)"
+
+  workloads:
+  - {A: [4096, 4096], L: [4096, 4096], U: [4096, 4096], some: [min, max], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M"}
+  - {A: [16384, 16384], L: [16384, 16384], U: [16384, 16384], some: [min, max], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M"}
+  - {A: [4096, 4096], L: [4096, 4096], some: [min], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M-min-only"}
+  - {A: [16384, 16384], L: [16384, 16384], some: [min], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M-min-only"}
+  - {A: [4096, 4096], U: [4096, 4096], some: [max], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M-max-only"}
+  - {A: [16384, 16384], U: [16384, 16384], some: [max], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M-max-only"}
+  - {A: [16, 256, 56, 56], L: [256, 1, 1], U: [256, 1, 1], some: [min, max], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "cnn-feat-channel-bounds"}
+  - {A: [4096, 4096], min: -0.5, max: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M-number"}
+  - {A: [16384, 16384], min: -0.5, max: 0.5, dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M-number"}
+  - {A: [4096, 4096], min: -0.5, dtype_cases: [{T: float16}], label: "16M-number-min-only"}
+  - {A: [4096, 4096], max: 0.5, dtype_cases: [{T: float16}], label: "16M-number-max-only"}
+
+  roofline:
+    # One compare-and-select per output element, whichever bounds apply.
+    flops: "prod(broadcast(A, L, U)) if member(min) == 'Tensor' and member(max) == 'Tensor' else prod(broadcast(A, L)) if member(min) == 'Tensor' else prod(broadcast(A, U)) if member(max) == 'Tensor' else prod(A)"

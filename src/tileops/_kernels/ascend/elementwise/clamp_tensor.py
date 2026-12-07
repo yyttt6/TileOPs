@@ -208,3 +208,4 @@ if T is not None:
     from tileops.backend._registry import register_kernel_type
 
     register_kernel_type("ClampTensorFwdOp", "ascend", AscendClampTensorKernel)
+    register_kernel_type("ClampFwdOp", "ascend_tensor", AscendClampTensorKernel)
