@@ -26,6 +26,25 @@ def normalize(value):
 def comparison_identity(op, case, params):
     params = dict(params)
 
+    # The public overload is identified by all shapes, dtypes and scalar values.
+    # A scalar bound and a zero-dimensional tensor remain different workloads.
+    overloads = {
+        "ClampScalarFwdOp": "ClampFwdOp",
+        "ClampTensorFwdOp": "ClampFwdOp",
+        "LerpScalarFwdOp": "LerpFwdOp",
+        "LerpTensorFwdOp": "LerpFwdOp",
+        "MaskedFillScalarFwdOp": "MaskedFillFwdOp",
+        "MaskedFillTensorFwdOp": "MaskedFillFwdOp",
+    }
+    if op in ("ClampScalarFwdOp", "MaskedFillScalarFwdOp"):
+        label, sep, dtype = case.rpartition("-")
+        if sep and label in ("16M", "256M"):
+            case = f"{label}-number-{dtype}"
+    op = overloads.get(op, op)
+    if op == "ClampFwdOp":
+        params.setdefault("min", None)
+        params.setdefault("max", None)
+
     def rename(old, new):
         if old in params:
             if new in params:

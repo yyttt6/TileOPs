@@ -63,6 +63,11 @@ def matching_baselines(baseline, op, case, params):
 # The upstream12 conformance audit compares all 2,267 legacy cases and the
 # existing dispatch and workload definitions on this exact pair.
 REVIEWED_ADDITIONS = {
+    # Public overload migration: 209 unchanged operators retain their workload contracts.
+    (
+        "b925377c0e36cbfd6d6b630eda6447391edc2931fec2304d2e1ac22e98cbae29",
+        "9a11aaf5520cf26fc4c3db73ee21e9eea1e7e920a39dee459b8d66485fe21bad",
+    ),
     (
         "af323b414b4de7c99661a2316efd3cea5e80b1c6841257d27b1a1f91f1b48977",
         "f7c0f8da1715e4e5bcaa2d28e1417f41b92154b680c6180708b6a0d52f1b6efe",
