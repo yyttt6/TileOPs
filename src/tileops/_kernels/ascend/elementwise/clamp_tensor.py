@@ -24,20 +24,32 @@ def _strides(shape, output):
 if T is not None:
 
     @T.macro
-    def _body(x, lo, hi, y, width: int, dtype: str, has_min: bool, has_max: bool):
+    def _body(
+        x, lo, hi, y, width: int, dtype: str, has_min: bool, has_max: bool, channel, broadcast: bool
+    ):
         with T.SimdVF():
             lanes = 64 if dtype == "float32" else 128
             mask = T.simd.pset(32 if dtype == "float32" else 16)
             for i in range(width // lanes):
                 value = T.simd.vld(x[i * lanes])
                 if has_min:
-                    lower = T.simd.vld(lo[i * lanes])
+                    if broadcast:
+                        lower = T.simd.vld(
+                            lo[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16"
+                        )
+                    else:
+                        lower = T.simd.vld(lo[i * lanes])
                     selected = T.simd.vsel(lower, value, T.simd.vcmp(value, lower, mask, "le"))
                     low = T.simd.vsel(lower, selected, T.simd.vcmp(lower, lower, mask, "ne"))
                 else:
                     low = value
                 if has_max:
-                    upper = T.simd.vld(hi[i * lanes])
+                    if broadcast:
+                        upper = T.simd.vld(
+                            hi[channel], dist="BRC_B32" if dtype == "float32" else "BRC_B16"
+                        )
+                    else:
+                        upper = T.simd.vld(hi[i * lanes])
                     selected_hi = T.simd.vsel(upper, low, T.simd.vcmp(low, upper, mask, "ge"))
                     result = T.simd.vsel(upper, selected_hi, T.simd.vcmp(upper, upper, mask, "ne"))
                 else:
@@ -89,7 +101,7 @@ if T is not None:
                                     T.copy(L[begin : begin + tile], lo)
                                 if has_max:
                                     T.copy(U[begin : begin + tile], hi)
-                                _body(x, lo, hi, y, tile, dtype, has_min, has_max)
+                                _body(x, lo, hi, y, tile, dtype, has_min, has_max, 0, False)
                                 T.copy(y, Y[begin : begin + tile], l2_cache_ctrl=0)
                     if tail:  # noqa: SIM102 - preserve validated TileLang DSL structure
                         if bx == 0:
@@ -102,8 +114,49 @@ if T is not None:
                                 T.copy(L[full * tile : n], lt[:tail])
                             if has_max:
                                 T.copy(U[full * tile : n], ut[:tail])
-                            _body(xt, lt, ut, yt, padded, dtype, has_min, has_max)
+                            _body(xt, lt, ut, yt, padded, dtype, has_min, has_max, 0, False)
                             T.copy(yt[:tail], Y[full * tile : n], l2_cache_ctrl=0)
+        elif (
+            has_min
+            and has_max
+            and xs == shape
+            and ls == us
+            and len(ls) == 3
+            and ls[1:] == (1, 1)
+            and len(shape) == 4
+            and shape[1] == ls[0]
+            and 128 <= shape[2] * shape[3] <= 8192
+            and shape[2] * shape[3] % 64 == 0
+            and shape[1] <= 4096
+        ):
+            channels = shape[1]
+            width = shape[2] * shape[3]
+            padded = (width + 127) // 128 * 128
+            rows = n // width
+            grid = min(64, rows)
+
+            @T.prim_func
+            def main(
+                X: T.Tensor((n,), dtype),
+                L: T.Tensor((channels,), dtype),
+                U: T.Tensor((channels,), dtype),
+                Y: T.Tensor((n,), dtype),
+            ):
+                with T.Kernel(grid) as bx:
+                    lo = T.alloc_shared((channels,), dtype)
+                    hi = T.alloc_shared((channels,), dtype)
+                    x = T.alloc_shared((padded,), dtype)
+                    y = T.alloc_shared((padded,), dtype)
+                    T.copy(L, lo)
+                    T.copy(U, hi)
+                    T.annotate_buffer_versions({x: 3, y: 2})
+                    for step in T.Pipelined(T.ceildiv(rows, grid), num_stages=3):
+                        row = step * grid + bx
+                        if row < rows:
+                            begin = row * width
+                            T.copy(X[begin : begin + width], x[:width], l2_cache_ctrl=4)
+                            _body(x, lo, hi, y, padded, dtype, True, True, row % channels, True)
+                            T.copy(y[:width], Y[begin : begin + width], l2_cache_ctrl=1)
         else:
             xstr, lstr, ustr = (_strides(s, shape) for s in (xs, ls, us))
             ostr = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
