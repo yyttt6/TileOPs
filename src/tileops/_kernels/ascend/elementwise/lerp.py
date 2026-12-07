@@ -169,7 +169,7 @@ if T is not None:
         return tilelang.compile(main, target="ascend", out_idx=-1)
 
     @T.macro
-    def _tensor_body(a, b, w, c, width: int, dtype: str):
+    def _tensor_body(a, b, w, c, width: int, dtype: str, channel, broadcast: bool):
         with T.SimdVF():
             mask = T.simd.pset(32)
             for i in range(width // 64):
@@ -183,11 +183,18 @@ if T is not None:
                     if dtype == "float32"
                     else T.simd.vcvt(T.simd.vld(b[i * 64], dist="UNPK_B16"), "float32", part=0)
                 )
-                wv = (
-                    T.simd.vld(w[i * 64])
-                    if dtype == "float32"
-                    else T.simd.vcvt(T.simd.vld(w[i * 64], dist="UNPK_B16"), "float32", part=0)
-                )
+                if broadcast:
+                    wv = (
+                        T.simd.vld(w[channel], dist="BRC_B32")
+                        if dtype == "float32"
+                        else T.simd.vcvt(T.simd.vld(w[channel], dist="BRC_B16"), "float32", part=0)
+                    )
+                else:
+                    wv = (
+                        T.simd.vld(w[i * 64])
+                        if dtype == "float32"
+                        else T.simd.vcvt(T.simd.vld(w[i * 64], dist="UNPK_B16"), "float32", part=0)
+                    )
                 delta = T.simd.vsub(bv, av, mask)
                 near_start = T.simd.vcmps(T.simd.vabs(wv), T.float32(0.5), mask, op="lt")
                 factor = T.simd.vsel(wv, T.simd.vadds(wv, T.float32(-1), mask), near_start)
@@ -199,6 +206,35 @@ if T is not None:
                 else:
                     cv = T.simd.vcvt(result[0], dtype)
                     T.simd.vsts(c[i * 64], cv, mask, dist="PK_B32")
+
+    @functools.lru_cache(maxsize=256)
+    def build_broadcast_weight(n, channels, span, width, dtype):
+        tiles = n // width
+        grid = min(64, tiles)
+
+        @T.prim_func
+        def main(
+            A: T.Tensor((n,), dtype), B: T.Tensor((n,), dtype),
+            W: T.Tensor((channels,), dtype), C: T.Tensor((n,), dtype)
+        ):
+            with T.Kernel(grid) as bx:
+                w = T.alloc_shared((T.ceildiv(channels, 64) * 64,), dtype)
+                a = T.alloc_shared((width,), dtype)
+                b = T.alloc_shared((width,), dtype)
+                c = T.alloc_shared((width,), dtype)
+                T.copy(W, w[:channels])
+                T.annotate_buffer_versions({a: 3, b: 3, c: 2})
+                for step in T.Pipelined(T.ceildiv(tiles, grid), num_stages=3):
+                    tile = step * grid + bx
+                    if tile < tiles:
+                        begin = tile * width
+                        T.copy(A[begin : begin + width], a, l2_cache_ctrl=4)
+                        T.copy(B[begin : begin + width], b, l2_cache_ctrl=4)
+                        _tensor_body(a, b, w, c, width, dtype, (begin // span) % channels, True)
+                        T.copy(c, C[begin : begin + width], l2_cache_ctrl=1)
+
+        return tilelang.compile(main, target="ascend", out_idx=[3])
+
 
     @functools.lru_cache(maxsize=256)
     def build_tensor(n, dtype, tile=8192, blocks=64, stages=3):
@@ -226,7 +262,7 @@ if T is not None:
                             T.copy(A[begin : begin + tile], a)
                             T.copy(B[begin : begin + tile], b)
                             T.copy(W[begin : begin + tile], w)
-                            _tensor_body(a, b, w, c, tile, dtype)
+                            _tensor_body(a, b, w, c, tile, dtype, 0, False)
                             T.copy(c, C[begin : begin + tile], l2_cache_ctrl=0)
                 if tail:  # noqa: SIM102 -- compile-time guard excludes zero-sized buffers
                     if bx == 0:
@@ -237,7 +273,7 @@ if T is not None:
                         T.copy(A[full * tile : n], at)
                         T.copy(B[full * tile : n], bt)
                         T.copy(W[full * tile : n], wt)
-                        _tensor_body(at, bt, wt, ct, tail, dtype)
+                        _tensor_body(at, bt, wt, ct, tail, dtype, 0, False)
                         T.copy(ct, C[full * tile : n], l2_cache_ctrl=0)
 
         return tilelang.compile(main, target="ascend", out_idx=-1)
@@ -308,6 +344,19 @@ class AscendLerpTensorKernel(Kernel, LerpTensorFwdInterface):
         shape = tuple(torch.broadcast_shapes(input.shape, end.shape, weight.shape))
         if not self.n:
             return torch.empty(shape, dtype=self.dtype, device=input.device)
+        if input.shape == end.shape == shape:
+            channels = weight.numel()
+            span = 0
+            if channels == 1 and self.n % 4096 == 0:
+                span = self.n
+                width = 4096
+            elif (len(shape) == 4 and tuple(weight.shape) == (shape[1], 1, 1)
+                  and channels <= 4096 and shape[2] * shape[3] % 64 == 0
+                  and shape[2] * shape[3] <= 4096):
+                span = width = shape[2] * shape[3]
+            if span:
+                kernel = build_broadcast_weight(self.n, channels, span, width, str(self.dtype).split(".")[-1])
+                return kernel(input.reshape(-1), end.reshape(-1), weight.reshape(-1)).reshape(shape)
         xs = [x.expand(shape).contiguous().reshape(-1) for x in (input, end, weight)]
         if self.padded != self.n:
             xs = [torch.nn.functional.pad(x, (0, self.padded - self.n)) for x in xs]
