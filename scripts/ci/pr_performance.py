@@ -66,7 +66,7 @@ REVIEWED_ADDITIONS = {
     # Public overload migration: 209 unchanged operators retain their workload contracts.
     (
         "b925377c0e36cbfd6d6b630eda6447391edc2931fec2304d2e1ac22e98cbae29",
-        "234a014839475ce262665db22a81ab17034eb360a9873a7f197db1c3b30b05f6",
+        "9a11aaf5520cf26fc4c3db73ee21e9eea1e7e920a39dee459b8d66485fe21bad",
     ),
     (
         "af323b414b4de7c99661a2316efd3cea5e80b1c6841257d27b1a1f91f1b48977",
