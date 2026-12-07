@@ -23,6 +23,7 @@ _EVIDENCE_MODULES = (
     "tests.ops.test_compile_boundary",
     "tests.ops.test_concat",
     "tests.ops.test_ngram_hash",
+    "tests.ops.test_kda_ascend",
     "tests.ops.test_convolution",
     "tests.ops.test_elementwise_compile",
     "tests.ops.test_fused_qk_norm_rope",

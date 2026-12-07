@@ -11,6 +11,7 @@ from workloads.linear_attention.deltanet import (
 from workloads.linear_attention.gdn import GDNFwdCall
 from workloads.linear_attention.gla import GLAChunkwiseCall, GLADecodeCall, GLAFwdCall
 from workloads.linear_attention.kda import KDAFwdCall
+from workloads.linear_attention.kda_ascend import KDAAscendWorkload
 
 
 def _deltanet_bwd_inputs(workload: DeltaNetChunkwiseCall) -> tuple:
@@ -59,5 +60,6 @@ ENTRIES = {
     "GLAChunkBwdOp": Entry(GLAChunkwiseCall, inputs=_gla_bwd_inputs),
     "GLAFwdOp": Entry(GLAFwdCall),
     "GLARecurrentFwdOp": Entry(GLADecodeCall),
+    "KDAAscFwdOp": Entry(KDAAscendWorkload),
     "KDAFwdOp": Entry(KDAFwdCall),
 }

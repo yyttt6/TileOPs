@@ -9,6 +9,7 @@ from tileops._ops.linear_attention.gla.chunk import GLAChunkBwdOp, GLAChunkFwdOp
 from tileops._ops.linear_attention.gla.fwd import GLAFwdOp
 from tileops._ops.linear_attention.gla.recurrent import GLARecurrentFwdOp
 from tileops._ops.linear_attention.kda import KDAFwdOp
+from tileops._ops.linear_attention.kda_ascend import KDAAscFwdOp
 
 __all__: list[str] = [
     "DeltaNetChunkBwdOp",
@@ -20,5 +21,6 @@ __all__: list[str] = [
     "GLAChunkFwdOp",
     "GLAFwdOp",
     "GLARecurrentFwdOp",
+    "KDAAscFwdOp",
     "KDAFwdOp",
 ]

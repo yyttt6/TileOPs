@@ -694,3 +694,88 @@ GLAChunkBwdOp:
     flops: >-
       B * H * NC * (8 * chunk_size * DK * DV + 5 * DK * DV
       + chunk_size * (chunk_size + 1) * (3 * DK + 2 * DV + 1) + 20 * chunk_size * DK - DK)
+
+KDAAscFwdOp:
+  # Standalone Ascend raw-gate KDA: B=1, H=HV even, K=V=128, chunk size 64.
+  # Q/K are used as supplied and beta is post-sigmoid. The per-channel decay is
+  # -5 * sigmoid(exp(a_log) * (raw_g + dt_bias)); 1/sqrt(128) scales the full output.
+  # States are key-major FP32. Empty packed sequences preserve their initial state.
+  family: linear_attention
+  status: implemented
+  signature:
+    types:
+      PackedState:
+        params: {packed: Bool, N: Dim, H: Dim}
+        match: [packed]
+        cases:
+        - {when: [false], is: "[1, H, 128, 128]"}
+        - {when: [true], is: "[N, H, 128, 128]"}
+    forall: {S: Dim, H: Dim, N: Dim, A: "DType[bfloat16 | float32]", D: "DType[bfloat16 | float32]", seq_lens: "Seq[Int]"}
+    params:
+      validate_inputs: {type: bool, default: false, kw_only: true}
+    inputs:
+      q: {dtype: bfloat16, shape: "[1, S, H, 128]", contiguous: true}
+      k: {dtype: bfloat16, shape: "[1, S, H, 128]", contiguous: true}
+      v: {dtype: bfloat16, shape: "[1, S, H, 128]", contiguous: true}
+      raw_g: {dtype: float32, shape: "[1, S, H, 128]", contiguous: true}
+      beta: {dtype: bfloat16, shape: "[1, S, H]", contiguous: true}
+      a_log: {dtype: A, shape: "[H]", contiguous: true}
+      dt_bias: {dtype: D, shape: "[H * 128]", contiguous: true}
+      cu_seqlens: {dtype: int64, shape: "[N + 1]", contiguous: true, optional: true, values: "prefix_sum(seq_lens)", requires: ["prefix_offsets(S)"]}
+      initial_state: {dtype: float32, shape: "PackedState[present(cu_seqlens), N, H]", contiguous: true, optional: true}
+    outputs:
+      o: {dtype: bfloat16, shape: "[1, S, H, 128]", contiguous: true}
+      final_state: {dtype: float32, shape: "PackedState[present(cu_seqlens), N, H]", contiguous: true}
+    shape_rules:
+    - "0 < S and S <= 2147483647"
+    - "H > 0 and H % 2 == 0"
+    - "not present(cu_seqlens) or (N > 0 and N <= 1024)"
+  workloads:
+  - {S: 1024, H: 12, seq_lens: "repeat(64, 16)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s1024-n16-h12}
+  - {S: 1024, H: 12, seq_lens: [48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s1024-n16-h12}
+  - {S: 2048, H: 48, seq_lens: "repeat(128, 16)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s2048-n16-h48}
+  - {S: 2048, H: 48, seq_lens: [96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s2048-n16-h48}
+  - {S: 2048, H: 24, seq_lens: "repeat(64, 32)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s2048-n32-h24}
+  - {S: 2048, H: 24, seq_lens: [48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s2048-n32-h24}
+  - {S: 4096, H: 12, seq_lens: "repeat(256, 16)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s4096-n16-h12}
+  - {S: 4096, H: 12, seq_lens: [192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s4096-n16-h12}
+  - {S: 4096, H: 24, seq_lens: "repeat(128, 32)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s4096-n32-h24}
+  - {S: 4096, H: 24, seq_lens: [96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s4096-n32-h24}
+  - {S: 4096, H: 96, seq_lens: "repeat(64, 64)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s4096-n64-h96}
+  - {S: 4096, H: 96, seq_lens: [48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s4096-n64-h96}
+  - {S: 8192, H: 24, seq_lens: "repeat(256, 32)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s8192-n32-h24}
+  - {S: 8192, H: 24, seq_lens: [192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s8192-n32-h24}
+  - {S: 8192, H: 12, seq_lens: "repeat(128, 64)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s8192-n64-h12}
+  - {S: 8192, H: 12, seq_lens: [96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s8192-n64-h12}
+  - {S: 8192, H: 96, seq_lens: "repeat(64, 128)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s8192-n128-h96}
+  - {S: 8192, H: 96, seq_lens: [48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80, 48, 80], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s8192-n128-h96}
+  - {S: 16384, H: 24, seq_lens: "repeat(512, 32)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s16384-n32-h24}
+  - {S: 16384, H: 24, seq_lens: [384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s16384-n32-h24}
+  - {S: 16384, H: 12, seq_lens: "repeat(256, 64)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s16384-n64-h12}
+  - {S: 16384, H: 12, seq_lens: [192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s16384-n64-h12}
+  - {S: 16384, H: 96, seq_lens: "repeat(128, 128)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s16384-n128-h96}
+  - {S: 16384, H: 96, seq_lens: [96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160, 96, 160], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s16384-n128-h96}
+  - {S: 32768, H: 48, seq_lens: "repeat(512, 64)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s32768-n64-h48}
+  - {S: 32768, H: 48, seq_lens: [384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s32768-n64-h48}
+  - {S: 32768, H: 12, seq_lens: "repeat(256, 128)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s32768-n128-h12}
+  - {S: 32768, H: 12, seq_lens: [192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320, 192, 320], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s32768-n128-h12}
+  - {S: 65536, H: 96, seq_lens: "repeat(512, 128)", some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: aligned-s65536-n128-h96}
+  - {S: 65536, H: 96, seq_lens: [384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640, 384, 640], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: ragged-s65536-n128-h96}
+  - {S: 1, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s1}
+  - {S: 31, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s31}
+  - {S: 32, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s32}
+  - {S: 33, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s33}
+  - {S: 63, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s63}
+  - {S: 64, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s64}
+  - {S: 65, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s65}
+  - {S: 127, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s127}
+  - {S: 128, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s128}
+  - {S: 129, H: 2, dtype_cases: [{A: float32, D: float32}], label: boundary-s129}
+  - {S: 129, H: 4, seq_lens: [0, 1, 63, 0, 65], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: empty-mixed}
+  - {S: 192, H: 4, seq_lens: [0, 64, 0, 128], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: empty-aligned}
+  - {S: 15, H: 4, seq_lens: [1, 2, 3, 4, 5], some: [cu_seqlens, initial_state], dtype_cases: [{A: float32, D: float32}], label: short-ragged}
+  - {S: 128, H: 2, some: [initial_state], dtype_cases: [{A: bfloat16, D: bfloat16}, {A: bfloat16, D: float32}, {A: float32, D: bfloat16}], label: mixed-gate-dtype}
+  roofline:
+    # Same recurrence accounting as KDAFwdOp with the bounded raw gate and bias,
+    # K=V=128, no Q/K normalization and precomputed beta.
+    flops: "S * H * (7 * 128 * 128 + 11 * 128) + H"

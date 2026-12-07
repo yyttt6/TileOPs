@@ -11,4 +11,5 @@ from tileops._kernels.ascend.linear_attention import (
     gla_training_bwd,
     gla_training_fwd,
     kda,
+    kda_ascend,
 )

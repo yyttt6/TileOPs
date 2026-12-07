@@ -539,3 +539,53 @@ class KDAFwdInterface(KernelInterface):
             the ``float32`` ``(n, value_heads, dim_k, dim_v)`` state after the
             last step.
         """
+
+
+@dataclasses.dataclass(frozen=True)
+class KDAAscendCall(CallSpec):
+    """Raw-gate packed KDA; token count and offset contents stay dynamic."""
+
+    heads: int = 0
+    sequences: int = 1
+    dtype: Optional[torch.dtype] = None
+
+
+class KDAAscendFwdInterface(KernelInterface):
+    """Packed raw-gate KDA with K=V=128 and equal even head counts."""
+
+    request = KDAAscendCall
+
+    @abstractmethod
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        raw_g: torch.Tensor,
+        beta: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        initial_state: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the bounded raw-gate recurrence without mutating inputs.
+
+        Every tensor is contiguous on call.device. Q/K are preprocessed and beta
+        is post-sigmoid. The decay is -5 * sigmoid(exp(a_log) * (raw_g + dt_bias)),
+        and 1/sqrt(128) scales both query-state and intra-chunk output terms.
+
+        Args:
+            q: BF16 [1, S, H, 128] queries.
+            k: BF16 [1, S, H, 128] keys.
+            v: BF16 [1, S, H, 128] values.
+            raw_g: FP32 [1, S, H, 128] raw gates.
+            beta: BF16 [1, S, H] update strengths.
+            a_log: FP32 or BF16 [H] log rates.
+            dt_bias: FP32 or BF16 [H * 128] biases.
+            cu_seqlens: INT64 [N + 1] packed offsets, or None for [0, S].
+            initial_state: FP32 [N, H, 128, 128] key-major state, or None for zero.
+
+        Returns:
+            Fresh BF16 [1, S, H, 128] output and FP32 [N, H, 128, 128] state.
+            Empty sequences preserve their initial state.
+        """
