@@ -228,3 +228,11 @@ OVERLOADS = {
 
 def select_public(names):
     return sorted({OVERLOADS.get(name, name) for name in names} & PUBLIC_OPERATORS)
+
+
+def require_full_inventory(operators):
+    present = set(operators)
+    if present != PUBLIC_OPERATORS:
+        raise ValueError(
+            f"Ascend inventory differs from {UPSTREAM_REVISION}: missing={sorted(PUBLIC_OPERATORS - present)}, unexpected={sorted(present - PUBLIC_OPERATORS)}"
+        )

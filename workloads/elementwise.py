@@ -545,6 +545,11 @@ class UnifiedElementwiseCall(CallWorkload):
             return _REFERENCES[variant]({}, *inputs)
         return _REFERENCES[variant]({"weight": inputs[-1]}, *inputs[:2])
 
+    def torch_program(self, *inputs):
+        if self.call.signature.name == "LerpFwdOp":
+            return torch.lerp(*inputs)
+        return self.ref_program(*inputs)
+
     def verification(self, *inputs):
         from workloads.numerics import Exact
 

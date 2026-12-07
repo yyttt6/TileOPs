@@ -157,6 +157,10 @@ def main(argv=None):
             print(f"Golden cache disabled: {exc}", flush=True)
     manifest = load_manifest()
     supported = set(registered_coverage()["operators"])
+    if args.op == ["all"]:
+        from scripts.ci.ascend_public_scope import require_full_inventory
+
+        require_full_inventory(supported)
     selected = sorted(supported) if args.op == ["all"] else args.op
     if not selected:
         raise RuntimeError(

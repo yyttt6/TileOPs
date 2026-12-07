@@ -65,6 +65,9 @@ def main(argv=None):
     coverage = registered_coverage()
     selected = coverage["operators"]
     if a.op == "__list__":
+        from scripts.ci.ascend_public_scope import require_full_inventory
+
+        require_full_inventory(selected)
         a.output.write_text(
             json.dumps(
                 {
@@ -119,6 +122,7 @@ def main(argv=None):
     count = failed = 0
     started = time.monotonic()
     with (a.output / "results.jsonl").open("x") as stream:
+
         def measure_case(index, case):
             # Keep the operator, bound arguments, oracle and any custom verification
             # closures local to one case. Large MoE cases cannot coexist on the device.
