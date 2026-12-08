@@ -249,6 +249,8 @@ def prepare(
             k_up,
             k_down,
             kk_gram,
+            nz_score,
+            nz_square,
             nz,
         ):
             # Both arms are pure. The padded rows stay zero, so dec reads this row.
@@ -402,7 +404,7 @@ def prepare(
                     stage_pair_nz(
                         sid,
                         k_up,
-                        nz[:SCORE_BLOCK, :],
+                        nz_score[:SCORE_BLOCK, :],
                         k_down,
                         nz[:BLOCK_T, :],
                         a0_l1,
@@ -427,7 +429,7 @@ def prepare(
                     stage_pair_nz(
                         sid,
                         q_up,
-                        nz[:SCORE_BLOCK, :],
+                        nz_score[:SCORE_BLOCK, :],
                         k_down,
                         nz[:BLOCK_T, :],
                         a0_l1,
@@ -547,7 +549,7 @@ def prepare(
             stage_pair_nz(
                 sid,
                 p[0, :, :],
-                nz[:BLOCK_T, :BLOCK_T],
+                nz_square[:BLOCK_T, :],
                 rhs_128,
                 nz[:BLOCK_T, :],
                 p0_l1,
@@ -605,7 +607,7 @@ def prepare(
             stage_pair_nz(
                 sid,
                 p[0, :, :],
-                nz[:BLOCK_T, :BLOCK_T],
+                nz_square[:BLOCK_T, :],
                 rhs_128,
                 nz[:BLOCK_T, :],
                 p0_l1,
@@ -706,6 +708,8 @@ def prepare(
             k_up,
             k_down,
             kk_gram,
+            nz_score,
+            nz_square,
             nz,
         ):
             # Only the varlen specialization calls this. The tail predicate shares
@@ -770,6 +774,8 @@ def prepare(
                 k_up,
                 k_down,
                 kk_gram,
+                nz_score,
+                nz_square,
                 nz,
             )
 
@@ -805,10 +811,17 @@ def prepare(
                 q_up = T.alloc_shared((SCORE_BLOCK, DIM_K), "bfloat16")
                 k_up = T.alloc_shared((SCORE_BLOCK, DIM_K), "bfloat16")
                 k_down = T.alloc_shared((BLOCK_T, DIM_K), "bfloat16")
-                # One extra row is the compact-NZ pitch. Every UB→L1 copy in
-                # this kernel reuses it instead of allocating a private scratch.
+                # Each compact-NZ destination has the pitch of its logical tile.
+                nz_score = T.alloc_shared((SCORE_BLOCK + 1, DIM_K), "bfloat16")
+                nz_square = T.alloc_shared((BLOCK_T + 1, BLOCK_T), "bfloat16")
                 nz = T.alloc_shared((BLOCK_T + 1, DIM_K), "bfloat16")
-                T.annotate_layout({nz: make_ascend_compact_nz_layout(nz)})
+                T.annotate_layout(
+                    {
+                        nz_score: make_ascend_compact_nz_layout(nz_score),
+                        nz_square: make_ascend_compact_nz_layout(nz_square),
+                        nz: make_ascend_compact_nz_layout(nz),
+                    }
+                )
                 p = T.view(kn_ub, (2, BLOCK_T, BLOCK_T), dtype="bfloat16")
                 a0_l1 = T.alloc_l1((SCORE_BLOCK, DIM_K), "bfloat16")
                 b0_l1 = T.alloc_l1((BLOCK_T, DIM_K), "bfloat16")
@@ -833,6 +846,8 @@ def prepare(
                         kn_ub: 1,
                         gram: 1,
                         kk_gram: 1,
+                        nz_score: 1,
+                        nz_square: 1,
                         nz: 1,
                         a0_l1: 1,
                         b0_l1: 1,
@@ -913,6 +928,8 @@ def prepare(
                             k_up,
                             k_down,
                             kk_gram,
+                            nz_score,
+                            nz_square,
                             nz,
                         )
                     else:
@@ -968,6 +985,8 @@ def prepare(
                             k_up,
                             k_down,
                             kk_gram,
+                            nz_score,
+                            nz_square,
                             nz,
                         )
 
