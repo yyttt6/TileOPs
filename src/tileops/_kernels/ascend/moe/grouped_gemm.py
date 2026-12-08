@@ -222,6 +222,32 @@ class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
         dtype = str(call.ab_dtype).removeprefix("torch.")
         dst = str(call.cd_dtype).removeprefix("torch.")
         kind = "masked" if call.kind == "masked" else call.metadata_kind
+        if (
+            call.packing == "tight"
+            and kind == "physical_psum"
+            and bias is None
+            and a.dtype == b.dtype == call.cd_dtype == torch.bfloat16
+            and a.ndim == 2
+            and a.is_contiguous()
+            and b.is_contiguous()
+            and layout_metadata.is_contiguous()
+            and layout_metadata.dtype == torch.int32
+            and call.num_groups == 128
+            and m in (4096, 32768)
+            and (call.n, call.k, activation) in ((3072, 4096, "silu_and_mul"), (4096, 1536, None))
+        ):
+            device = a.device.index
+            capacity = torch.npu.get_device_properties(device).cube_core_num
+            limits = torch.npu.get_device_limit(device)
+            if (
+                capacity == 32
+                and limits.get("cube_core_num", capacity) == 32
+                and limits.get("vector_core_num", 64) == 64
+            ):
+                from tileops._kernels.ascend.moe.tight_bf16_projection import projection
+
+                projection(m, activation is not None)(a, b, layout_metadata, out)
+                return out
         epi = bool(activation or bias is not None)
         tmp = (
             torch.empty((m, call.n), dtype=torch.float32, device=a.device)
