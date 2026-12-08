@@ -42,6 +42,25 @@ class ReservationTests(unittest.TestCase):
         self.assertEqual([len(g) for g in groups], [8, 8, 1])
         self.assertTrue(all(not part for group in groups for op, ids, part in group))
 
+    def test_isolate_kimi_shared_expert_without_repeating_or_dropping_cases(self):
+        shared = "FusedMoESharedExpertFwdOp"
+        cases = {
+            "EarlierOp": ["first"],
+            shared: ["kimi-k2-t1", "kimi-k2-t512", "other"],
+            "AfterOp": ["last"],
+        }
+        for done in (set(), {(shared, "kimi-k2-t1")}, {(shared, "other")}):
+            groups = list(partitions(list(cases), cases, done))
+            todo = [(op, cid) for group in groups for op, ids, _ in group for cid in ids]
+            self.assertEqual(set(todo), {(op, c) for op, ids in cases.items() for c in ids} - done)
+            self.assertEqual(len(todo), len(set(todo)))
+            for group in groups:
+                for op, ids, partial in group:
+                    if op == shared and any(cid.startswith("kimi-k2-") for cid in ids):
+                        self.assertTrue(partial)
+                        self.assertEqual(len(group), 1)
+                        self.assertEqual(len(ids), 1)
+
     def test_compact_artifact_digest_is_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "checkpoints.zip"

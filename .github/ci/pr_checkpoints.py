@@ -278,6 +278,23 @@ def partitions(ops, registered_cases, satisfied):
         remaining = [c for c in all_cases if (op, c) not in satisfied]
         if not remaining:
             continue
+        # Each Kimi shared-expert validator holds 21 GiB gate/up weights and
+        # checks a swapped-weight negative control. Allocator fragments from
+        # previous cases can prevent that control from allocating another 21 GiB.
+        isolated = [
+            cid
+            for cid in remaining
+            if op == "FusedMoESharedExpertFwdOp" and cid.startswith("kimi-k2-")
+        ]
+        if isolated:
+            if group:
+                yield group
+                group, count = [], 0
+            for cid in isolated:
+                yield [(op, [cid], True)]
+            remaining = [cid for cid in remaining if cid not in isolated]
+            if not remaining:
+                continue
         if group and (len(group) == 8 or count + len(remaining) > MAX_CASES):
             yield group
             group = []
@@ -304,6 +321,45 @@ def task_id_replay(prior, current):
         fingerprint(prior) == TASK_ID_REPLAY_INDEX
         and fingerprint(current) == TASK_ID_REPLAY_IDENTITY
     )
+
+
+def scheduler_only_base(root, previous, current):
+    """Reuse same-PR evidence only across controller changes with identical device inputs."""
+    before, after = previous["base"], current["base"]
+    if before == after or {**previous, "base": after} != current:
+        return False
+    if not all(re.fullmatch(r"[0-9a-f]{40}", rev) for rev in (before, after)):
+        return False
+    # Workflow behavior must be byte-identical apart from the controller's SHA pin.
+    controller = ".github/ci/pr_checkpoints.py"
+    workflow = ".github/workflows/ascend950.yml"
+    try:
+        if subprocess.run(
+            ["git", "merge-base", "--is-ancestor", before, after], cwd=root
+        ).returncode:
+            return False
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root)
+
+        paths = set(git("diff", "--name-only", before, after).decode().splitlines())
+        if controller not in paths or paths - {
+            controller,
+            workflow,
+            ".github/ci/test_pr_checkpoints.py",
+        }:
+            return False
+
+        def normalized(rev):
+            pin = digest(git("show", f"{rev}:{controller}")).encode()
+            contents = git("show", f"{rev}:{workflow}")
+            if pin not in contents:
+                raise ValueError("Missing controller pin")
+            return contents.replace(pin, b"<verified-controller>")
+
+        return normalized(before) == normalized(after)
+    except (subprocess.CalledProcessError, ValueError):
+        return False
 
 
 def measure(args):
@@ -403,7 +459,7 @@ def measure(args):
         save(out / "checkpoint-index.json", dict(schema=1, identity=key, records=records))
         save(out / "comparisons.json", comparisons)
 
-    def admit(record, *, verified_decoder_transition=False):
+    def admit(record, *, verified_decoder_transition=False, original_base=None):
         op = record["op"]
         record_sources, record_provenance = sources, prov
         if verified_decoder_transition:
@@ -416,6 +472,8 @@ def measure(args):
             assert fingerprint(measurement_sources(record_sources)) == prior["identity"]["sources"]
             for field in ("base", "baseline_sha256", "correctness_protocol", "harness_sources"):
                 assert record_provenance[field] == prior["identity"][field]
+        if original_base is not None:
+            record_provenance = {**prov, "base": original_base}
         rows = verify(
             record,
             out.parent,
@@ -458,12 +516,17 @@ def measure(args):
     if args.prior and args.prior.is_file():
         prior = read(args.prior)
         transition = task_id_replay(prior, key)
-        if prior["identity"] == key or transition:
+        scheduler_update = scheduler_only_base(root, prior["identity"], key)
+        if prior["identity"] == key or transition or scheduler_update:
             for record in prior["records"]:
                 if record["op"] not in ops:
                     continue
                 try:
-                    admit(record, verified_decoder_transition=transition)
+                    admit(
+                        record,
+                        verified_decoder_transition=transition,
+                        original_base=prior["identity"]["base"] if scheduler_update else None,
+                    )
                 except (AssertionError, OSError, ValueError, KeyError) as exc:
                     if transition:
                         raise
