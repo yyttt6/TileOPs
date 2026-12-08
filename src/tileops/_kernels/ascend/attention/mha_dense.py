@@ -74,7 +74,7 @@ def _merge_partials(q_len, kv_len, cores):
 def _compile_mha(q_len, kv_len, num_blocks):
     """Build a launcher with a direct path and a balanced split-KV path."""
     pass_configs = {
-        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True
+        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
         tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["-fno-jump-tables"],
     }
     q_dim = T.dynamic("q_len") if q_len is None else q_len
