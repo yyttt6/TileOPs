@@ -90,7 +90,7 @@ ENTRIES = {
     "GQAPagedFwdOp": Entry(GQAPagedCall),
     "PagedKVCacheWriteFwdOp": Entry(PagedKVCacheWriteCall, binder=_paged_cache_write_binder),
     "MHAPagedFwdOp": Entry(MHADecodePagedCall),
-    "DenseMHAFwdOp": Entry(DenseMHAWorkload),
+    "DenseMHAFwdOp": Entry(DenseMHAWorkload, count_copies=True),
     "MLADenseDecodeFwdOp": Entry(MLADecodeCall, count_copies=True),
     "MLAVarlenFwdOp": Entry(MLAVarlenCall),
     "MLADenseBwdOp": Entry(MLADenseBwdCall),
