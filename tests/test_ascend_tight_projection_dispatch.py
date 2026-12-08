@@ -31,7 +31,6 @@ def test_tight_projection_uses_live_rows_and_qualified_device(monkeypatch):
         get_device_properties=lambda _: SimpleNamespace(cube_core_num=32, vector_core_num=64),
         get_device_limit=lambda _: limits,
     )
-    monkeypatch.setattr(torch, "npu", npu, raising=False)
     weight = torch.empty((128, 4096, 1536), dtype=torch.bfloat16, device=device)
     ends = torch.empty(128, dtype=torch.int32, device=device)
 
@@ -40,8 +39,10 @@ def test_tight_projection_uses_live_rows_and_qualified_device(monkeypatch):
         out = torch.empty((rows, 4096), dtype=torch.bfloat16, device=device)
         return _uses_tight_bf16_projection(call, a, weight, ends, out, bias)
 
-    assert not selected(7)
-    assert selected(4096) and selected(32768)
-    assert not selected(4095) and not selected(4096, bias=weight)
-    limits["cube_core_num"] = 28
-    assert not selected(4096)
+    with monkeypatch.context() as runtime:
+        runtime.setattr(torch, "npu", npu, raising=False)
+        assert not selected(7)
+        assert selected(4096) and selected(32768)
+        assert not selected(4095) and not selected(4096, bias=weight)
+        limits["cube_core_num"] = 28
+        assert not selected(4096)
