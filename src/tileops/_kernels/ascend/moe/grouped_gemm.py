@@ -180,6 +180,33 @@ def _epilogue(m, n, groups, dtype, output_dtype, activation, has_bias, kind, max
     return tilelang.compile(main, target="ascend", out_idx=[])
 
 
+def _uses_tight_bf16_projection(call, a, b, ends, out, bias):
+    """Limit the persistent kernel to the layouts and device configuration measured on server 2."""
+    if not (
+        call.kind == "contiguous"
+        and call.packing == "tight"
+        and call.metadata_kind == "physical_psum"
+        and bias is None
+        and call.ab_dtype == call.cd_dtype == torch.bfloat16
+        and call.num_groups == 128
+        and a.ndim == 2
+        and a.shape[0] in (4096, 32768)
+        and (call.n, call.k, None if call.activation == "none" else call.activation)
+        in ((3072, 4096, "silu_and_mul"), (4096, 1536, None))
+        and all(t.is_contiguous() and t.storage_offset() == 0 for t in (a, b, ends, out))
+    ):
+        return False
+    props = torch.npu.get_device_properties(a.device.index)
+    get_limit = getattr(torch.npu, "get_device_limit", None)
+    if (props.cube_core_num, props.vector_core_num) != (32, 64) or not callable(get_limit):
+        return False
+    limits = get_limit(a.device.index)
+    return isinstance(limits, dict) and (
+        limits.get("cube_core_num"),
+        limits.get("vector_core_num"),
+    ) == (32, 64)
+
+
 class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
     devices = frozenset({"npu"})
 
@@ -222,6 +249,12 @@ class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
         dtype = str(call.ab_dtype).removeprefix("torch.")
         dst = str(call.cd_dtype).removeprefix("torch.")
         kind = "masked" if call.kind == "masked" else call.metadata_kind
+        if _uses_tight_bf16_projection(call, a, b, layout_metadata, out, bias):
+            from tileops._kernels.ascend.moe.tight_bf16_projection import projection
+
+            with torch.npu.device(a.device):
+                projection(m, activation is not None, a.device.index)(a, b, layout_metadata, out)
+            return out
         epi = bool(activation or bias is not None)
         tmp = (
             torch.empty((m, call.n), dtype=torch.float32, device=a.device)
