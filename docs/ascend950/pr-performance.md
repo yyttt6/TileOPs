@@ -1,5 +1,7 @@
 # PR performance
 
+Missing a comparator? Follow [Adding an Ascend 950 baseline (中文)](adding-a-baseline.md).
+
 PR CPU preflight is followed by one combined measurement/verification pass over changed
 operators. Each case completes the normal cold call, three warmups and fifteen profiler
 samples, then compares the final timed output against its reference outside the timing
