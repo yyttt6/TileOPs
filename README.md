@@ -123,7 +123,7 @@ states what each layer of an op owns.
 ## Installation
 
 This branch adds Ascend 950 implementations alongside upstream CUDA implementations.
-Ascend users should follow the [950 environment and CI guide](docs/ascend950/development.md).
+Ascend users should follow the [950 environment and CI guide](docs/ascend950/development.md). To submit performance evidence for a new case, see [Adding an Ascend 950 baseline (中文)](docs/ascend950/adding-a-baseline.md).
 The following release verification describes upstream v0.1.0; this branch uses its Ascend-specific dependency constraints.
 
 ```bash
