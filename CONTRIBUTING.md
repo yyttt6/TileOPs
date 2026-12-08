@@ -48,3 +48,5 @@ types, branch names and labels — CI sources it. Conventional Commits (`feat(sc
 [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md) is the body shape: what
 changed and how to verify it. A PR touching `tests/` reports its test node delta, and one touching
 a kernel or op reports benchmark numbers against a baseline that is not TileOPs.
+
+For Ascend 950 device comparisons, see [how to contribute a baseline (中文)](docs/ascend950/adding-a-baseline.md) for case discovery, a guarded measurement, raw-window replay and the baseline PR.
