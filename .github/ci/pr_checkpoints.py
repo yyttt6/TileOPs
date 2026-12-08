@@ -278,6 +278,23 @@ def partitions(ops, registered_cases, satisfied):
         remaining = [c for c in all_cases if (op, c) not in satisfied]
         if not remaining:
             continue
+        # Each Kimi shared-expert validator holds 21 GiB gate/up weights and
+        # checks a swapped-weight negative control. Allocator fragments from
+        # previous cases can prevent that control from allocating another 21 GiB.
+        isolated = [
+            cid
+            for cid in remaining
+            if op == "FusedMoESharedExpertFwdOp" and cid.startswith("kimi-k2-")
+        ]
+        if isolated:
+            if group:
+                yield group
+                group, count = [], 0
+            for cid in isolated:
+                yield [(op, [cid], True)]
+            remaining = [cid for cid in remaining if cid not in isolated]
+            if not remaining:
+                continue
         if group and (len(group) == 8 or count + len(remaining) > MAX_CASES):
             yield group
             group = []
