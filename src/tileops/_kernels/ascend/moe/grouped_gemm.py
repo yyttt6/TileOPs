@@ -189,10 +189,10 @@ def _uses_tight_bf16_projection(call, a, b, ends, out, bias):
         and bias is None
         and call.ab_dtype == call.cd_dtype == torch.bfloat16
         and call.num_groups == 128
-        and call.m in (4096, 32768)
-        and (call.n, call.k, call.activation)
-        in ((3072, 4096, "silu_and_mul"), (4096, 1536, "none"))
         and a.ndim == 2
+        and a.shape[0] in (4096, 32768)
+        and (call.n, call.k, None if call.activation == "none" else call.activation)
+        in ((3072, 4096, "silu_and_mul"), (4096, 1536, None))
         and all(t.is_contiguous() and t.storage_offset() == 0 for t in (a, b, ends, out))
     ):
         return False
