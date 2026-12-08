@@ -10,8 +10,11 @@ import torch
 from tilelang.ascend.language import simd as S
 from tilelang.layout import make_ascend_compact_nz_layout, make_ascend_major_mn_layout
 
+from tileops._kernels.ascend.attention.dsa_attention_common import make_matrix_fill
 from tileops._kernels.ascend.attention.dsa_paged_h128 import decode_shared_kv
 from tileops._kernels.ascend.attention.dsa_paged_indices import metadata
+
+_fill_matrix = make_matrix_fill()
 
 
 def paged_attention_core(
@@ -49,7 +52,7 @@ def paged_attention_core(
             begin = tile * 128 + row_start
             if rows < 16:
                 with T.SimdVF():
-                    T.fill(nd, T.float32(0))
+                    _fill_matrix(nd, T.bfloat16(0), 128)
             if rows > 0:
                 T.copy(KV[batch_id, begin : begin + rows, 0, :], nd[:rows, :])
             T.copy(nd, nz[:16, :])
@@ -62,7 +65,7 @@ def paged_attention_core(
             rows = T.max(T.min(count - row_start, 16), 0)
             if rows < 16:
                 with T.SimdVF():
-                    T.fill(raw_words, T.uint32(0))
+                    _fill_matrix(raw_words, T.uint32(0), 64)
             for r in T.Serial(rows):
                 physical = T.int32(idx[row_start + r])
                 T.copy(KV[physical, :], raw[r, :656])
@@ -182,7 +185,7 @@ def paged_attention_core(
                 active_tiles = T.max(T.ceildiv(live, 128), 1)
                 T.copy(Q[b, t, ht * M : (ht + 1) * M, :], q_l1)
                 with T.SimdVF():
-                    T.fill(accum, T.float32(0))
+                    _fill_matrix(accum, T.float32(0), 64)
                     T.fill(maxima, T.float32(-3.402823e38))
                     T.fill(denom, T.float32(0))
                 for tile in T.Pipelined(
@@ -367,7 +370,7 @@ def builder(b, s, k, capacity, cores):
                     valid_rows = T.min(limit - slot_begin, tile)
                     if valid_rows < tile:
                         with T.SimdVF():
-                            T.fill(raw_words, T.uint32(0))
+                            _fill_matrix(raw_words, T.uint32(0), 64)
                     for r in T.Serial(valid_rows):
                         physical = index_ub[slot_begin + r]
                         T.copy(Cache[physical, :], raw[r, :656])

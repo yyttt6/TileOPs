@@ -10,7 +10,10 @@ import torch
 from tilelang.ascend.language import simd as S
 from tilelang.layout import make_ascend_compact_nz_layout, make_ascend_major_mn_layout
 
+from tileops._kernels.ascend.attention.dsa_attention_common import make_matrix_fill
 from tileops._kernels.ascend.attention.dsa_paged_indices import metadata, metadata_row_tile
+
+_fill_matrix = make_matrix_fill()
 
 
 @T.macro
@@ -124,7 +127,7 @@ def paged_attention_inline_split(
             rows = T.max(T.min(count - row_start, 16), 0)
             if rows < 16:
                 with T.SimdVF():
-                    T.fill(raw_words, T.uint32(0))
+                    _fill_matrix(raw_words, T.uint32(0), 64)
             for r in T.Serial(rows):
                 physical = T.int32(idx[row_start + r])
                 T.copy(KV[physical, :], raw[r, :656])
@@ -146,7 +149,7 @@ def paged_attention_inline_split(
             with T.Stage(0):
                 if rows < 16:
                     with T.SimdVF():
-                        T.fill(raw_words, T.uint32(0))
+                        _fill_matrix(raw_words, T.uint32(0), 64)
                 for r in T.Serial(rows):
                     physical = T.int32(idx[row_start + r])
                     T.copy(KV[physical, :], raw[r, :656])
@@ -291,7 +294,7 @@ def paged_attention_inline_split(
                 if tile == 0:
                     T.copy(Q[b // query_splits, t, ht * M : (ht + 1) * M, :], q_l1)
                     with T.SimdVF():
-                        T.fill(accum, T.float32(0))
+                        _fill_matrix(accum, T.float32(0), 64)
                         T.fill(maxima, T.float32(-3.402823e38))
                         T.fill(denom, T.float32(0))
                 valid_slots = Lengths[index_row, t, 0]
@@ -456,7 +459,7 @@ def merge_builder(rows, splits, heads, cores, first_split_init=False):
                 with T.SimdVF():
                     T.fill(logs, -T.infinity("float32"))
                     if not first_split_init:
-                        T.fill(accum, T.float32(0))
+                        _fill_matrix(accum, T.float32(0), 64)
                 for split in T.Serial(splits):
                     T.copy(Log[row, split, start : start + tile], logs[split, :tile])
                 with T.SimdVF():

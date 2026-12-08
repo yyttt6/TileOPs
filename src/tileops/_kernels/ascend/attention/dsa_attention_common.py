@@ -1,6 +1,22 @@
 """Shared Ascend DSA QK and online softmax building blocks."""
 
 
+def make_matrix_fill():
+    """Write complete SIMD vectors across contiguous two-dimensional UB storage."""
+    import tilelang.ascend.language as T
+    from tilelang.ascend.language import simd as S
+
+    @T.macro
+    def fill(buf, value, lanes: int):
+        mask = S.pset(2048 // lanes)
+        vec = S.vdup(value, buf.dtype, mask)
+        for i in T.serial(buf.shape[0] * buf.shape[1] // lanes):
+            offset = i * lanes
+            S.vsts(buf[offset // buf.shape[1], offset % buf.shape[1]], vec, mask)
+
+    return fill
+
+
 def make_qk_blocks(dim, chunk):
     if dim <= 0 or chunk <= 0 or dim % chunk != 0:
         raise ValueError(f"QK dimension {dim} must be positive and divisible by chunk {chunk} (>0)")

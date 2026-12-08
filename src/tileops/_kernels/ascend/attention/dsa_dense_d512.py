@@ -15,6 +15,10 @@ from tilelang.layout import (
 )
 from tvm import tirx
 
+from tileops._kernels.ascend.attention.dsa_attention_common import make_matrix_fill
+
+_fill_matrix = make_matrix_fill()
+
 
 def dense_attention_next(
     batch, seq, heads, kv_len, topk, scale, num_blocks, profile, contiguous=False, *, wide_qk=False
@@ -95,7 +99,7 @@ def dense_attention_next(
             # clearing. The adapter guarantees a sorted, unique valid prefix.
             if rows < 16:
                 with T.SimdVF():
-                    T.fill(nd, T.float32(0))
+                    _fill_matrix(nd, T.bfloat16(0), 128)
             if contiguous:
                 if rows > 0:
                     T.copy(
@@ -397,7 +401,7 @@ def dense_attention_next(
                 if tile == 0:
                     T.copy(Q[b, t, ht * M : (ht + 1) * M, :], q_l1)
                     with T.SimdVF():
-                        T.fill(accum, T.float32(0))
+                        _fill_matrix(accum, T.float32(0), 64)
                         T.fill(maxima, T.float32(-3.402823e38))
                         T.fill(denom, T.float32(0))
                 count = T.max(T.min(Lengths[b, t, 0] - tile * 128, 128), 0)
