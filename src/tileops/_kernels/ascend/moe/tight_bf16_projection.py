@@ -7,10 +7,11 @@ import functools
 
 import tilelang
 import tilelang.ascend.language as T
+import torch
 
 
-@functools.lru_cache(maxsize=4)
-def projection(rows: int, gated: bool):
+@functools.lru_cache(maxsize=16)
+def projection(rows: int, gated: bool, device_index: int):
     experts, cores = 128, 32
     cols, depth = (1536, 4096) if gated else (4096, 1536)
     weights_n = 2 * cols if gated else cols
@@ -110,4 +111,5 @@ def projection(rows: int, gated: bool):
                         ],
                     )
 
-    return tilelang.compile(main, target="ascend", out_idx=[])
+    with torch.npu.device(device_index):
+        return tilelang.compile(main, target="ascend", out_idx=[])
