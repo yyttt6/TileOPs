@@ -3,7 +3,6 @@
 import os
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -55,6 +54,7 @@ def test_precompile_matches_runtime(
     m, dtype, row_scale, column_scale, bias, capable, fused, monkeypatch
 ):
     pytest.importorskip("tilelang.ascend.language")
+    from tileops._csrc import csrc_include
     from tileops._kernels.ascend.gemm import int8
 
     monkeypatch.setattr(int8, "supports_int8_fixpipe_dequant", lambda: capable)
@@ -75,9 +75,7 @@ def test_precompile_matches_runtime(
     )
     if fused:
         (plan,) = plans
-        assert Path(plan.compile_flags[1]).name == "ascend_int8_dequant.h"
-        assert plan.compile_flags[0] == "-include"
-        assert plan.compile_flags[-1].startswith("-DTILEOPS_CSRC_SHA256=")
+        assert plan.compile_flags == csrc_include("ascend_int8_dequant.h")
         monkeypatch.setattr(int8.tilelang, "compile", lambda program, **kwargs: (program, kwargs))
         assert int8._make_fused.__wrapped__(m, n, k, dtype) == plan.build()
     else:
