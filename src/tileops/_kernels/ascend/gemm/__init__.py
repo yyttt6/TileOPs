@@ -5,7 +5,7 @@ from tileops._kernels.ascend.gemm.bmm_fp8 import AscendBMMFP8Kernel, AscendBMMFP
 from tileops._kernels.ascend.gemm.fp8 import AscendGEMMFP8Kernel
 from tileops._kernels.ascend.gemm.gemm import AscendGEMMKernel
 from tileops._kernels.ascend.gemm.grouped import AscendGroupedGEMMKernel
-from tileops._kernels.ascend.gemm.int8 import AscendGemmINT8Kernel
+from tileops._kernels.ascend.gemm.int8 import AscendGEMMINT8Kernel
 from tileops._kernels.ascend.gemm.w4a8 import AscendGEMMW4A8Kernel, AscendW4A8RepackKernel
 from tileops._kernels.ascend.gemm.w4a16 import AscendGEMMW4A16Kernel
 
@@ -14,10 +14,10 @@ __all__ = [
     "AscendBMMFP8TransposeKernel",
     "AscendBMMKernel",
     "AscendGEMMFP8Kernel",
+    "AscendGEMMINT8Kernel",
     "AscendGEMMKernel",
     "AscendGEMMW4A8Kernel",
     "AscendGEMMW4A16Kernel",
-    "AscendGemmINT8Kernel",
     "AscendGroupedGEMMKernel",
     "AscendW4A8RepackKernel",
 ]

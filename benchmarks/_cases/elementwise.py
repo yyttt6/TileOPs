@@ -18,8 +18,6 @@ ENTRIES = {
             "BitwiseOrFwdOp",
             "BitwiseXorFwdOp",
             "CeilFwdOp",
-            "ClampScalarFwdOp",
-            "ClampTensorFwdOp",
             "CosFwdOp",
             "DivFwdOp",
             "DropoutFwdOp",
@@ -42,8 +40,6 @@ ENTRIES = {
             "IsnanFwdOp",
             "LeFwdOp",
             "LeakyReLUFwdOp",
-            "LerpScalarFwdOp",
-            "LerpTensorFwdOp",
             "Log1pFwdOp",
             "LogFwdOp",
             "LogicalAndFwdOp",
@@ -79,7 +75,4 @@ ENTRIES = {
             "WhereFwdOp",
         )
     },
-    # The reference clones then fills in place; the clone is a device copy and counts.
-    "MaskedFillTensorFwdOp": Entry(ElementwiseCall, count_copies=True),
-    "MaskedFillScalarFwdOp": Entry(ElementwiseCall, count_copies=True),
 }

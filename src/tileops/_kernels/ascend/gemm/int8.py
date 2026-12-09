@@ -26,12 +26,13 @@ import tileops.backend
 from tileops._kernels.gemm.call_spec import GEMMINT8W8A8Call, GEMMINT8W8A8FwdInterface
 from tileops._kernels.kernel_base import Compilation, Kernel
 
-__all__ = ["AscendGemmINT8Kernel"]
+__all__ = ["AscendGEMMINT8Kernel"]
 
 _OPERAND = "int8"
 _ACC = "int32"
 _NUM_AIV_CORES = 64
 _CAST_STAGES = 2
+
 
 # TileLang 0.1.15 has no way to ask for the fixpipe dequantization an INT32 accumulator
 # needs: `GetCCQuantPre` in src/ascend/op/copy.cc maps a float32 source only, so an
@@ -424,7 +425,7 @@ def _make_scale(m: int, n: int, out_dtype: str, has_bias: bool, per_token: bool,
     )
 
 
-class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
+class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
     """INT8 NT matmul on the Ascend 950 matrix unit, dequantized by row and column scales.
 
     The product is exact in INT32 and the epilogue runs in FP32 in the reference's order,
@@ -459,8 +460,11 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
             return ()
         tile_m, tile_n, tile_k, stages, blocks = _tiles(m, n, k)
         fused = (
-            not per_token and not per_channel and not has_bias
-            and out_dtype == "bfloat16" and _fusable(m, n, k)
+            not per_token
+            and not per_channel
+            and not has_bias
+            and out_dtype == "bfloat16"
+            and _fusable(m, n, k)
             and _fixpipe_dequant_available()
         )
         if fused:
@@ -470,8 +474,10 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
                 _gemm_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks),
                 _scale_program(m, n, out_dtype, has_bias, per_token, per_channel),
             )
-        return tuple(Compilation(p, target="ascend", out_idx=-1,
-                                 pass_configs={"tl.enable_fast_math": False}) for p in programs)
+        return tuple(
+            Compilation(p, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False})
+            for p in programs
+        )
 
     def __init__(self, call: GEMMINT8W8A8Call):
         device_index = call.device.index
@@ -487,7 +493,9 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         # One launch when a single scalar per operand carries both scales and no bias
         # rides along: the fixpipe can fold that scalar pair, and nothing else.
         self._fused = (
-            not call.per_token and not call.per_channel and not call.has_bias
+            not call.per_token
+            and not call.per_channel
+            and not call.has_bias
             and out_dtype == "bfloat16"
             and _fusable(call.m, call.n, call.k)
             and _fixpipe_dequant_available()
@@ -520,4 +528,4 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         return self._scale(acc, scale_a, scale_b, bias)
 
 
-tileops.backend._registry.register_kernel_type("GEMMINT8W8A8FwdOp", "ascend", AscendGemmINT8Kernel)
+tileops.backend._registry.register_kernel_type("GEMMINT8W8A8FwdOp", "ascend", AscendGEMMINT8Kernel)

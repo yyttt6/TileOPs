@@ -245,5 +245,4 @@ class AscendMaskedFillTensorKernel(Kernel, MaskedFillTensorValueFwdInterface):
 
 
 if T is not None:
-    register_kernel_type("MaskedFillTensorFwdOp", "ascend", AscendMaskedFillTensorKernel)
     register_kernel_type("MaskedFillFwdOp", "ascend_tensor", AscendMaskedFillTensorKernel)

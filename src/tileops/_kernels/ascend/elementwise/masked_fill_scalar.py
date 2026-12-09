@@ -230,5 +230,4 @@ class AscendMaskedFillScalarKernel(Kernel, MaskedFillFwdInterface):
 
 
 if T is not None:
-    register_kernel_type("MaskedFillScalarFwdOp", "ascend", AscendMaskedFillScalarKernel)
     register_kernel_type("MaskedFillFwdOp", "ascend_scalar", AscendMaskedFillScalarKernel)
