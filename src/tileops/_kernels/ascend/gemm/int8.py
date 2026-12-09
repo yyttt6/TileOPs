@@ -24,7 +24,7 @@ import tileops.backend
 from tileops._csrc import csrc_include
 from tileops._kernels.gemm.call_spec import GEMMINT8W8A8Call, GEMMINT8W8A8FwdInterface
 from tileops._kernels.kernel_base import Compilation, Kernel
-from tileops.backend._ascend_toolchain import supports_int8_fixpipe_dequant
+from tileops.backend._ascend_int8_toolchain import supports_int8_fixpipe_dequant
 
 __all__ = ["AscendGEMMINT8Kernel"]
 

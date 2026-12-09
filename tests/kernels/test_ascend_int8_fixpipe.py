@@ -17,7 +17,7 @@ def test_fixpipe_uses_the_selected_sdk(tmp_path):
     command = [
         sys.executable,
         "-c",
-        "from tileops.backend._ascend_toolchain import supports_int8_fixpipe_dequant; "
+        "from tileops.backend._ascend_int8_toolchain import supports_int8_fixpipe_dequant; "
         "print(int(supports_int8_fixpipe_dequant()))",
     ]
     for primary, secondary, expected in (

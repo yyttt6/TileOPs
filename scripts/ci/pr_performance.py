@@ -207,6 +207,14 @@ def select(root, base):
     for path in changed:
         if path in gemm_paths:
             continue
+        # Only INT8 GEMM consumes this SDK capability and its native header.
+        if path in {
+            "src/tileops/backend/_ascend_int8_toolchain.py",
+            "src/tileops/csrc/ascend_int8_dequant.h",
+        }:
+            selected.add("GEMMINT8W8A8FwdOp")
+            reasons[path] = ["GEMMINT8W8A8FwdOp"]
+            continue
         if path in builtin_sources:
             selected.add(builtin_sources[path])
         p = root / path
