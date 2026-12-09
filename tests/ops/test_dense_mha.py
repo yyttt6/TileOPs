@@ -27,9 +27,7 @@ def test_dense_mha_compiles_cold_to_its_operator():
     device = torch.device(run_device())
     if device.type != "npu":
         pytest.skip("Dense MHA currently requires Ascend")
-    inputs = tuple(
-        torch.randn(128, 128, dtype=torch.bfloat16, device=device) for _ in range(3)
-    )
+    inputs = tuple(torch.randn(128, 128, dtype=torch.bfloat16, device=device) for _ in range(3))
     compiled = torch.compile(DenseMHAFwdOp(), fullgraph=True)(*inputs)
     eager = DenseMHAFwdOp()(*inputs)
     torch.testing.assert_close(compiled, eager, atol=5e-3, rtol=5e-3)

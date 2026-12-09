@@ -17,5 +17,14 @@ class DenseMHAFwdOp(Op):
     }
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """Attend from [S_q, 128] to [S_kv, 128], with S_kv a positive multiple of 128."""
+        """Compute noncausal scaled dot-product attention for a single head.
+
+        Args:
+            q: BF16 queries of shape ``[S_q, 128]``, with ``S_q > 0``.
+            k: BF16 keys of shape ``[S_kv, 128]``, with ``S_kv`` a positive multiple of 128.
+            v: BF16 values of shape ``[S_kv, 128]``, one per key.
+
+        Returns:
+            FP32 attention output of shape ``[S_q, 128]``, one row per query.
+        """
         return self.kernel_for("dense_mha", lambda: DenseMHACall(device=q.device))(q, k, v)
