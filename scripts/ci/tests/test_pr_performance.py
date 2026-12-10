@@ -79,6 +79,34 @@ def test_builtin_ascend_without_registration_literal_is_selected(tmp_path, path,
     assert op in MODULE.select(tmp_path, base)["operators"]
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/tileops/backend/_ascend_int8_toolchain.py",
+        "src/tileops/csrc/ascend_int8_dequant.h",
+    ],
+)
+def test_int8_fixpipe_dependency_selects_its_consumer(tmp_path, path):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "test")
+    other = tmp_path / "src/tileops/_kernels/ascend/gemm/other.py"
+    other.parent.mkdir(parents=True)
+    other.write_text('register("OtherFwdOp")\n')
+    git("add", ".")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    dependency = tmp_path / path
+    dependency.parent.mkdir(parents=True)
+    dependency.write_text("# updated SDK dependency\n")
+    git("add", ".")
+    git("commit", "-m", "change INT8 dependency")
+    assert MODULE.select(tmp_path, base)["operators"] == ["GEMMINT8W8A8FwdOp"]
+
+
 def test_retired_native_history_cannot_override_a_qualified_alternative():
     params = {"x": [[8], "float32"]}
     shared = dict(op="ExampleOp", case="case", workload={"params": params})
