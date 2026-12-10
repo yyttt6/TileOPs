@@ -99,6 +99,7 @@ from tileops._ops.sequence_modeling.engram import EngramGateConvBwdOp, EngramGat
 from tileops._ops.sequence_modeling.engram_decode import EngramDecodeFwdOp
 from tileops._ops.sequence_modeling.mhc import MHCPostFwdOp, MHCPreFwdOp
 from tileops._ops.transform import HadamardTransformFwdOp
+from tileops.attention import DSASeparateKVFwdOp
 from tileops.indexing import EmbeddingFwdOp, MaskedScatterFwdOp
 from tileops.quantization import FP4QuantPerGroupFwdOp
 from tileops.rope import RoPECosSinFwdOp
@@ -107,7 +108,7 @@ from tileops.sequence_modeling import (
     HyperConnectionPostFwdOp,
     HyperConnectionPreFwdOp,
 )
-from workloads.attention.dsa import DSADecodeWorkload, DSAPagedCall
+from workloads.attention.dsa import DSADecodeWorkload, DSAPagedCall, DSASeparateKVWorkload
 from workloads.attention.fp8_lightning_indexer import FP8LightningIndexerWorkload
 from workloads.attention.gqa.bwd import GQABwdWorkload
 from workloads.attention.gqa.dense import GQADenseDecodeWorkload, GQADenseWithLSECall
@@ -233,6 +234,16 @@ def _attention_cases():
         )
         return DSAPagedFwdOp(), DSAPagedCall(call).gen_inputs()
 
+    def dsa_separate_kv():
+        device = run_device()
+        if torch.device(device).type != "npu":
+            pytest.skip("requires the Ascend backend")
+        call = manifest_call("DSASeparateKVFwdOp", B=1, S=2, S_kv=128, K=128)
+        workload = DSASeparateKVWorkload(call, device=device)
+        inputs = workload.gen_inputs()
+        inputs[-1][:, :, 0].fill_(False)
+        return DSASeparateKVFwdOp(), inputs
+
     def fp8_lightning_indexer():
         case = FP8LightningIndexerWorkload(1, 2048, 8, 64, 4096, 1)
         return FP8LightningIndexerFwdOp(), case.gen_inputs()
@@ -284,6 +295,7 @@ def _attention_cases():
         ("nsa-topk", nsa_topk),
         ("dsa-decode", dsa_decode),
         ("dsa-paged", dsa_paged),
+        ("dsa-separate-kv", dsa_separate_kv),
         ("fp8-lightning-indexer", fp8_lightning_indexer),
         # Picks the same set every time, but the atomic increments that claim the slots
         # decide which index lands where.
@@ -993,6 +1005,7 @@ for _op_cls in (
     NSATopKVarlenFwdOp,
     DSADenseFwdOp,
     DSAPagedFwdOp,
+    DSASeparateKVFwdOp,
     FP8LightningIndexerFwdOp,
     TopKSelectFwdOp,
     GEMMFwdOp,
