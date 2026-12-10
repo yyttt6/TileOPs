@@ -379,7 +379,5 @@ class AscendLerpTensorKernel(Kernel, LerpTensorFwdInterface):
 if T is not None:
     from tileops.backend._registry import register_kernel_type
 
-    register_kernel_type("LerpScalarFwdOp", "ascend", AscendLerpScalarKernel)
     register_kernel_type("LerpFwdOp", "ascend_scalar", AscendLerpScalarKernel)
-    register_kernel_type("LerpTensorFwdOp", "ascend", AscendLerpTensorKernel)
     register_kernel_type("LerpFwdOp", "ascend_tensor", AscendLerpTensorKernel)

@@ -33,8 +33,6 @@ from tileops._ops.elementwise.arithmetic import (
     AddFwdOp,
     DivFwdOp,
     FloorDivideFwdOp,
-    LerpScalarFwdOp,
-    LerpTensorFwdOp,
     MaximumFwdOp,
     MinimumFwdOp,
     MulFwdOp,
@@ -48,7 +46,6 @@ from tileops._ops.elementwise.bitwise import (
     BitwiseOrFwdOp,
     BitwiseXorFwdOp,
 )
-from tileops._ops.elementwise.clamp import ClampScalarFwdOp, ClampTensorFwdOp
 from tileops._ops.elementwise.comparison import (
     EqFwdOp,
     GeFwdOp,
@@ -62,7 +59,6 @@ from tileops._ops.elementwise.comparison import (
 )
 from tileops._ops.elementwise.dropout import DropoutFwdOp
 from tileops._ops.elementwise.logical import LogicalAndFwdOp, LogicalNotFwdOp, LogicalOrFwdOp
-from tileops._ops.elementwise.masked_fill import MaskedFillScalarFwdOp, MaskedFillTensorFwdOp
 from tileops._ops.elementwise.math_unary import (
     AbsFwdOp,
     CeilFwdOp,
@@ -99,8 +95,6 @@ __all__ = [
     "BitwiseXorFwdOp",
     "CeilFwdOp",
     "ClampFwdOp",
-    "ClampScalarFwdOp",
-    "ClampTensorFwdOp",
     "CosFwdOp",
     "DivFwdOp",
     "DropoutFwdOp",
@@ -125,8 +119,6 @@ __all__ = [
     "LeFwdOp",
     "LeakyReLUFwdOp",
     "LerpFwdOp",
-    "LerpScalarFwdOp",
-    "LerpTensorFwdOp",
     "Log1pFwdOp",
     "LogFwdOp",
     "LogicalAndFwdOp",
@@ -134,8 +126,6 @@ __all__ = [
     "LogicalOrFwdOp",
     "LtFwdOp",
     "MaskedFillFwdOp",
-    "MaskedFillScalarFwdOp",
-    "MaskedFillTensorFwdOp",
     "MaximumFwdOp",
     "MinimumFwdOp",
     "MishFwdOp",

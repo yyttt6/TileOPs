@@ -13,8 +13,6 @@ the scales to it.
 """
 
 import functools
-import os
-from pathlib import Path
 from typing import Optional
 
 import tilelang
@@ -23,92 +21,17 @@ import torch
 from tilelang.carver.arch.driver import get_num_cube_cores
 
 import tileops.backend
+from tileops._csrc import csrc_include
 from tileops._kernels.gemm.call_spec import GEMMINT8W8A8Call, GEMMINT8W8A8FwdInterface
 from tileops._kernels.kernel_base import Compilation, Kernel
+from tileops.backend._ascend_int8_toolchain import supports_int8_fixpipe_dequant
 
-__all__ = ["AscendGemmINT8Kernel"]
+__all__ = ["AscendGEMMINT8Kernel"]
 
 _OPERAND = "int8"
 _ACC = "int32"
 _NUM_AIV_CORES = 64
 _CAST_STAGES = 2
-
-# TileLang 0.1.15 has no way to ask for the fixpipe dequantization an INT32 accumulator
-# needs: `GetCCQuantPre` in src/ascend/op/copy.cc maps a float32 source only, so an
-# INT32-to-bfloat16 copy lowers to asc_quant_mode 0 and reinterprets the accumulator's
-# bits. This prelude is the workaround, and it took four things to get right.
-#
-# 1. The mode value. `QuantMode_t` is defined twice, with different values: the compiler's
-#    built-in cce_aicore_intrinsics.h has QS322BF16_PRE = 36 and VQS322BF16_PRE = 35,
-#    while the pto:: costmodel enum in aarch64-linux/include has them as 35 and 39. 36 is
-#    the per-tensor mode and is the one to use; 35 is the per-channel mode, which reads a
-#    scale tensor that a scalar call does not provide.
-# 2. The scale. It goes through asc_set_l0c_copy_prequant, not through the copy call.
-# 3. The address spaces. The destination must be declared `__gm__` and the accumulator
-#    `__cc__`; without those the C API overloads do not match.
-# 4. The trailing arguments. The 14-argument overload wants
-#    (channel_split, nz2nd, nz2dn, clip_relu_pre) = (0, 1, 0, 0), and
-#    asc_set_l0c_copy_nz_para(1, 0, 0) must run before the copy.
-#
-# Verified on one idle 950DT_9582 against a float32 reference: 16384/16384 elements equal,
-# max_abs_err 0. The natural form of this (an int32 branch in GetCCQuantPre, and a way to
-# pass deqScalar) is proposed upstream.
-def _fixpipe_dequant_available() -> bool:
-    """Whether this CANN build can dequantize an INT32 L0C accumulator in the fixpipe.
-
-    The recipe needs ``asc_set_l0c_copy_prequant`` to reach the hardware. CANN 9.1 declares
-    it for dav-3510 and links, but the ``set_quant_pre`` it reaches is a stub: the kernel
-    compiles and the device then faults, so a compile-time check proves nothing. CANN 9.2
-    honours it.
-
-    The signal is therefore what the toolkit contains, not what it calls itself: only 9.2
-    ships the register-based instruction tree, so its presence next to the headers this
-    build resolves means the register is real. A toolkit that was moved, renamed or
-    partially assembled is classified by its contents.
-    """
-    root = os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_TOOLKIT_HOME") or ""
-    if not root:
-        return False
-    # CANN 9.2 carries the register-based instruction tree; 9.1 has only the instruction
-    # tree, and its dav-3510 copy of set_quant_pre is a stub. The directory is the signal
-    # because it sits beside the headers the build actually uses, so a toolkit that was
-    # moved or renamed is detected by what it contains, not by how it is labelled.
-    return (Path(root) / "asc" / "impl" / "c_api" / "reg_base_impl").is_dir()
-
-
-_DEQUANT_PRELUDE = r"""
-#include "cce_aicore_intrinsics.h"
-__aicore__ inline void tl_l0c2bf16_dequant(__gm__ bfloat16_t* dst, __cc__ int32_t* src,
-                                           uint16_t n, uint16_t m, uint16_t dst_row_gap,
-                                           __gm__ float* scale_a, __gm__ float* scale_b) {
-  // Both scales are read from GM here rather than staged through UB: the cube task this
-  // runs in may not touch vector-core memory.
-  // The MMA writes L0C on PIPE_M and the fixpipe drains it on PIPE_FIX. TileLang sees a
-  // call_extern as scalar work and brackets it with PIPE_M -> PIPE_S sync, which does not
-  // order the fixpipe against the MMA; without this the drain reads the previous tile's
-  // accumulator. Order the two pipes explicitly.
-  asc_set_l0c_copy_nz_para(1, 0, 0);
-  // The scale goes in as a packed config, not as the (float, offset, is_signed) overload:
-  // that overload exists only from CANN 9.2, and on 9.1 the symbol resolves to nothing for
-  // dav-3510, so the kernel links and then faults. This is the same bit layout the 9.2
-  // overload assembles internally, so it works on both.
-  //   bit 46      is_signed
-  //   bits 37..45 offset (9 bits)
-  //   bits 13..31 scale's float32 bits, low 13 masked off
-  float scale = scale_a[0] * scale_b[0];
-  uint32_t scale_bits;
-  __builtin_memcpy(&scale_bits, &scale, sizeof(scale_bits));
-  uint64_t prequant = (static_cast<uint64_t>(0) << 46) | (static_cast<uint64_t>(0) << 37) |
-                      static_cast<uint64_t>(scale_bits & 0xFFFFE000u);
-  asc_set_l0c_copy_prequant(prequant);
-  asc_copy_l0c2gm(dst, src, n, m, dst_row_gap, m,
-                  static_cast<asc_store_l2_cache_mode>(0),
-                  static_cast<asc_unit_flag_mode>(0),
-                  static_cast<asc_quant_mode>(QS322BF16_PRE),
-                  static_cast<asc_relu_pre_mode>(0),
-                  0, 1, 0, 0);
-}
-"""
 
 
 def _tiles(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
@@ -150,7 +73,7 @@ def _fused_program(
 
     Raises:
         ValueError: A tile does not divide the shape, or exceeds an on-chip budget, or
-            ``out_dtype`` is not the bfloat16 the prelude implements.
+            ``out_dtype`` is not the bfloat16 the fixpipe helper implements.
     """
     mad_k = 64
     k_tiles = -(-k // tile_k)
@@ -172,7 +95,7 @@ def _fused_program(
         D: T.Tensor((m, n), out_dtype),
     ):
         T.func_attr({"tilelang_callee_allocated_outputs": 0})
-        with T.Kernel(blocks, prelude=_DEQUANT_PRELUDE) as bx:
+        with T.Kernel(blocks) as bx:
             a_l1 = T.alloc_l1((tile_m, tile_k), _OPERAND)
             b_l1 = T.alloc_l1((tile_n, tile_k), _OPERAND)
             a_l0 = T.alloc_l0a((tile_m, mad_k), _OPERAND)
@@ -215,7 +138,7 @@ def _fused_program(
                 T.ascend_pipe_barrier("PIPE_ALL")
                 T.call_extern(
                     "handle",
-                    "tl_l0c2bf16_dequant",
+                    "tileops::l0c_to_bf16_dequant",
                     T.address_of(D[m_start, n_start]),
                     T.address_of(acc[0, 0]),
                     tile_n,
@@ -389,16 +312,32 @@ def _fusable(m: int, n: int, k: int) -> bool:
     return m % tile_m == 0 and n % tile_n == 0 and k % tile_k == 0
 
 
-@functools.lru_cache(maxsize=256)
-def _make_fused(m: int, n: int, k: int, out_dtype: str):
-    """Compile the fixpipe-dequantizing INT8 product serving ``(m, n, k)``."""
+def _use_fixpipe(m, n, k, out_dtype, *, per_token, per_channel, has_bias):
+    return (
+        not per_token
+        and not per_channel
+        and not has_bias
+        and out_dtype == "bfloat16"
+        and _fusable(m, n, k)
+        and supports_int8_fixpipe_dequant()
+    )
+
+
+def _fused_compilation(m: int, n: int, k: int, out_dtype: str) -> Compilation:
     tile_m, tile_n, tile_k, stages, blocks = _tiles(m, n, k)
-    return tilelang.compile(
+    return Compilation(
         _fused_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks, out_dtype),
         target="ascend",
         out_idx=-1,
         pass_configs={"tl.enable_fast_math": False},
+        compile_flags=csrc_include("ascend_int8_dequant.h"),
     )
+
+
+@functools.lru_cache(maxsize=256)
+def _make_fused(m: int, n: int, k: int, out_dtype: str):
+    """Compile the fixpipe-dequantizing INT8 product serving ``(m, n, k)``."""
+    return _fused_compilation(m, n, k, out_dtype).build()
 
 
 @functools.lru_cache(maxsize=256)
@@ -424,7 +363,7 @@ def _make_scale(m: int, n: int, out_dtype: str, has_bias: bool, per_token: bool,
     )
 
 
-class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
+class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
     """INT8 NT matmul on the Ascend 950 matrix unit, dequantized by row and column scales.
 
     The product is exact in INT32 and the epilogue runs in FP32 in the reference's order,
@@ -457,21 +396,19 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         out_dtype = params.get("out_dtype", "bfloat16")
         if out_dtype not in ("bfloat16", "float16") or min(m, n, k) <= 0:
             return ()
+        if _use_fixpipe(
+            m, n, k, out_dtype, per_token=per_token, per_channel=per_channel, has_bias=has_bias
+        ):
+            return (_fused_compilation(m, n, k, out_dtype),)
         tile_m, tile_n, tile_k, stages, blocks = _tiles(m, n, k)
-        fused = (
-            not per_token and not per_channel and not has_bias
-            and out_dtype == "bfloat16" and _fusable(m, n, k)
-            and _fixpipe_dequant_available()
+        programs = (
+            _gemm_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks),
+            _scale_program(m, n, out_dtype, has_bias, per_token, per_channel),
         )
-        if fused:
-            programs = (_fused_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks, out_dtype),)
-        else:
-            programs = (
-                _gemm_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks),
-                _scale_program(m, n, out_dtype, has_bias, per_token, per_channel),
-            )
-        return tuple(Compilation(p, target="ascend", out_idx=-1,
-                                 pass_configs={"tl.enable_fast_math": False}) for p in programs)
+        return tuple(
+            Compilation(p, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False})
+            for p in programs
+        )
 
     def __init__(self, call: GEMMINT8W8A8Call):
         device_index = call.device.index
@@ -486,11 +423,14 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         out_dtype = "bfloat16" if call.out_dtype == torch.bfloat16 else "float16"
         # One launch when a single scalar per operand carries both scales and no bias
         # rides along: the fixpipe can fold that scalar pair, and nothing else.
-        self._fused = (
-            not call.per_token and not call.per_channel and not call.has_bias
-            and out_dtype == "bfloat16"
-            and _fusable(call.m, call.n, call.k)
-            and _fixpipe_dequant_available()
+        self._fused = _use_fixpipe(
+            call.m,
+            call.n,
+            call.k,
+            out_dtype,
+            per_token=call.per_token,
+            per_channel=call.per_channel,
+            has_bias=call.has_bias,
         )
         if self._fused:
             self._gemm = _make_fused(call.m, call.n, call.k, out_dtype)
@@ -520,4 +460,4 @@ class AscendGemmINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         return self._scale(acc, scale_a, scale_b, bias)
 
 
-tileops.backend._registry.register_kernel_type("GEMMINT8W8A8FwdOp", "ascend", AscendGemmINT8Kernel)
+tileops.backend._registry.register_kernel_type("GEMMINT8W8A8FwdOp", "ascend", AscendGEMMINT8Kernel)

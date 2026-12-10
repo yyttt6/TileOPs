@@ -144,5 +144,4 @@ class AscendClampScalarKernel(Kernel, BoundedUnaryFwdInterface):
 if T is not None:
     from tileops.backend._registry import register_kernel_type
 
-    register_kernel_type("ClampScalarFwdOp", "ascend", AscendClampScalarKernel)
     register_kernel_type("ClampFwdOp", "ascend_scalar", AscendClampScalarKernel)
