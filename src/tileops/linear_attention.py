@@ -10,6 +10,7 @@ from tileops._ops.linear_attention import (
     GLAChunkFwdOp,
     GLAFwdOp,
     GLARecurrentFwdOp,
+    KDAAscFwdOp,
     KDAFwdOp,
 )
 
@@ -23,5 +24,6 @@ __all__ = [
     "GLAChunkFwdOp",
     "GLAFwdOp",
     "GLARecurrentFwdOp",
+    "KDAAscFwdOp",
     "KDAFwdOp",
 ]
