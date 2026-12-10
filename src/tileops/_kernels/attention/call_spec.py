@@ -13,6 +13,20 @@ import torch
 from tileops._kernels.call_spec import CallSpec
 from tileops._kernels.kernel_base import KernelInterface
 
+
+@dataclasses.dataclass(frozen=True)
+class DenseMHACall(CallSpec):
+    """Device request for the dense single-head attention kernel."""
+
+
+class DenseMHAFwdInterface(KernelInterface):
+    request = DenseMHACall
+
+    @abstractmethod
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Compute noncausal attention and return FP32 output."""
+
+
 __all__ = [
     "ATTENTION_DTYPES",
     "AttentionCall",

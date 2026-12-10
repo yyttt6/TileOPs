@@ -13,6 +13,7 @@ from tileops._kernels.ascend.attention.gqa_dense_prefill import AscendGQADenseKe
 from tileops._kernels.ascend.attention.gqa_paged import AscendGQAPagedKernel
 from tileops._kernels.ascend.attention.gqa_varlen import AscendGQAVarlenKernel
 from tileops._kernels.ascend.attention.merge_states import AscendMergeAttentionStatesKernel
+from tileops._kernels.ascend.attention.mha_dense import AscendDenseMHAKernel
 from tileops._kernels.ascend.attention.mha_paged_decode import AscendMHAPagedDecodeKernel
 from tileops._kernels.ascend.attention.mla_bwd import (
     AscendMLADenseBwdKernel,
@@ -41,6 +42,7 @@ from tileops._kernels.ascend.attention.topk_select import AscendTopKSelectKernel
 __all__ = [
     "AscendDSADenseKernel",
     "AscendDSAPagedKernel",
+    "AscendDenseMHAKernel",
     "AscendFP8LightningIndexerKernel",
     "AscendGQABwdPreprocess",
     "AscendGQADenseBwdKernel",
