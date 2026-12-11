@@ -45,7 +45,8 @@ def _check(workload, inputs, batch, seq):
     [
         pytest.param(1, 8, 257, marks=pytest.mark.smoke, id="partial-index-tile"),
         pytest.param(1, 32, 96, marks=pytest.mark.smoke, id="single-index-tile"),
-        pytest.param(1, 16, 2048, marks=pytest.mark.smoke, id="aligned-mask"),
+        pytest.param(1, 2, 256, marks=pytest.mark.smoke, id="aligned-vector-mask"),
+        pytest.param(1, 2, 65536, marks=pytest.mark.full, id="sparse-decode-kv64k"),
         pytest.param(1, 32, 2049, marks=pytest.mark.full, id="all-dma-row-offsets"),
         pytest.param(2, 3, 2050, marks=pytest.mark.full, id="two-batches"),
         pytest.param(1, 2, 32769, marks=pytest.mark.full, id="long-mask-cache"),

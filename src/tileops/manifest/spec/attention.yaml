@@ -491,11 +491,11 @@ DSASeparateKVFwdOp:
     - "K == (S_kv if S_kv < 2048 else 2048)"
   workloads:
   - {B: 1, S: 8, S_kv: 257, K: 257, label: partial-index-tile}
-  - {B: 1, S: 16, S_kv: 2048, K: 2048, label: aligned-mask}
-  - {B: 1, S: 17, S_kv: 2049, K: 2048, label: unaligned-mask}
-  - {B: 2, S: 32, S_kv: 512, K: 512, label: batch-two}
+  - {B: 1, S: 2, S_kv: 65536, K: 2048, label: sparse-decode-kv64k}
+  - {B: 1, S: 8, S_kv: 65537, K: 2048, label: sparse-unaligned-kv64k}
+  - {B: 2, S: 4, S_kv: 32769, K: 2048, label: sparse-batch-two-kv32k}
   - {B: 1, S: 4, S_kv: 32769, K: 2048, label: long-mask-cache}
-  - {B: 1, S: 448, S_kv: 4096, K: 2048, label: prefill-448-kv4k}
+  - {B: 1, S: 32, S_kv: 49152, K: 2048, label: sparse-prefill-kv48k}
   roofline:
     # Nominal QK and PV matmuls over the selected slots, excluding Cube padding.
     flops: "4 * B * S * 64 * K * 256"
