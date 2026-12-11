@@ -26,10 +26,9 @@ SMALL_FUSED_MAX_TOKENS = 1
 
 
 def _use_sym(num_tokens, hidden_size, top_k, num_experts):
-    """Use the tested short-route specialization; fall back outside its domain."""
+    """Use the single-launch fused SIMD path for small route/expert tables."""
     return (
-        num_tokens <= 128
-        and num_tokens * top_k <= 1024
+        num_tokens * top_k <= 1024
         and num_experts <= 64
         and hidden_size % 16 == 0
         and hidden_size <= 16384
@@ -40,14 +39,18 @@ def _make_sym_fused(num_tokens: int, hidden_size: int, top_k: int, num_experts: 
     """Compute stable route destinations locally, then read each token only once.
 
     Each block counts all routes, avoiding a global barrier or a second launch.
-    Only block zero writes the shared metadata outputs. Other blocks use their
-    own UB inverse indices to scatter disjoint tokens' routes.
+    When a block's contiguous token slice fits within 32 KiB of UB, prefetch it
+    once in parallel with the SIMD prefix scan to eliminate per-row DMA barriers.
     """
     import tilelang.ascend.language as T
 
     num_routes = num_tokens * top_k
     padded_routes = (num_routes + 63) // 64 * 64
     blocks = min(num_tokens, 64)
+    base_tokens = num_tokens // blocks
+    rem_tokens = num_tokens % blocks
+    max_tokens = base_tokens + (1 if rem_tokens else 0)
+    prefetch_all = max_tokens * hidden_size * 2 <= 32768
 
     @T.prim_func
     def main(
@@ -61,9 +64,23 @@ def _make_sym_fused(num_tokens: int, hidden_size: int, top_k: int, num_experts: 
             ids_ub = T.alloc_shared((padded_routes,), "int32")
             inverse_ub = T.alloc_shared((padded_routes,), "int32")
             ends_ub = T.alloc_shared((num_experts,), "int32")
-            row_ub = T.alloc_shared((hidden_size,), dtype)
             T.copy(ids, ids_ub[:num_routes])
             T.ascend_set_flag("MTE2_V", 0)
+            if prefetch_all:
+                rows_ub = T.alloc_shared((max_tokens, hidden_size), dtype)
+                if rem_tokens == 0:
+                    start = bx * base_tokens
+                    T.copy(x[start : start + base_tokens, :], rows_ub)
+                else:
+                    if bx < rem_tokens:
+                        start_hi = bx * max_tokens
+                        T.copy(x[start_hi : start_hi + max_tokens, :], rows_ub)
+                    else:
+                        start_lo = rem_tokens + bx * base_tokens
+                        T.copy(x[start_lo : start_lo + base_tokens, :], rows_ub[:base_tokens, :])
+                T.ascend_set_flag("MTE2_MTE3", 0)
+            else:
+                row_ub = T.alloc_shared((hidden_size,), dtype)
             T.ascend_wait_flag("MTE2_V", 0)
             with T.SimdVF():
                 full = T.simd.pset(32)
@@ -89,18 +106,40 @@ def _make_sym_fused(num_tokens: int, hidden_size: int, top_k: int, num_experts: 
                 T.ascend_wait_flag("V_MTE3", 0)
                 T.copy(ends_ub, ends)
                 T.copy(inverse_ub[:num_routes], inverse)
-            for step in T.serial(T.ceildiv(num_tokens, blocks)):
-                token = step * blocks + bx
-                if token < num_tokens:
-                    # Finish all K writes before reusing the row buffer.
-                    T.ascend_set_flag("MTE3_MTE2", 0)
-                    T.ascend_wait_flag("MTE3_MTE2", 0)
-                    T.copy(x[token, :], row_ub)
-                    T.ascend_set_flag("MTE2_MTE3", 0)
-                    T.ascend_wait_flag("MTE2_MTE3", 0)
-                    for route in T.serial(top_k):
-                        dest = inverse_ub[token * top_k + route]
-                        T.copy(row_ub, y[dest, :])
+            if prefetch_all:
+                T.ascend_wait_flag("MTE2_MTE3", 0)
+                if rem_tokens == 0:
+                    for local_t in T.serial(base_tokens):
+                        token = bx * base_tokens + local_t
+                        for route in T.serial(top_k):
+                            dest = inverse_ub[token * top_k + route]
+                            T.copy(rows_ub[local_t, :], y[dest, :])
+                else:
+                    if bx < rem_tokens:
+                        for local_t in T.serial(max_tokens):
+                            token = bx * max_tokens + local_t
+                            for route in T.serial(top_k):
+                                dest = inverse_ub[token * top_k + route]
+                                T.copy(rows_ub[local_t, :], y[dest, :])
+                    else:
+                        for local_t in T.serial(base_tokens):
+                            token = rem_tokens + bx * base_tokens + local_t
+                            for route in T.serial(top_k):
+                                dest = inverse_ub[token * top_k + route]
+                                T.copy(rows_ub[local_t, :], y[dest, :])
+            else:
+                for step in T.serial(max_tokens):
+                    token = step * blocks + bx
+                    if token < num_tokens:
+                        # Finish all K writes before reusing the row buffer.
+                        T.ascend_set_flag("MTE3_MTE2", 0)
+                        T.ascend_wait_flag("MTE3_MTE2", 0)
+                        T.copy(x[token, :], row_ub)
+                        T.ascend_set_flag("MTE2_MTE3", 0)
+                        T.ascend_wait_flag("MTE2_MTE3", 0)
+                        for route in T.serial(top_k):
+                            dest = inverse_ub[token * top_k + route]
+                            T.copy(row_ub, y[dest, :])
             T.ascend_set_flag("MTE3_S", 0)
             T.ascend_wait_flag("MTE3_S", 0)
 
