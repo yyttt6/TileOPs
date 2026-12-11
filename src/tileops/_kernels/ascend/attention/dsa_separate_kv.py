@@ -57,6 +57,14 @@ def _copy_row_pair(dst, src, row_stride):
 
 
 @T.macro
+def _store_interleaved_b32(dst, offset, even, odd, mask):
+    # Pack the alternating lanes into two contiguous 64-lane vectors.
+    low, high = S.vintlv(even, odd)
+    S.vsts(dst[offset], low, mask, "NORM_B32")
+    S.vsts(dst[offset + 64], high, mask, "NORM_B32")
+
+
+@T.macro
 def _expand_mask_row(mask_row_ub, mask_words_ub, kv_len):
     """Widen the raw uint8 mask row to uint32 using only vector loads/stores."""
     with T.SimdVF():
@@ -72,8 +80,8 @@ def _expand_mask_row(mask_row_ub, mask_words_ub, kv_len):
             byte3 = S.vand(S.vshrs(packed, 24, full32), byte_mask, full32)
             even_low, even_high = S.vintlv(byte0, byte2)
             odd_low, odd_high = S.vintlv(byte1, byte3)
-            S.vst2(mask_words_ub[chunk * 256], even_low, odd_low)
-            S.vst2(mask_words_ub[chunk * 256 + 128], even_high, odd_high)
+            _store_interleaved_b32(mask_words_ub, chunk * 256, even_low, odd_low, full32)
+            _store_interleaved_b32(mask_words_ub, chunk * 256 + 128, even_high, odd_high, full32)
 
 
 @T.macro
@@ -95,7 +103,7 @@ def _vector_mask_penalty(indices_ub, mask_words_ub, penalty_ub, kv_len, row_offs
         one = S.vdup(T.float32(1.0), ACCUM_DTYPE, full)
         first_flag = S.vsel(zero, one, S.vcmps(keep_first, T.uint32(0), full, op="ne"))
         second_flag = S.vsel(zero, one, S.vcmps(keep_second, T.uint32(0), full, op="ne"))
-        S.vst2(penalty_ub[0], first_flag, second_flag)
+        _store_interleaved_b32(penalty_ub, 0, first_flag, second_flag, full)
 
 
 def _dsa_separate_kv_prim_func(
