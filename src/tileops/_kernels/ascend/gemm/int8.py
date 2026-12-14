@@ -47,8 +47,8 @@ def _tiles(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
     tile_m = 16 if m <= 16 else 64 if m <= 64 else 128 if m <= 256 else 256
     tile_n = 224 if n % 224 == 0 else 256 if n % 256 == 0 else 128
     tile_k = 256 if k % 256 == 0 else 128
-    # Two operand versions cost 2 * (rows + columns) * tile_k * stages bytes in L1.
-    while tile_m > 16 and 2 * (tile_m + tile_n) * tile_k * 2 >= 512 * 1024:
+    # Two operand versions of 1-byte INT8 cost (rows + columns) * tile_k * stages bytes in L1.
+    while tile_m > 16 and (tile_m + tile_n) * tile_k * 2 > 512 * 1024:
         tile_m -= 64
     return tile_m, tile_n, tile_k, 2, 32
 
@@ -81,7 +81,7 @@ def _fused_program(
         raise ValueError(f"the fused path writes bfloat16, got {out_dtype}")
     if k % tile_k or tile_k % mad_k or n % tile_n or m % tile_m:
         raise ValueError(f"the fused path needs whole M, N and K tiles, got m={m}, n={n}, k={k}")
-    if 2 * (tile_m + tile_n) * tile_k * stages > 512 * 1024:
+    if (tile_m + tile_n) * tile_k * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * tile_m * tile_n > 256 * 1024:
         raise ValueError("INT32 accumulator exceeds the 256 KiB L0C capacity")
@@ -166,7 +166,7 @@ def _gemm_program(
     k_tiles = -(-k // tile_k)
     if k % tile_k or tile_k % mad_k or n % tile_n:
         raise ValueError(f"this schedule requires whole K and N tiles, got n={n}, k={k}")
-    if 2 * (tile_m + tile_n) * tile_k * stages > 512 * 1024:
+    if (tile_m + tile_n) * tile_k * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * tile_m * tile_n > 256 * 1024:
         raise ValueError("INT32 accumulator exceeds the 256 KiB L0C capacity")
@@ -335,6 +335,133 @@ def _fused_compilation(m: int, n: int, k: int, out_dtype: str) -> Compilation:
 
 
 @functools.lru_cache(maxsize=256)
+def _mixed_scaled_program(
+    m: int,
+    n: int,
+    k: int,
+    out_dtype: str,
+    per_token: bool,
+    per_channel: bool,
+):
+    """Fused Cube+Vector INT8 product with per-token/per-channel scaling, no INT32 GM traffic."""
+    tile_m, tile_n, tile_k, stages, blocks = 128, 256, 256, 3, 32
+    vm, vn = tile_m, tile_n // 2
+    m_tiles = m // tile_m
+    n_tiles = n // tile_n
+    k_tiles = k // tile_k
+    out_tiles = m_tiles * n_tiles
+    window = min(4, m_tiles)
+    main_row = m_tiles // window - 1
+    tail_window = m_tiles - main_row * window
+    scale_a_shape = (m, 1) if per_token else (1, 1)
+    scale_b_shape = (1, n) if per_channel else (1, 1)
+
+    @T.macro
+    def swizzle(tile_idx):
+        m_tile = T.alloc_var("int32")
+        n_tile = T.alloc_var("int32")
+        row_idx = tile_idx // n_tiles // window
+        if row_idx < main_row:
+            m_tile = row_idx * window + tile_idx % window
+            n_tile = tile_idx // window % n_tiles
+        else:
+            tail_idx = tile_idx - main_row * window * n_tiles
+            m_tile = main_row * window + tail_idx % tail_window
+            n_tile = tail_idx // tail_window % n_tiles
+        if row_idx % 2 != 0:
+            n_tile = n_tiles - 1 - n_tile
+        return (m_tile, n_tile)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, k), _OPERAND),
+        B: T.Tensor((n, k), _OPERAND),
+        ScaleA: T.Tensor(scale_a_shape, "float32"),
+        ScaleB: T.Tensor(scale_b_shape, "float32"),
+        D: T.Tensor((m, n), out_dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.MixedKernel(blocks, sids=2) as (bx, sid):
+            a_l1 = T.alloc_l1((tile_m, tile_k), _OPERAND)
+            b_l1 = T.alloc_l1((tile_n, tile_k), _OPERAND)
+            acc = T.alloc_l0c((tile_m, tile_n), _ACC)
+            val_ub = T.alloc_shared((vm, vn), _ACC)
+            out_ub = T.alloc_shared((vm, vn), out_dtype)
+            sa_ub = T.alloc_shared((vm if per_token else 1,), "float32")
+            sb_ub = T.alloc_shared((vn if per_channel else 1,), "float32")
+            T.annotate_buffer_versions({a_l1: stages, b_l1: stages})
+            for tile_idx in T.Persistent([out_tiles], blocks, bx):
+                m_tile, n_tile = swizzle(tile_idx)
+                m_start = m_tile * tile_m
+                n_start = n_tile * tile_n
+                for ki in T.Pipelined(
+                    k_tiles, num_stages=stages, annotations={"enable_offset": True}
+                ):
+                    start = ki * tile_k
+                    with T.Stage(0), T.Task():
+                        T.copy(A[m_start : m_start + tile_m, start : start + tile_k], a_l1)
+                        T.copy(B[n_start : n_start + tile_n, start : start + tile_k], b_l1)
+                    with T.Stage(1), T.Task():
+                        T.gemm(a_l1, b_l1, acc, transpose_B=True, clear_accum=ki == 0)
+                T.dual_copy(acc, val_ub)
+                col_start = n_start + sid * vn
+                if per_token:
+                    T.copy(ScaleA[m_start : m_start + vm, 0], sa_ub)
+                else:
+                    T.copy(ScaleA[0:1, 0], sa_ub)
+                if per_channel:
+                    T.copy(ScaleB[0, col_start : col_start + vn], sb_ub)
+                else:
+                    T.copy(ScaleB[0, 0:1], sb_ub)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    if per_channel:
+                        sb0 = T.simd.vld(sb_ub[0])
+                        sb1 = T.simd.vld(sb_ub[64])
+                    else:
+                        sb0 = T.simd.vld(sb_ub[0], "BRC_B32")
+                        sb1 = sb0
+                    if not per_token:
+                        sa_const = T.simd.vld(sa_ub[0], "BRC_B32")
+                    for r in T.serial(vm):
+                        sa = T.simd.vld(sa_ub[r], "BRC_B32") if per_token else sa_const
+                        v0 = T.simd.vcvt(T.simd.vld(val_ub[r, 0]), "float32")
+                        v0 = T.simd.vmul(T.simd.vmul(v0, sa, mask), sb0, mask)
+                        T.simd.vsts(out_ub[r, 0], T.simd.vcvt(v0, out_dtype), mask, dist="PK_B32")
+                        v1 = T.simd.vcvt(T.simd.vld(val_ub[r, 64]), "float32")
+                        v1 = T.simd.vmul(T.simd.vmul(v1, sa, mask), sb1, mask)
+                        T.simd.vsts(out_ub[r, 64], T.simd.vcvt(v1, out_dtype), mask, dist="PK_B32")
+                T.copy(out_ub, D[m_start : m_start + vm, col_start : col_start + vn])
+
+    return main
+
+
+def _use_mixed_scaled(m, n, k, out_dtype, *, per_token, per_channel, has_bias):
+    return (
+        not has_bias
+        and (per_token or per_channel)
+        and out_dtype in ("bfloat16", "float16")
+        and m >= 256
+        and m % 128 == 0
+        and n >= 256
+        and n % 256 == 0
+        and k >= 256
+        and k % 256 == 0
+        and (m // 128) * (n // 256) >= 32
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _make_mixed_scaled(m: int, n: int, k: int, out_dtype: str, per_token: bool, per_channel: bool):
+    return tilelang.compile(
+        _mixed_scaled_program(m, n, k, out_dtype, per_token, per_channel),
+        target="ascend",
+        out_idx=-1,
+        pass_configs={"tl.enable_fast_math": False},
+    )
+
+
+@functools.lru_cache(maxsize=256)
 def _make_fused(m: int, n: int, k: int, out_dtype: str):
     """Compile the fixpipe-dequantizing INT8 product serving ``(m, n, k)``."""
     return _fused_compilation(m, n, k, out_dtype).build()
@@ -400,6 +527,17 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
             m, n, k, out_dtype, per_token=per_token, per_channel=per_channel, has_bias=has_bias
         ):
             return (_fused_compilation(m, n, k, out_dtype),)
+        if _use_mixed_scaled(
+            m, n, k, out_dtype, per_token=per_token, per_channel=per_channel, has_bias=has_bias
+        ):
+            return (
+                Compilation(
+                    _mixed_scaled_program(m, n, k, out_dtype, per_token, per_channel),
+                    target="ascend",
+                    out_idx=-1,
+                    pass_configs={"tl.enable_fast_math": False},
+                ),
+            )
         tile_m, tile_n, tile_k, stages, blocks = _tiles(m, n, k)
         programs = (
             _gemm_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks),
@@ -432,13 +570,26 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
             per_channel=call.per_channel,
             has_bias=call.has_bias,
         )
+        self._mixed_scaled = not self._fused and _use_mixed_scaled(
+            call.m,
+            call.n,
+            call.k,
+            out_dtype,
+            per_token=call.per_token,
+            per_channel=call.per_channel,
+            has_bias=call.has_bias,
+        )
         if self._fused:
             self._gemm = _make_fused(call.m, call.n, call.k, out_dtype)
+        elif self._mixed_scaled:
+            self._gemm = _make_mixed_scaled(
+                call.m, call.n, call.k, out_dtype, call.per_token, call.per_channel
+            )
         else:
             self._gemm = _make_gemm(call.m, call.n, call.k)
         self._scale = (
             None
-            if self._fused
+            if (self._fused or self._mixed_scaled)
             else _make_scale(
                 call.m, call.n, out_dtype, call.has_bias, call.per_token, call.per_channel
             )
@@ -452,7 +603,7 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         scale_b: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self._fused:
+        if self._fused or self._mixed_scaled:
             return self._gemm(a, b, scale_a, scale_b)
         acc = self._gemm(a, b)
         if bias is None:

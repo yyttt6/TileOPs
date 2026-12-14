@@ -16,11 +16,43 @@ from tileops.backend._registry import register_kernel_type
 def _product(m, n, k, groups, dtype, output_dtype, kind, max_m, alignment):
     # Small expert groups share weights across all their rows in a tile.
     bm = 16 if m <= groups * 16 else 64 if m <= groups * 64 else 128
-    bn = min(128, ((n + 15) // 16) * 16)
-    bk = next((size for size in (128, 64, 32, 16) if k % size == 0), 16)
+    fast_decode = (
+        bm == 16
+        and kind != "per_row"
+        and dtype in ("float16", "bfloat16")
+        and k % 256 == 0
+        and n >= 2048
+        and n % 256 == 0
+        and groups >= 32
+        and m >= 256
+    )
+    bn = 256 if fast_decode else min(128, ((n + 15) // 16) * 16)
+    bk = 256 if fast_decode else next((size for size in (128, 64, 32, 16) if k % size == 0), 16)
+    stages = 3 if fast_decode else 2
     nt = (n + bn - 1) // bn
     grid = 32
     mad_k = min(64, bk)
+    k_tiles = (k + bk - 1) // bk
+
+    @T.macro
+    def multiply_tile_fast(a, b, output, lhs, rhs, acc, row, col, rows, g):
+        for step in T.Pipelined(k_tiles, num_stages=stages):
+            first = step * bk
+            T.copy(a[row : row + rows, first : first + bk], lhs[:rows, :])
+            T.copy(
+                b[g, col : col + bn, first : first + bk],
+                rhs,
+                l2_cache_ctrl="NOTALLOC_KEEP",
+            )
+            T.gemm(
+                lhs,
+                rhs,
+                acc,
+                transpose_B=True,
+                clear_accum=(step == 0),
+                unit_flag_ctrl=T.Select(step == k_tiles - 1, 3, 2),
+            )
+        T.copy(acc[:rows, :], output[row : row + rows, col : col + bn], unit_flag_ctrl=3)
 
     @T.macro
     def multiply_tile(a, b, output, lhs, rhs, al0, bl0, acc, row, col, rows, cols, g):
@@ -53,10 +85,13 @@ def _product(m, n, k, groups, dtype, output_dtype, kind, max_m, alignment):
         with T.Kernel(grid) as bx:
             lhs = T.alloc_l1((bm, bk), dtype)
             rhs = T.alloc_l1((bn, bk), dtype)
-            al0 = T.alloc_l0a((bm, mad_k), dtype)
-            bl0 = T.alloc_l0b((bn, mad_k), dtype)
             acc = T.alloc_l0c((bm, bn), "float32")
-            T.annotate_buffer_versions({lhs: 2, rhs: 2, al0: 2, bl0: 2})
+            if fast_decode:
+                T.annotate_buffer_versions({lhs: stages, rhs: stages})
+            else:
+                al0 = T.alloc_l0a((bm, mad_k), dtype)
+                bl0 = T.alloc_l0b((bn, mad_k), dtype)
+                T.annotate_buffer_versions({lhs: 2, rhs: 2, al0: 2, bl0: 2})
             tile = T.alloc_var("int32", init=bx)
             start = T.alloc_var("int32", init=0)
             end = T.alloc_var("int32")
@@ -96,10 +131,13 @@ def _product(m, n, k, groups, dtype, output_dtype, kind, max_m, alignment):
                         row = start + tile // nt * bm
                         col = (tile % nt) * bn
                         rows = T.min(bm, end - row)
-                        cols = T.min(bn, n - col)
-                        multiply_tile(
-                            a, b, output, lhs, rhs, al0, bl0, acc, row, col, rows, cols, g
-                        )
+                        if fast_decode:
+                            multiply_tile_fast(a, b, output, lhs, rhs, acc, row, col, rows, g)
+                        else:
+                            cols = T.min(bn, n - col)
+                            multiply_tile(
+                                a, b, output, lhs, rhs, al0, bl0, acc, row, col, rows, cols, g
+                            )
                         tile = tile + grid
                     tile = tile - jobs
                     start = end

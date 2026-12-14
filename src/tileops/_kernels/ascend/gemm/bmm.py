@@ -252,6 +252,39 @@ def _make_bmm_square512_kernel(dtype: str):
     return tilelang.compile(main_square512, target="ascend", out_idx=-1)
 
 
+@functools.lru_cache(maxsize=2)
+def _make_bmm_mha_decode_qk_kernel(dtype: str):
+    """Keep A resident in L1 per batch item and pipeline all 8 N-tiles of B."""
+
+    @T.prim_func
+    def main_mha_decode_qk(
+        A: T.Tensor((64, 128, 128), dtype),
+        B: T.Tensor((64, 128, 2048), dtype),
+        D: T.Tensor((64, 128, 2048), dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(32) as bx:
+            a_l1 = T.alloc_l1((128, 128), dtype)
+            b_l1 = T.alloc_l1((256, 128), dtype)
+            res = T.alloc_l0c((128, 256), "float32")
+            T.annotate_buffer_versions({a_l1: 2, b_l1: 2})
+            for job in T.serial(2):
+                batch = job * 32 + bx
+                T.copy(A[batch, 0:128, 0:128], a_l1)
+                for step in T.Pipelined(8, num_stages=2):
+                    ni = step * 256
+                    T.copy(
+                        B[batch, 0:128, ni : ni + 256],
+                        b_l1,
+                        transpose=True,
+                        l2_cache_ctrl="NOTALLOC_KEEP",
+                    )
+                    T.gemm(a_l1, b_l1, res, transpose_B=True, clear_accum=True)
+                    T.copy(res, D[batch, 0:128, ni : ni + 256])
+
+    return tilelang.compile(main_mha_decode_qk, target="ascend", out_idx=-1)
+
+
 _ALIGNED_L1_SELECTIONS = {
     (64, 128, 2048, 128, "float16"): (128, 256, 128, 2, 32),
     (64, 128, 2048, 128, "bfloat16"): (128, 256, 128, 2, 32),
@@ -302,7 +335,9 @@ class AscendBMMKernel(Kernel, BMMFwdInterface):
             return
         dtype_name = _dtype_str(dtype)
         selection = _ALIGNED_L1_SELECTIONS.get((batch, m, n, k, dtype_name))
-        if (batch, m, n, k) == (16, 512, 512, 512) and dtype_name in ("float16", "bfloat16"):
+        if (batch, m, n, k) == (64, 128, 2048, 128) and dtype_name in ("float16", "bfloat16"):
+            self._compiled_fn = _make_bmm_mha_decode_qk_kernel(dtype_name)
+        elif (batch, m, n, k) == (16, 512, 512, 512) and dtype_name in ("float16", "bfloat16"):
             self._compiled_fn = _make_bmm_square512_kernel(dtype_name)
         elif (batch, m, n, k, dtype_name) == (8, 128, 128, 128, "float16"):
             self._compiled_fn = _make_bmm_small_fp16_kernel()
