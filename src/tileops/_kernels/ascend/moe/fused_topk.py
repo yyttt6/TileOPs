@@ -79,8 +79,9 @@ def make_fused_topk(
     grid_repeats = num_blocks // launch
     grouped = num_expert_group > 1
     scaled = routed_scaling_factor != 1.0
-    # A padded lane must lose even to the smallest finite selection score.
-    negative = -float("inf") if experts % _WARP_LANES else _NEG
+    # Sigmoid plus a finite bias stays finite per expert. Group sums may
+    # still underflow to -inf, so group selection tracks kept groups separately.
+    negative = -float("inf") if with_bias or experts % _WARP_LANES else _NEG
     group_size = experts // num_expert_group
 
     def group_of(j, lane_id):
@@ -225,10 +226,7 @@ def make_fused_topk(
                             pick = T.int32(-1)
                             pick_val = negative
                             for gidx in T.unroll(num_expert_group):
-                                if kept[gidx] == 0 and (
-                                    group_score[gidx] > pick_val
-                                    or (experts % _WARP_LANES != 0 and pick < 0)
-                                ):
+                                if kept[gidx] == 0 and (pick < 0 or group_score[gidx] > pick_val):
                                     pick = gidx
                                     pick_val = group_score[gidx]
                             for gidx in T.unroll(num_expert_group):
@@ -251,7 +249,7 @@ def make_fused_topk(
 
                     for k in T.serial(top_k):
                         local_max = negative
-                        local_idx = T.int32(-1)
+                        local_idx = T.int32(experts)
                         for j in T.serial(elems_per_thread):
                             if sel[j] > local_max:
                                 local_max = sel[j]
