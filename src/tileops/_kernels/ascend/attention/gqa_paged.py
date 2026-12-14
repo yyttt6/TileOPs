@@ -488,7 +488,7 @@ def _short_partials(
                                     mask,
                                     dist="NORM_B32",
                                 )
-            if k8:
+            if k8:  # noqa: SIM102 - k8 is compile-time bool, live_heads is device IR.
                 if live_heads > 0:
                     with T.SimdVF():
                         mask = T.simd.pset(32)
