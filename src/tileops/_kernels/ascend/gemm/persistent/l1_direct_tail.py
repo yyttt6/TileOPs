@@ -9,22 +9,33 @@ _CONFIGS = {
         "block_m": 16,
         "block_n": 80,
         "block_k": 512,
-        "stages": 2,
+        "stages": 4,
         "blocks": 32,
+        "notalloc": True,
     },
     (2, 2112, 7168): {
         "block_m": 16,
         "block_n": 80,
         "block_k": 512,
-        "stages": 2,
+        "stages": 4,
         "blocks": 32,
+        "notalloc": True,
+    },
+    (1, 24576, 4096): {
+        "block_m": 16,
+        "block_n": 384,
+        "block_k": 128,
+        "stages": 4,
+        "blocks": 32,
+        "notalloc": True,
     },
     (256, 21843, 1024): {
         "block_m": 256,
-        "block_n": 256,
-        "block_k": 256,
-        "stages": 2,
+        "block_n": 240,
+        "block_k": 128,
+        "stages": 3,
         "blocks": 32,
+        "notalloc": True,
     },
 }
 
@@ -40,6 +51,7 @@ def build(
     block_k: int,
     stages: int,
     blocks: int,
+    notalloc: bool = False,
 ):
     """Build one ``D = A @ B`` with ``B`` stored ``(n, k)`` when ``trans_b``.
 
@@ -61,7 +73,11 @@ def build(
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * block_m * block_n > 256 * 1024:
         raise ValueError("FP32 accumulator exceeds the 256 KiB L0C capacity")
-    grid = min(blocks, ((m + block_m - 1) // block_m) * ((n + block_n - 1) // block_n))
+    m_tiles = (m + block_m - 1) // block_m
+    n_tiles = (n + block_n - 1) // block_n
+    out_tiles = m_tiles * n_tiles
+    k_tiles = k // block_k
+    grid = min(blocks, out_tiles)
     b_shape = (n, k) if trans_b else (k, n)
 
     @T.prim_func
@@ -72,28 +88,28 @@ def build(
     ):
         T.func_attr({"tilelang_callee_allocated_outputs": 0})
         with T.Kernel(grid) as bx:
-            # One block per output tile; M/N remainders shrink the copies.
-            sched = T.AscendBatchedTileScheduler(
-                block_m=block_m,
-                block_n=block_n,
-                num_cores=grid,
-                shape_m=m,
-                shape_n=n,
-                num_groups=1,
-            )
             a_l1 = T.alloc_l1((block_m, block_k), dtype)
             b_l1 = T.alloc_l1((block_n, block_k), dtype)
             acc = T.alloc_l0c((block_m, block_n), "float32")
             T.annotate_buffer_versions({a_l1: stages, b_l1: stages})
-            sched.init(bx)
-            while sched.valid():
-                mi, ni, am, an = sched.tile()
-                for ki in T.Pipelined(T.ceildiv(k, block_k), num_stages=stages):
+            for tile_idx in T.Persistent([out_tiles], grid, bx):
+                mi = (tile_idx // n_tiles) * block_m
+                ni = (tile_idx % n_tiles) * block_n
+                am = T.min(block_m, m - mi)
+                an = T.min(block_n, n - ni)
+                for ki in T.Pipelined(k_tiles, num_stages=stages):
                     start = ki * block_k
                     ak = block_k
                     T.copy(A[mi : mi + am, start : start + ak], a_l1[0:am, 0:ak])
                     if trans_b:
-                        T.copy(B[ni : ni + an, start : start + ak], b_l1[0:an, 0:ak])
+                        if notalloc:
+                            T.copy(
+                                B[ni : ni + an, start : start + ak],
+                                b_l1[0:an, 0:ak],
+                                l2_cache_ctrl="NOTALLOC_KEEP",
+                            )
+                        else:
+                            T.copy(B[ni : ni + an, start : start + ak], b_l1[0:an, 0:ak])
                     else:
                         T.copy(
                             B[start : start + ak, ni : ni + an],
@@ -108,10 +124,9 @@ def build(
                         acc,
                         transpose_B=True,
                         clear_accum=ki == 0,
-                        unit_flag_ctrl=T.Select(ki == T.ceildiv(k, block_k) - 1, 3, 2),
+                        unit_flag_ctrl=T.Select(ki == k_tiles - 1, 3, 2),
                     )
                 T.copy(acc[0:am, 0:an], D[mi : mi + am, ni : ni + an], unit_flag_ctrl=3)
-                sched.next_block()
 
     return main
 

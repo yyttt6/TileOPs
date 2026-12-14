@@ -9,21 +9,63 @@ _CONFIGS = {
     (4096, 4096, 7168): {"tile_m": 256, "tile_n": 256},
     (4096, 7168, 16384): {"tile_m": 256, "tile_n": 256},
     (4096, 24576, 1536): {"tile_m": 256, "tile_n": 256},
-    (64, 7168, 2048): {"tile_m": 64, "tile_n": 256},
-    (96, 2112, 7168): {"tile_m": 96, "tile_n": 96},
-    (32, 24576, 4096): {"tile_m": 32, "tile_n": 256},
+    (4096, 2112, 7168): {"tile_m": 256, "tile_n": 176, "tile_k": 128, "num_stages": 4},
+    (128, 7168, 2048): {
+        "tile_m": 128,
+        "tile_n": 224,
+        "tile_k": 128,
+        "num_stages": 3,
+        "notalloc": True,
+    },
+    (64, 7168, 2048): {
+        "tile_m": 64,
+        "tile_n": 224,
+        "tile_k": 256,
+        "num_stages": 2,
+        "notalloc": True,
+    },
+    (32, 4096, 7168): {
+        "tile_m": 32,
+        "tile_n": 128,
+        "tile_k": 256,
+        "num_stages": 4,
+        "notalloc": True,
+    },
+    (16, 4096, 7168): {
+        "tile_m": 16,
+        "tile_n": 128,
+        "tile_k": 256,
+        "num_stages": 4,
+        "notalloc": True,
+    },
+    (32, 24576, 4096): {
+        "tile_m": 32,
+        "tile_n": 384,
+        "tile_k": 128,
+        "num_stages": 4,
+        "notalloc": True,
+    },
 }
 
 
-def build(m: int, n: int, k: int, trans_b: bool, dtype: str, tile_m: int, tile_n: int):
+def build(
+    m: int,
+    n: int,
+    k: int,
+    trans_b: bool,
+    dtype: str,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int = 256,
+    num_stages: int = 2,
+    notalloc: bool = False,
+):
     """Build one ``D = A @ B.T`` for shapes that are whole multiples of their tiles.
 
     Tiles are walked in a window of up to four M rows; every other row window
     walks N backwards, so neighbouring cores share the same weight tiles in L2.
     """
-    tile_k = 256
     num_blocks = 32
-    num_stages = 2
     if not trans_b:
         raise ValueError("this schedule serves trans_b=True only")
     if dtype not in ("bfloat16", "float16"):
@@ -76,6 +118,7 @@ def build(m: int, n: int, k: int, trans_b: bool, dtype: str, tile_m: int, tile_n
             acc = T.alloc_l0c((tile_m, tile_n), "float32")
             a_l1 = T.alloc_l1((tile_m, tile_k), dtype)
             b_l1 = T.alloc_l1((tile_n, tile_k), dtype)
+            T.annotate_buffer_versions({a_l1: num_stages, b_l1: num_stages})
             # Persistent tiles in swizzled order; both operands come from L1.
             for tile_idx in T.Persistent([out_tiles], num_blocks, bx):
                 m_tile, n_tile = swizzle(tile_idx)
@@ -87,13 +130,23 @@ def build(m: int, n: int, k: int, trans_b: bool, dtype: str, tile_m: int, tile_n
                         ],
                         a_l1,
                     )
-                    T.copy(
-                        B[
-                            n_tile * tile_n : (n_tile + 1) * tile_n,
-                            kt * tile_k : (kt + 1) * tile_k,
-                        ],
-                        b_l1,
-                    )
+                    if notalloc:
+                        T.copy(
+                            B[
+                                n_tile * tile_n : (n_tile + 1) * tile_n,
+                                kt * tile_k : (kt + 1) * tile_k,
+                            ],
+                            b_l1,
+                            l2_cache_ctrl="NOTALLOC_KEEP",
+                        )
+                    else:
+                        T.copy(
+                            B[
+                                n_tile * tile_n : (n_tile + 1) * tile_n,
+                                kt * tile_k : (kt + 1) * tile_k,
+                            ],
+                            b_l1,
+                        )
                     T.gemm(
                         a_l1,
                         b_l1,

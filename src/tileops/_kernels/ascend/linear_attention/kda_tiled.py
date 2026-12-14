@@ -31,12 +31,12 @@ def _kda_kernel(
     BK = (DK + 31) // 32 * 32
     RD = BK // 32
     if S == 1:
-        VPW = 8 if N * HV >= 56 else 4
+        VPW = 8 if N * HV >= 64 else 4
     else:
         # Estimate the slowest block's work, including one shared token preparation.
         VPW = min(
             (1, 2, 4),
-            key=lambda g: (math.ceil(N * HV * math.ceil(DV / (8 * g)) / 56) * (2 + g), -g),
+            key=lambda g: (math.ceil(N * HV * math.ceil(DV / (8 * g)) / 64) * (2 + g), -g),
         )
     VECTOR = (
         norm
@@ -55,7 +55,7 @@ def _kda_kernel(
     PV = max(BV, 16)
     VT = (DV + BV - 1) // BV
     TASKS = N * HV * VT
-    NB = min(56, TASKS)
+    NB = min(64, TASKS)
     SP = BV + 8
     available = 216 * 1024 - BK * SP * 4 - 4096
     max_tokens = available // (18 * BK + (8 if VECTOR else 4) * PV + 18)

@@ -42,7 +42,7 @@ def _tiles(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
     tile_m = 16 if m <= 16 else 64 if m <= 64 else 128 if m <= 256 else 256
     tile_n = next(d for d in (224, 256, 128, *range(240, 15, -16)) if n % d == 0)
     tile_k = 256 if k % 256 == 0 else 128
-    while tile_m > 16 and 2 * (tile_m + tile_n) * tile_k * 2 >= 512 * 1024:
+    while tile_m > 16 and (tile_m + tile_n) * tile_k * 2 > 512 * 1024:
         tile_m -= 64
     return tile_m, tile_n, tile_k, 2, 32
 
@@ -59,7 +59,7 @@ def _fp8_program(
     k_tiles = -(-k // tile_k)
     if k % tile_k or tile_k % mad_k or n % tile_n:
         raise ValueError(f"this schedule requires whole K and N tiles, got n={n}, k={k}")
-    if 2 * (tile_m + tile_n) * tile_k * stages > 512 * 1024:
+    if (tile_m + tile_n) * tile_k * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * tile_m * tile_n > 256 * 1024:
         raise ValueError("FP32 accumulator exceeds the 256 KiB L0C capacity")
@@ -242,6 +242,84 @@ def _fold_program(rows: int, k: int, scale_rows: int, block_rows: int):
     return main
 
 
+def _gemm16_swizzled_program(
+    m: int,
+    n: int,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    stages: int,
+    blocks: int,
+    out_dtype: str = _ACC,
+):
+    """Build one swizzled L1-direct ``D = A @ B.T`` over ``float16`` operands."""
+    m_tiles = m // tile_m
+    n_tiles = n // tile_n
+    k_tiles = k // tile_k
+    out_tiles = m_tiles * n_tiles
+    window = min(4, m_tiles)
+    main_row = m_tiles // window - 1
+    tail_window = m_tiles - main_row * window
+
+    @T.macro
+    def swizzle(tile_idx):
+        m_tile = T.alloc_var("int32")
+        n_tile = T.alloc_var("int32")
+        row_idx = tile_idx // n_tiles // window
+        if row_idx < main_row:
+            m_tile = row_idx * window + tile_idx % window
+            n_tile = tile_idx // window % n_tiles
+        else:
+            tail_idx = tile_idx - main_row * window * n_tiles
+            m_tile = main_row * window + tail_idx % tail_window
+            n_tile = tail_idx // tail_window % n_tiles
+        if row_idx % 2 != 0:
+            n_tile = n_tiles - 1 - n_tile
+        return (m_tile, n_tile)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, k), "float16"),
+        B: T.Tensor((n, k), "float16"),
+        D: T.Tensor((m, n), out_dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(blocks) as bx:
+            acc = T.alloc_l0c((tile_m, tile_n), _ACC)
+            a_l1 = T.alloc_l1((tile_m, tile_k), "float16")
+            b_l1 = T.alloc_l1((tile_n, tile_k), "float16")
+            T.annotate_buffer_versions({a_l1: stages, b_l1: stages})
+            for tile_idx in T.Persistent([out_tiles], blocks, bx):
+                m_tile, n_tile = swizzle(tile_idx)
+                for kt in T.Pipelined(k_tiles, num_stages=stages):
+                    T.copy(
+                        A[
+                            m_tile * tile_m : (m_tile + 1) * tile_m,
+                            kt * tile_k : (kt + 1) * tile_k,
+                        ],
+                        a_l1,
+                    )
+                    T.copy(
+                        B[
+                            n_tile * tile_n : (n_tile + 1) * tile_n,
+                            kt * tile_k : (kt + 1) * tile_k,
+                        ],
+                        b_l1,
+                    )
+                    T.gemm(
+                        a_l1,
+                        b_l1,
+                        acc,
+                        transpose_B=True,
+                        clear_accum=kt == 0,
+                        unit_flag_ctrl=T.Select(kt == k_tiles - 1, 3, 2),
+                    )
+                T.copy(acc, D[m_tile * tile_m, n_tile * tile_n], unit_flag_ctrl=3)
+
+    return main
+
+
 def _gemm16_program(
     m: int,
     n: int,
@@ -265,7 +343,7 @@ def _gemm16_program(
     k_tiles = -(-k // tile_k)
     if k % tile_k or tile_k % mad_k or n % tile_n:
         raise ValueError(f"this schedule requires whole K and N tiles, got n={n}, k={k}")
-    if 2 * (tile_m + tile_n) * tile_k * 2 * stages > 512 * 1024:
+    if (tile_m + tile_n) * tile_k * 2 * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * tile_m * tile_n > 256 * 1024:
         raise ValueError("FP32 accumulator exceeds the 256 KiB L0C capacity")
@@ -449,12 +527,161 @@ def _make_fold(rows: int, k: int, scale_rows: int, block_rows: int):
 def _make_gemm16(m: int, n: int, k: int, out_dtype: str = _ACC):
     """Compile the FP16 product serving ``(m, n, k)`` for the block-scale path."""
     tile_m, tile_n, tile_k, stages, blocks = _tiles(m, n, k)
-    # Sixteen-bit operands double the L1 footprint, so the K stage halves to 128.
+    if m >= 256 and m % 256 == 0 and k % 256 == 0 and any(n % d == 0 for d in (256, 224, 192, 128)):
+        # Prefer tile_n that gives exact whole waves on 32 Cube cores and fits 512 KiB L1.
+        tile_m_s = 256
+        tile_n_s = next(d for d in (256, 224, 192, 128) if n % d == 0)
+        tile_k_s = 256
+        stages_s = 2
+        if (tile_m_s + tile_n_s) * tile_k_s * 2 * stages_s <= 512 * 1024:
+            return tilelang.compile(
+                _gemm16_swizzled_program(
+                    m, n, k, tile_m_s, tile_n_s, tile_k_s, stages_s, blocks, out_dtype
+                ),
+                target="ascend",
+                out_idx=-1,
+                pass_configs={"tl.enable_fast_math": False},
+            )
+    # Sixteen-bit operands double the L1 footprint, so the K stage halves to 128 when needed.
     tile_k = 128 if k % 128 == 0 else tile_k
-    while tile_m > 16 and 2 * (tile_m + tile_n) * tile_k * 2 * 2 > 512 * 1024:
+    while tile_m > 16 and (tile_m + tile_n) * tile_k * 2 * stages > 512 * 1024:
         tile_m -= 64
     return tilelang.compile(
         _gemm16_program(m, n, k, tile_m, tile_n, tile_k, stages, blocks, out_dtype),
+        target="ascend",
+        out_idx=-1,
+        pass_configs={"tl.enable_fast_math": False},
+    )
+
+
+def _fp8_block_mixed_program(m: int, n: int, k: int, out_dtype: str):
+    """Pipelined native-FP8 Cube + Vector block-scaled accumulation (no FP16 fold)."""
+    tile_m, tile_n, tile_k, stages, blocks = 128, 256, 128, 3, 32
+    vm, vn = tile_m, tile_n // 2
+    m_tiles = m // tile_m
+    n_tiles = (n + tile_n - 1) // tile_n
+    k_tiles = k // 128
+    sb_rows = (n + 127) // 128
+    out_tiles = m_tiles * n_tiles
+    window = min(4, m_tiles)
+    main_row = m_tiles // window - 1
+    tail_window = m_tiles - main_row * window
+    sa_k = next(d for d in (12, 8, 4, 2, 1) if k_tiles % d == 0)
+    sa_groups = k_tiles // sa_k
+
+    @T.macro
+    def swizzle(tile_idx):
+        m_tile = T.alloc_var("int32")
+        n_tile = T.alloc_var("int32")
+        row_idx = tile_idx // n_tiles // window
+        if row_idx < main_row:
+            m_tile = row_idx * window + tile_idx % window
+            n_tile = tile_idx // window % n_tiles
+        else:
+            tail_idx = tile_idx - main_row * window * n_tiles
+            m_tile = main_row * window + tail_idx % tail_window
+            n_tile = tail_idx // tail_window % n_tiles
+        if row_idx % 2 != 0:
+            n_tile = n_tiles - 1 - n_tile
+        return (m_tile, n_tile)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, k), _OPERAND),
+        B: T.Tensor((n, k), _OPERAND),
+        SA: T.Tensor((m, k_tiles), "float32"),
+        SB: T.Tensor((sb_rows, k_tiles), "float32"),
+        D: T.Tensor((m, n), out_dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.MixedKernel(blocks, sids=2) as (bx, sid):
+            a_l1 = T.alloc_l1((tile_m, tile_k), _OPERAND)
+            b_l1 = T.alloc_l1((tile_n, tile_k), _OPERAND)
+            part_l0c = T.alloc_l0c((tile_m, tile_n), _ACC)
+            part_ub = T.alloc_shared((vm, vn), _ACC)
+            acc_ub = T.alloc_shared((vm, vn), _ACC)
+            out_ub = T.alloc_shared((vm, vn), out_dtype)
+            sa_ub = T.alloc_shared((vm, sa_k), "float32")
+            sb_ub = T.alloc_shared((k_tiles,), "float32")
+            T.annotate_buffer_versions({a_l1: stages, b_l1: stages})
+            for tile_idx in T.Persistent([out_tiles], blocks, bx):
+                m_tile, n_tile = swizzle(tile_idx)
+                m_start = m_tile * tile_m
+                n_start = n_tile * tile_n
+                n_cols = T.min(tile_n, n - n_start)
+                col_start = n_start + sid * vn
+                sid_cols = T.max(0, T.min(vn, n - col_start))
+                n_blk = T.min(sb_rows - 1, n_tile * 2 + sid)
+                T.copy(SB[n_blk, :], sb_ub)
+                for sg in T.serial(sa_groups):
+                    T.copy(SA[m_start : m_start + vm, sg * sa_k : (sg + 1) * sa_k], sa_ub)
+                    for lk in T.Pipelined(
+                        sa_k, num_stages=stages, annotations={"enable_offset": True}
+                    ):
+                        ki = sg * sa_k + lk
+                        k_start = ki * 128
+                        with T.Stage(0), T.Task():
+                            T.copy(A[m_start : m_start + tile_m, k_start : k_start + 128], a_l1)
+                            T.copy(
+                                B[n_start : n_start + n_cols, k_start : k_start + 128],
+                                b_l1[:n_cols, :],
+                            )
+                        with T.Stage(1), T.Task():
+                            T.gemm(a_l1, b_l1, part_l0c, transpose_B=True, clear_accum=True)
+                        with T.Stage(2):
+                            T.dual_copy(part_l0c, part_ub)
+                            if sid_cols > 0:
+                                with T.SimdVF():
+                                    mask = T.simd.pset(32)
+                                    sb_v = T.simd.vld(sb_ub[ki], dist="BRC_B32")
+                                    for r in T.serial(vm):
+                                        s = T.simd.vmul(
+                                            T.simd.vld(sa_ub[r, lk], dist="BRC_B32"), sb_v, mask
+                                        )
+                                        p0 = T.simd.vmul(T.simd.vld(part_ub[r, 0]), s, mask)
+                                        p1 = T.simd.vmul(T.simd.vld(part_ub[r, 64]), s, mask)
+                                        if ki == 0:
+                                            T.simd.vsts(acc_ub[r, 0], p0, mask)
+                                            T.simd.vsts(acc_ub[r, 64], p1, mask)
+                                        else:
+                                            T.simd.vsts(
+                                                acc_ub[r, 0],
+                                                T.simd.vadd(T.simd.vld(acc_ub[r, 0]), p0, mask),
+                                                mask,
+                                            )
+                                            T.simd.vsts(
+                                                acc_ub[r, 64],
+                                                T.simd.vadd(T.simd.vld(acc_ub[r, 64]), p1, mask),
+                                                mask,
+                                            )
+                if sid_cols > 0:
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        for r in T.serial(vm):
+                            T.simd.vsts(
+                                out_ub[r, 0],
+                                T.simd.vcvt(T.simd.vld(acc_ub[r, 0]), out_dtype),
+                                mask,
+                                dist="PK_B32",
+                            )
+                            T.simd.vsts(
+                                out_ub[r, 64],
+                                T.simd.vcvt(T.simd.vld(acc_ub[r, 64]), out_dtype),
+                                mask,
+                                dist="PK_B32",
+                            )
+                    T.copy(
+                        out_ub[:, :sid_cols],
+                        D[m_start : m_start + vm, col_start : col_start + sid_cols],
+                    )
+
+    return main
+
+
+@functools.lru_cache(maxsize=256)
+def _make_fp8_block_mixed(m: int, n: int, k: int, out_dtype: str):
+    return tilelang.compile(
+        _fp8_block_mixed_program(m, n, k, out_dtype),
         target="ascend",
         out_idx=-1,
         pass_configs={"tl.enable_fast_math": False},
@@ -541,8 +768,26 @@ class AscendGEMMFP8Kernel(Kernel, GEMMFP8FwdInterface):
             )
             return
         if per_tensor:
+            self._block_mixed = False
             self._gemm = _make_gemm(call.m, call.n, call.k)
             self._epilogue = _make_epilogue(call.m, call.n, out_dtype, call.has_bias)
+            return
+        k_tiles = call.k // 128
+        sb_rows = (call.n + 127) // 128
+        self._block_mixed = (
+            not call.has_bias
+            and tuple(call.scale_a_shape) == (call.m, k_tiles)
+            and tuple(call.scale_b_shape) == (sb_rows, k_tiles)
+            and call.m >= 256
+            and call.m % 128 == 0
+            and call.n >= 256
+            and call.k % 128 == 0
+            and k_tiles <= 256
+            and (call.m // 128) * ((call.n + 255) // 256) >= 32
+        )
+        if self._block_mixed:
+            self._gemm = _make_fp8_block_mixed(call.m, call.n, call.k, out_dtype)
+            self._epilogue = None
             return
         self._fold_a = _make_fold(
             call.m,
@@ -579,6 +824,8 @@ class AscendGEMMFP8Kernel(Kernel, GEMMFP8FwdInterface):
             if bias is None:
                 return self._gemv(a, b, scale_a, scale_b)
             return self._gemv(a, b, scale_a, scale_b, bias)
+        if self._block_mixed:
+            return self._gemm(a, b, scale_a, scale_b)
         if not self._per_tensor:
             a = self._fold_a(a, scale_a)
             b = self._fold_b(b, scale_b)

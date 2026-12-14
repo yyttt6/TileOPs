@@ -217,6 +217,34 @@ class AscendGDNKernel(Kernel, GDNFwdInterface):
             and not offsets
             and not c.state_v_first
             and initial_state is not None
+            and c.dtype in (torch.float16, torch.bfloat16)
+            and c.dim_k == c.dim_v == 128
+            and c.batch * c.value_heads >= 1024
+            and c.value_heads % c.heads == 0
+            and c.value_heads % 16 == 0
+            and c.value_heads <= 64
+            and not c.l2norm
+            and not c.gate_in_kernel
+            and not c.beta_sigmoid
+            and not c.allow_neg_eigval
+        ):
+            from tileops._kernels.ascend.linear_attention._kmajor_decode import build_simd64
+
+            self.compiled = build_simd64(
+                c.batch,
+                c.heads,
+                c.value_heads,
+                c.dim_k,
+                c.dim_v,
+                str(c.dtype).removeprefix("torch."),
+                c.scale,
+            )
+            return self.compiled(q, k, v, beta, g, initial_state)
+        if (
+            c.seq_len == 1
+            and not offsets
+            and not c.state_v_first
+            and initial_state is not None
             and c.dim_k == c.dim_v == 128
             and c.batch * c.value_heads >= 8192
             and not c.l2norm
