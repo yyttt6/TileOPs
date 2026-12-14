@@ -146,3 +146,18 @@ def test_additive_release_uses_production_source_only_for_qualified_operators(mo
     )
     unknown = "ab" * 32
     assert resolve(unknown, "GDNFwdOp") == identity(unknown)
+
+
+def test_post_kda_asc_transition_reuses_public_212_unchanged_only(monkeypatch):
+    monkeypatch.delenv("ASCEND950_REFERENCE_ROOT", raising=False)
+
+    def resolve(digest, op):
+        monkeypatch.setattr(
+            compat, "reference_source_digest", lambda _: (digest, "independent-reference")
+        )
+        return compat.reuse_unchanged_reference_identity("unused", op, identity(digest))
+
+    for op in ("GDNFwdOp", "KDAFwdOp", "FusedMoESharedExpertFwdOp", "MoEGroupedGEMMFwdOp"):
+        assert resolve(compat.POST_KDA_ASC_SOURCE, op) == resolve(compat.PUBLIC_212_SOURCE, op)
+    for op in ("KDAAscFwdOp", "MHAFwdOp", "SqrtFwdOp"):
+        assert resolve(compat.POST_KDA_ASC_SOURCE, op) == identity(compat.POST_KDA_ASC_SOURCE)
