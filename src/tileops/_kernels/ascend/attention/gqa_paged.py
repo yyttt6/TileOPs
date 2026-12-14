@@ -142,7 +142,7 @@ def _short_partials(
     group = heads // hk
     bm = 32
     head_tiles = (group + bm - 1) // bm
-    bn = 64
+    bn = 128 if (k8 and dim <= 128) else 64
     half = bm // 2
     unit = math.gcd(page, bn // 2)
     tq = T.dynamic("queries")
@@ -197,25 +197,20 @@ def _short_partials(
                 qwords = T.view(qbytes, (half * dim // 4,), dtype="uint32")
                 qcodes = T.view(qbytes, (half * dim,), dtype="float8_e4m3fn")
                 qflat = T.reshape(qu, (half * dim,))
-            ku = T.alloc_shared((bn // 2, dim), dtype)
-            vu = T.alloc_shared((bn // 2, dim), dtype)
+            kvu = T.alloc_shared((bn // 2, dim), dtype)
             if k8:
-                kbytes = T.alloc_shared((bn // 2, dim), "uint8")
-                vbytes = T.alloc_shared((bn // 2, dim), "uint8")
-                kwords = T.view(kbytes, (bn * dim // 8,), dtype="uint32")
-                vwords = T.view(vbytes, (bn * dim // 8,), dtype="uint32")
-                kcodes = T.view(kbytes, (bn * dim // 2,), dtype="float8_e4m3fn")
-                vcodes = T.view(vbytes, (bn * dim // 2,), dtype="float8_e4m3fn")
-                kflat = T.reshape(ku, (bn * dim // 2,))
-                vflat = T.reshape(vu, (bn * dim // 2,))
+                kvbytes = T.alloc_shared((bn // 2, dim), "uint8")
+                kvwords = T.view(kvbytes, (bn * dim // 8,), dtype="uint32")
+                kvcodes = T.view(kvbytes, (bn * dim // 2,), dtype="float8_e4m3fn")
+                kvflat = T.reshape(kvu, (bn * dim // 2,))
             ql = T.alloc_l1((bm, dim), dtype)
             kl = T.alloc_l1((bn, dim), dtype)
             vl = T.alloc_l1((bn, dim), dtype)
             pl = T.alloc_l1((bm, bn), dtype)
             qa_l0 = T.alloc_l0a((bm, 64), dtype)
             kb_l0 = T.alloc_l0b((bn, 64), dtype)
-            a = T.alloc_l0a((bm, bn), dtype)
-            b = T.alloc_l0b((dim, bn), dtype)
+            a = T.alloc_l0a((bm, 64), dtype)
+            b = T.alloc_l0b((dim, 64), dtype)
             score = T.alloc_l0c((bm, bn), "float32")
             pv = T.alloc_l0c((bm, dim), "float32")
             su = T.alloc_shared((half, bn), "float32")
@@ -229,6 +224,7 @@ def _short_partials(
             first_head = head_tile * bm + sub * half
             live_heads = T.max(0, T.min(half, group - first_head))
             source_head = h * group + first_head
+            T.fill(pu, 0)
             if q8:
                 T.fill(qwords, T.uint32(0))
                 if live_heads > 0:
@@ -272,13 +268,17 @@ def _short_partials(
                     addr = pages[request, start // page] * page + start % page
                     T.copy(k[addr : addr + bn, h, :], kl)
                     T.copy(v[addr : addr + bn, h, :], vl)
+                    for depth in T.serial(dim // 64):
+                        start_d = depth * 64
+                        T.copy(ql[:, start_d : start_d + 64], qa_l0)
+                        T.copy(kl[:, start_d : start_d + 64], kb_l0)
+                        T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
                 else:
-                    if k8:
-                        T.fill(kwords, T.uint32(0))
-                        T.fill(vwords, T.uint32(0))
-                    else:
-                        T.fill(ku, 0)
-                        T.fill(vu, 0)
+                    if start < first or start + bn > stop:
+                        if k8:
+                            T.fill(kvwords, T.uint32(0))
+                        else:
+                            T.fill(kvu, 0)
                     for pg in T.serial(bn // (2 * unit)):
                         row = start + sub * (bn // 2) + pg * unit
                         lo = T.max(first, row)
@@ -290,126 +290,217 @@ def _short_partials(
                             if k8:
                                 T.copy(
                                     k[addr : addr + count, h, :],
-                                    kbytes[dst : dst + count, :],
-                                )
-                                T.copy(
-                                    v[addr : addr + count, h, :],
-                                    vbytes[dst : dst + count, :],
+                                    kvbytes[dst : dst + count, :],
                                 )
                             else:
                                 T.copy(
                                     k[addr : addr + count, h, :],
-                                    ku[dst : dst + count, :],
-                                )
-                                T.copy(
-                                    v[addr : addr + count, h, :],
-                                    vu[dst : dst + count, :],
+                                    kvu[dst : dst + count, :],
                                 )
                     if k8:
                         with T.SimdVF():
                             mask = T.simd.pset(32)
                             for j in T.serial(bn * dim // 128):
                                 key = T.simd.vcvt(
-                                    T.simd.vld(kcodes[j * 64], dist="UNPK4_B8"),
-                                    "float32",
-                                )
-                                value = T.simd.vcvt(
-                                    T.simd.vld(vcodes[j * 64], dist="UNPK4_B8"),
+                                    T.simd.vld(kvcodes[j * 64], dist="UNPK4_B8"),
                                     "float32",
                                 )
                                 T.simd.vsts(
-                                    kflat[j * 64],
+                                    kvflat[j * 64],
                                     T.simd.vcvt(key, dtype, round="ROUND_R", sat=False, part=0),
                                     mask,
                                     dist="PK_B32",
                                 )
+                    T.dual_copy(kvu, kl)
+                    for depth in T.serial(dim // 64):
+                        start_d = depth * 64
+                        T.copy(ql[:, start_d : start_d + 64], qa_l0)
+                        T.copy(kl[:, start_d : start_d + 64], kb_l0)
+                        T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
+                    if start < first or start + bn > stop:
+                        if k8:
+                            T.fill(kvwords, T.uint32(0))
+                        else:
+                            T.fill(kvu, 0)
+                    for pg in T.serial(bn // (2 * unit)):
+                        row = start + sub * (bn // 2) + pg * unit
+                        lo = T.max(first, row)
+                        hi = T.min(stop, row + unit)
+                        if lo < hi:
+                            addr = pages[request, lo // page] * page + lo % page
+                            dst = pg * unit + lo - row
+                            count = hi - lo
+                            if k8:
+                                T.copy(
+                                    v[addr : addr + count, h, :],
+                                    kvbytes[dst : dst + count, :],
+                                )
+                            else:
+                                T.copy(
+                                    v[addr : addr + count, h, :],
+                                    kvu[dst : dst + count, :],
+                                )
+                    if k8:
+                        with T.SimdVF():
+                            mask = T.simd.pset(32)
+                            for j in T.serial(bn * dim // 128):
+                                value = T.simd.vcvt(
+                                    T.simd.vld(kvcodes[j * 64], dist="UNPK4_B8"),
+                                    "float32",
+                                )
                                 T.simd.vsts(
-                                    vflat[j * 64],
+                                    kvflat[j * 64],
                                     T.simd.vcvt(value, dtype, round="ROUND_R", sat=False, part=0),
                                     mask,
                                     dist="PK_B32",
                                 )
-                    T.dual_copy(ku, kl)
-                    T.dual_copy(vu, vl)
-                for depth in T.serial(dim // 64):
-                    start_d = depth * 64
-                    T.copy(ql[:, start_d : start_d + 64], qa_l0)
-                    T.copy(kl[:, start_d : start_d + 64], kb_l0)
-                    T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
+                    T.dual_copy(kvu, vl)
                 T.dual_copy(score, su)
-                if cap:
-                    with T.SimtVF(threads=128):
-                        for rr, col in T.Parallel(half, bn):
-                            su[rr, col] = cap * T.tanh(su[rr, col] * factors[0] / cap)
-                with T.SimdVF():
-                    mask = T.simd.pset(32)
-                    one = T.simd.pset(32, "PAT_VL1")
-                    neg = T.simd.vdup(-T.infinity("float32"), "float32", mask)
-                    s = T.simd.vld(factors[0], dist="BRC_B32")
-                    for rr in T.serial(half):
-                        z = T.simd.vld(su[rr, 0])
-                        if not cap:
-                            z = T.simd.vmul(z, s, mask)
-                        z = T.simd.vsel(
-                            z,
-                            neg,
-                            T.simd.update_mask(T.min(bn, T.max(0, stop - start)), 32),
-                        )
-                        z = T.simd.vsel(
-                            neg,
-                            z,
-                            T.simd.update_mask(T.min(bn, T.max(0, first - start)), 32),
-                        )
-                        old = T.simd.vld(peak[rr], dist="BRC_B32")
-                        next_peak = T.simd.vmax(
-                            old, T.simd.vdupv(T.simd.vcmax(z, mask), mask), mask
-                        )
-                        factor = T.simd.vexpdif(old, next_peak, mask)
-                        p = T.simd.vexpdif(z, next_peak, mask)
-                        dsum = T.simd.vadd(
-                            T.simd.vmul(T.simd.vld(den[rr], dist="BRC_B32"), factor, mask),
-                            T.simd.vcadd(p, mask),
-                            one,
-                        )
-                        T.simd.vsts(peak[rr], next_peak, one, dist="ONEPT_B32")
-                        T.simd.vsts(den[rr], dsum, one, dist="ONEPT_B32")
-                        T.simd.vsts(alpha[rr], factor, one, dist="ONEPT_B32")
-                        T.simd.vsts(
-                            pu[rr, 0],
-                            T.simd.vcvt(p, dtype, round="ROUND_R", sat=False, part=0),
-                            mask,
-                            dist="PK_B32",
-                        )
+                if live_heads > 0:
+                    if cap:
+                        with T.SimtVF(threads=128):
+                            for rr, col in T.Parallel(half, bn):
+                                if rr < live_heads:
+                                    su[rr, col] = cap * T.tanh(su[rr, col] * factors[0] / cap)
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        one = T.simd.pset(32, "PAT_VL1")
+                        neg = T.simd.vdup(-T.infinity("float32"), "float32", mask)
+                        s = T.simd.vld(factors[0], dist="BRC_B32")
+                        for rr in T.serial(live_heads):
+                            if bn == 64:
+                                z = T.simd.vld(su[rr, 0])
+                                if not cap:
+                                    z = T.simd.vmul(z, s, mask)
+                                z = T.simd.vsel(
+                                    z,
+                                    neg,
+                                    T.simd.update_mask(T.min(64, T.max(0, stop - start)), 32),
+                                )
+                                z = T.simd.vsel(
+                                    neg,
+                                    z,
+                                    T.simd.update_mask(T.min(64, T.max(0, first - start)), 32),
+                                )
+                                old = T.simd.vld(peak[rr], dist="BRC_B32")
+                                next_peak = T.simd.vmax(
+                                    old, T.simd.vdupv(T.simd.vcmax(z, mask), mask), mask
+                                )
+                                factor = T.simd.vexpdif(old, next_peak, mask)
+                                p = T.simd.vexpdif(z, next_peak, mask)
+                                dsum = T.simd.vadd(
+                                    T.simd.vmul(T.simd.vld(den[rr], dist="BRC_B32"), factor, mask),
+                                    T.simd.vcadd(p, mask),
+                                    one,
+                                )
+                                T.simd.vsts(peak[rr], next_peak, one, dist="ONEPT_B32")
+                                T.simd.vsts(den[rr], dsum, one, dist="ONEPT_B32")
+                                T.simd.vsts(alpha[rr], factor, one, dist="ONEPT_B32")
+                                T.simd.vsts(
+                                    pu[rr, 0],
+                                    T.simd.vcvt(p, dtype, round="ROUND_R", sat=False, part=0),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                            else:
+                                z0 = T.simd.vld(su[rr, 0])
+                                z1 = T.simd.vld(su[rr, 64])
+                                if not cap:
+                                    z0 = T.simd.vmul(z0, s, mask)
+                                    z1 = T.simd.vmul(z1, s, mask)
+                                z0 = T.simd.vsel(
+                                    z0,
+                                    neg,
+                                    T.simd.update_mask(T.min(64, T.max(0, stop - start)), 32),
+                                )
+                                z0 = T.simd.vsel(
+                                    neg,
+                                    z0,
+                                    T.simd.update_mask(T.min(64, T.max(0, first - start)), 32),
+                                )
+                                z1 = T.simd.vsel(
+                                    z1,
+                                    neg,
+                                    T.simd.update_mask(
+                                        T.min(64, T.max(0, stop - (start + 64))), 32
+                                    ),
+                                )
+                                z1 = T.simd.vsel(
+                                    neg,
+                                    z1,
+                                    T.simd.update_mask(
+                                        T.min(64, T.max(0, first - (start + 64))), 32
+                                    ),
+                                )
+                                old = T.simd.vld(peak[rr], dist="BRC_B32")
+                                m0 = T.simd.vdupv(T.simd.vcmax(z0, mask), mask)
+                                m1 = T.simd.vdupv(T.simd.vcmax(z1, mask), mask)
+                                next_peak = T.simd.vmax(old, T.simd.vmax(m0, m1, mask), mask)
+                                factor = T.simd.vexpdif(old, next_peak, mask)
+                                p0 = T.simd.vexpdif(z0, next_peak, mask)
+                                p1 = T.simd.vexpdif(z1, next_peak, mask)
+                                dsum = T.simd.vadd(
+                                    T.simd.vadd(
+                                        T.simd.vmul(
+                                            T.simd.vld(den[rr], dist="BRC_B32"),
+                                            factor,
+                                            mask,
+                                        ),
+                                        T.simd.vcadd(p0, mask),
+                                        one,
+                                    ),
+                                    T.simd.vcadd(p1, mask),
+                                    one,
+                                )
+                                T.simd.vsts(peak[rr], next_peak, one, dist="ONEPT_B32")
+                                T.simd.vsts(den[rr], dsum, one, dist="ONEPT_B32")
+                                T.simd.vsts(alpha[rr], factor, one, dist="ONEPT_B32")
+                                T.simd.vsts(
+                                    pu[rr, 0],
+                                    T.simd.vcvt(p0, dtype, round="ROUND_R", sat=False, part=0),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                                T.simd.vsts(
+                                    pu[rr, 64],
+                                    T.simd.vcvt(p1, dtype, round="ROUND_R", sat=False, part=0),
+                                    mask,
+                                    dist="PK_B32",
+                                )
                 T.dual_copy(pu, pl)
-                T.copy(pl, a)
-                T.copy(vl, b, transpose=True)
-                T.gemm(a, b, pv, transpose_B=True, clear_accum=True)
+                for kstep in T.serial(bn // 64):
+                    koff = kstep * 64
+                    T.copy(pl[:, koff : koff + 64], a)
+                    T.copy(vl[koff : koff + 64, :], b, transpose=True)
+                    T.gemm(a, b, pv, transpose_B=True, clear_accum=kstep == 0)
                 T.dual_copy(pv, part)
-                with T.SimdVF():
-                    mask = T.simd.pset(32)
-                    for rr in T.serial(half):
-                        factor = T.simd.vld(alpha[rr], dist="BRC_B32")
-                        for dd in T.serial(dim // 64):
-                            old = T.simd.vld(acc[rr, dd * 64])
-                            cur = T.simd.vld(part[rr, dd * 64])
-                            T.simd.vsts(
-                                acc[rr, dd * 64],
-                                T.simd.vadd(T.simd.vmul(old, factor, mask), cur, mask),
-                                mask,
-                                dist="NORM_B32",
-                            )
-            if k8:
-                with T.SimdVF():
-                    mask = T.simd.pset(32)
-                    s = T.simd.vld(factors[1], dist="BRC_B32")
-                    for rr in T.serial(half):
-                        for dd in T.serial(dim // 64):
-                            T.simd.vsts(
-                                acc[rr, dd * 64],
-                                T.simd.vmul(T.simd.vld(acc[rr, dd * 64]), s, mask),
-                                mask,
-                                dist="NORM_B32",
-                            )
+                if live_heads > 0:
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        for rr in T.serial(live_heads):
+                            factor = T.simd.vld(alpha[rr], dist="BRC_B32")
+                            for dd in T.serial(dim // 64):
+                                old = T.simd.vld(acc[rr, dd * 64])
+                                cur = T.simd.vld(part[rr, dd * 64])
+                                T.simd.vsts(
+                                    acc[rr, dd * 64],
+                                    T.simd.vadd(T.simd.vmul(old, factor, mask), cur, mask),
+                                    mask,
+                                    dist="NORM_B32",
+                                )
+            if k8:  # noqa: SIM102 - k8 is compile-time bool, live_heads is device IR.
+                if live_heads > 0:
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        s = T.simd.vld(factors[1], dist="BRC_B32")
+                        for rr in T.serial(live_heads):
+                            for dd in T.serial(dim // 64):
+                                T.simd.vsts(
+                                    acc[rr, dd * 64],
+                                    T.simd.vmul(T.simd.vld(acc[rr, dd * 64]), s, mask),
+                                    mask,
+                                    dist="NORM_B32",
+                                )
             T.copy(acc, numer[token, h, head_tile, split, sub, :, :])
             T.copy(peak, stats[token, h, head_tile, split, sub, 0, :])
             T.copy(den, stats[token, h, head_tile, split, sub, 1, :])
@@ -881,7 +972,12 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
                         b * pages, device=q.device, dtype=torch.int32
                     ).reshape(b, pages)
             # Keep E4M3 operands exact for the products; the three scales enter in FP32.
-            splits = min(8, max(1, (128 + tq * g - 1) // (tq * g)), (pages * ps + 63) // 64)
+            bn_short = 128 if (k8 and dim <= 128) else 64
+            splits = min(
+                8,
+                max(1, (128 + tq * g - 1) // (tq * g)),
+                (pages * ps + bn_short - 1) // bn_short,
+            )
             fn = _short_partials(
                 b,
                 h,

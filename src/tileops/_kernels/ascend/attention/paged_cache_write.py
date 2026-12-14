@@ -103,6 +103,52 @@ def build(width, physical_rows, dtype, quantized):
                                             qv[i] = T.cast(sign | T.uint32(127), "uint8")
                             T.copy(qk[:count], KP[slot, col : col + count])
                             T.copy(qv[:count], VP[slot, col : col + count])
+    elif columns == 1 and width == tile and dtype in ("float16", "bfloat16"):
+        batch_rows = min(16, max(1, 32768 // (tile * 2)))
+
+        @T.prim_func
+        def main(
+            K: T.Tensor((tokens, width), dtype),
+            V: T.Tensor((tokens, width), dtype),
+            KP: T.Tensor((physical_rows, width), dtype),
+            VP: T.Tensor((physical_rows, width), dtype),
+            Slots: T.Tensor((tokens,), "int64"),
+        ):
+            T.func_attr({"tilelang_callee_allocated_outputs": 0})
+            with T.Kernel(64) as bx:
+                rawk = T.alloc_shared((batch_rows, width), dtype)
+                rawv = T.alloc_shared((batch_rows, width), dtype)
+                slots_ub = T.alloc_shared((batch_rows,), "int64")
+                T.annotate_buffer_versions({rawk: 2, rawv: 2, slots_ub: 2})
+                per_core = T.ceildiv(tokens, 64)
+                core_start = bx * per_core
+                core_end = T.min(tokens, core_start + per_core)
+                core_tokens = T.max(0, core_end - core_start)
+                num_chunks = T.ceildiv(core_tokens, batch_rows)
+                for step in T.Pipelined(num_chunks, num_stages=2):
+                    tok0 = core_start + step * batch_rows
+                    n = T.min(batch_rows, core_end - tok0)
+                    T.copy(Slots[tok0 : tok0 + n], slots_ub[:n])
+                    T.copy(K[tok0 : tok0 + n, :], rawk[:n, :])
+                    T.copy(V[tok0 : tok0 + n, :], rawv[:n, :])
+                    s0 = slots_ub[0]
+                    contig = T.alloc_var("int32", init=1)
+                    if s0 < 0:
+                        contig = 0
+                    else:
+                        for r in T.serial(1, n):
+                            if slots_ub[r] != s0 + r:
+                                contig = 0
+                    if contig != 0:
+                        T.copy(rawk[:n, :], KP[s0 : s0 + n, :])
+                        T.copy(rawv[:n, :], VP[s0 : s0 + n, :])
+                    else:
+                        for r in T.serial(n):
+                            s = slots_ub[r]
+                            if s >= 0:
+                                T.copy(rawk[r, :], KP[s, :])
+                                T.copy(rawv[r, :], VP[s, :])
+
     else:
 
         @T.prim_func
