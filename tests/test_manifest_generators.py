@@ -156,6 +156,20 @@ def test_sparse_topk_positions_draw_visible_positions_and_pad():
         GENERATORS["attn.sparse_topk_positions"](random.Random(0), [1], 2, 4)
 
 
+def test_qsa_block_indices_draw_4token_blocks_tail_and_pad():
+    rows = GENERATORS["attn.qsa_block_indices"](random.Random(0), 3, 27)
+    assert (len(rows), len(rows[0])) == (3, 2176)
+    for row in rows:
+        # 27 // 4 = 6 complete 4-token blocks (24 tokens) + 3 tail tokens [24, 25, 26].
+        assert row[:27] == list(range(27))
+        assert row[27:] == [-1] * (2176 - 27)
+    assert GENERATOR_SHAPES["attn.qsa_block_indices"](3, 27) == (3, 2176)
+    with pytest.raises(ValueError):
+        GENERATORS["attn.qsa_block_indices"](random.Random(0), 0, 27)
+    with pytest.raises(ValueError):
+        GENERATORS["attn.qsa_block_indices"](random.Random(0), 2, 3)
+
+
 def test_sampling_chain_ids_allow_more_drafts_than_vocabulary():
     from workloads.workload_base import manifest_call
 

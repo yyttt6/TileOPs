@@ -37,6 +37,7 @@ ABBREVIATIONS = {
     "MoE": r"Moe",
     "NSA": r"Nsa",
     "PReLU": r"P[Rr]elu(?![a-z])",
+    "QSA": r"Qsa",
     "ReLU": r"(?<![Pp])Relu(?![a-z])",
     "RMS": r"Rms(?=Norm)",
     "RoPE": r"Rope",

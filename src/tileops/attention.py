@@ -24,6 +24,7 @@ from tileops._ops.attention import (
     NSAVarlenFwdOp,
     PagedKVCacheGatherFwdOp,
     PagedKVCacheWriteFwdOp,
+    QSAFwdOp,
     TopKSelectFwdOp,
 )
 
@@ -51,5 +52,6 @@ __all__ = [
     "NSAVarlenFwdOp",
     "PagedKVCacheGatherFwdOp",
     "PagedKVCacheWriteFwdOp",
+    "QSAFwdOp",
     "TopKSelectFwdOp",
 ]
