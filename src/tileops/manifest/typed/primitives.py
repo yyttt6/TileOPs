@@ -566,6 +566,16 @@ def causal_topk_indices(
     return rows
 
 
+def sparse_row_indices(
+    rng: random.Random, batch: int, queries: int, k: int, extent: int
+) -> list[list[list[int]]]:
+    """Sample unique KV indices independently for each query in each batch."""
+    if batch <= 0 or queries <= 0:
+        raise ValueError("sparse_row_indices needs positive batch and query counts")
+    rows = topk_ids(rng, batch * queries, k, extent)
+    return [rows[start : start + queries] for start in range(0, len(rows), queries)]
+
+
 def sparse_topk_positions(
     rng: random.Random, lengths: Sequence[int], queries: int, k: int
 ) -> list[list[list[int]]]:
@@ -735,6 +745,7 @@ GENERATORS: dict[str, Callable[..., Any]] = {
     "moe.masked_routed_metadata": moe_masked_routed_metadata,
     "moe.routed_metadata": moe_routed_metadata,
     "causal_topk_indices": causal_topk_indices,
+    "attn.sparse_row_indices": sparse_row_indices,
     "attn.sparse_topk_positions": sparse_topk_positions,
     "key_windows": key_windows,
     "full": full,
@@ -760,6 +771,7 @@ GENERATOR_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "moe.masked_routed_metadata": (("ADT", "Int", "Int"), "Value"),
     "moe.routed_metadata": (("ADT", "Int", "Seq[Int]"), "Value"),
     "causal_topk_indices": (("Int", "Int", "Int", "Int", "Int", "Int", "Int"), "Value"),
+    "attn.sparse_row_indices": (("Int", "Int", "Int", "Int"), "Value"),
     "attn.sparse_topk_positions": (("Seq[Int]", "Int", "Int"), "Value"),
     "key_windows": (("Seq[Int]", "Int", "Int", "'start' | 'end'"), "Value"),
     "full": (("Seq[Int]", "Int"), "Value"),
@@ -783,6 +795,7 @@ GENERATOR_RANKS = {
     "moe.masked_routed_metadata": 1,
     "moe.routed_metadata": 1,
     "causal_topk_indices": 4,
+    "attn.sparse_row_indices": 3,
     "attn.sparse_topk_positions": 3,
     "key_windows": 1,
 }
@@ -822,6 +835,7 @@ GENERATOR_SHAPES: dict[str, Callable[..., tuple[int, ...]]] = {
         heads,
         k,
     ),
+    "attn.sparse_row_indices": lambda batch, queries, k, extent: (batch, queries, k),
     "attn.sparse_topk_positions": lambda L, queries, k: (len(L), queries, k),
     "key_windows": lambda L, first, count, side: (count,),
     "full": lambda shape, value: tuple(shape),
@@ -836,6 +850,7 @@ RANDOM_GENERATORS = frozenset(
         "sample_indices",
         "distinct_ids",
         "causal_topk_indices",
+        "attn.sparse_row_indices",
         "attn.sparse_topk_positions",
     }
 )

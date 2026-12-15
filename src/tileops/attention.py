@@ -4,6 +4,7 @@ from tileops._ops.attention import (
     DenseMHAFwdOp,
     DSADenseFwdOp,
     DSAPagedFwdOp,
+    DSASeparateKVFwdOp,
     FP8LightningIndexerFwdOp,
     GatedPoolCompressFwdOp,
     GQADenseBwdOp,
@@ -30,6 +31,7 @@ from tileops._ops.attention import (
 __all__ = [
     "DSADenseFwdOp",
     "DSAPagedFwdOp",
+    "DSASeparateKVFwdOp",
     "DenseMHAFwdOp",
     "FP8LightningIndexerFwdOp",
     "GQADenseBwdOp",

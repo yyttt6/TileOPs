@@ -156,6 +156,18 @@ def test_sparse_topk_positions_draw_visible_positions_and_pad():
         GENERATORS["attn.sparse_topk_positions"](random.Random(0), [1], 2, 4)
 
 
+def test_sparse_row_indices_draw_unique_rows_in_range():
+    # One row per (batch, query); every row keeps K distinct positions of its own.
+    rows = GENERATORS["attn.sparse_row_indices"](random.Random(0), 2, 3, 4, 8)
+    assert (len(rows), len(rows[0]), len(rows[0][0])) == (2, 3, 4)
+    for batch in rows:
+        for row in batch:
+            assert len(row) == len(set(row)) and all(0 <= j < 8 for j in row)
+    assert GENERATOR_SHAPES["attn.sparse_row_indices"](2, 3, 4, 8) == (2, 3, 4)
+    with pytest.raises(ValueError):
+        GENERATORS["attn.sparse_row_indices"](random.Random(0), 0, 3, 4, 8)
+
+
 def test_sampling_chain_ids_allow_more_drafts_than_vocabulary():
     from workloads.workload_base import manifest_call
 

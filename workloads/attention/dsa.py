@@ -3,7 +3,7 @@ import torch
 from workloads.device import run_device
 from workloads.workload_base import CallWorkload, WorkloadBase
 
-__all__ = ["DSADecodeCall", "DSADecodeWorkload", "DSAPagedCall"]
+__all__ = ["DSADecodeCall", "DSADecodeWorkload", "DSAPagedCall", "DSASeparateKVWorkload"]
 
 
 class DSADecodeWorkload(WorkloadBase):
@@ -160,6 +160,41 @@ class DSADecodeCall(CallWorkload, DSADecodeWorkload):
         )
 
     gen_inputs = CallWorkload.gen_inputs
+
+
+class DSASeparateKVWorkload(CallWorkload):
+    """Independent FP32 reference for DSA with separate K and V."""
+
+    def ref_program(self, q, k, v, indices, attention_mask):
+        batch, heads, seq, dim = q.shape
+        output = torch.empty((batch, seq, heads, dim), device=q.device, dtype=q.dtype)
+
+        # Bound gathered FP32 scratch by the tile dimensions, even for long prefill.
+        queries_per_tile = 4
+        heads_per_tile = 8
+        for b in range(batch):
+            for row in range(0, seq, queries_per_tile):
+                queries = slice(row, row + queries_per_tile)
+                selected = indices[b, queries].long()
+                keep = attention_mask[b, 0, queries].gather(1, selected)
+                for head in range(0, heads, heads_per_tile):
+                    group = slice(head, head + heads_per_tile)
+                    query_rows = q[b, group, queries].float()
+                    key_rows = k[b, group][:, selected, :].float()
+                    scores = torch.einsum("hqd,hqkd->hqk", query_rows, key_rows) * 0.0625
+                    scores = scores.masked_fill(~keep, float("-inf"))
+                    weights = torch.nan_to_num(scores.softmax(dim=-1), nan=0.0)
+                    del key_rows
+                    value_rows = v[b, group][:, selected, :].float()
+                    result = torch.einsum("hqk,hqkd->qhd", weights, value_rows)
+                    output[b, queries, group] = result.to(q.dtype)
+                    del value_rows
+        return output
+
+    def verification(self, *inputs):
+        from workloads.numerics import Exact
+
+        return Exact(rtol=1e-2, atol=1e-2)
 
 
 # The FlashMLA DeepSeek-V3.2 FP8 cache row: 512 float8_e4m3fn latent values, one float32
