@@ -58,7 +58,9 @@ def _weights(n, k, encoded_scale):
                                 values[lane] = T.if_then_else(code >= 8, -mag, mag) * scale
                     T.copy(values[:count], out[start : start + count])
 
-    return tilelang.compile(main, target="ascend", out_idx=[2])
+    # Use caller-allocated output so torch.mm sees a real NPUStorageImpl (ND),
+    # not a TVM-FFI DLPack c10::StorageImpl that misdispatches aclnnMatmulWeightNz.
+    return tilelang.compile(main, target="ascend", out_idx=[])
 
 
 def _activation_scales(t):
@@ -89,6 +91,8 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
         rows = a.numel() // k
         encoded = b_scale.dtype == torch.float8_e8m0fnu
         weight_kernel = _weights(n, k, encoded)
+        weights = torch.empty((n * k,), dtype=torch.float32, device=a.device)
+        weights_t = weights.view(n, k).T
         lhs = (
             a.float().view(rows, k // 128, 128)
             * _activation_scales(a_scale).view(rows, k // 128, 1)
@@ -117,10 +121,12 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
                     start = end
                     continue
             scales = b_scale[expert].reshape(-1)
-            weights = weight_kernel(
-                b[expert].reshape(-1), scales.view(torch.uint8) if encoded else scales
+            weight_kernel(
+                b[expert].reshape(-1),
+                scales.view(torch.uint8) if encoded else scales,
+                weights,
             )
-            product = torch.mm(left, weights.view(n, k).T).to(torch.bfloat16)
+            product = torch.mm(left, weights_t).to(torch.bfloat16)
             if per_row:
                 dst.index_copy_(0, select, product)
             else:
