@@ -13,7 +13,7 @@
   <a href="https://pypi.org/project/tileops/"><img src="https://img.shields.io/pypi/v/tileops?color=1E90FF" alt="PyPI version"></a>
   <a href="https://tile-ai.github.io/TileOPs.github.io/user-guide/manifest/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftile-ai%2FTileOPs%2Fstats%2Fmanifest-implemented.json" alt="Spec coverage"></a>
   <a href="https://tile-ai.github.io/TileOPs.github.io/benchmarks/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftile-ai%2FTileOPs%2Fstats%2Fmanifest-benchmark.json&label=bench" alt="Bench coverage"></a>
-  <a href="https://tile-ai.github.io/TileOPs.github.io/benchmarks/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftile-ai%2FTileOPs-nightly%2Fsnapshots%2Fnightly-vs-baseline.json&label=vs%20best" alt="Rows ahead of or level with the fastest baseline, from the latest nightly"></a>
+  <a href="https://yyttt6.github.io/TileOPs.github.io/benchmarks/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fyyttt6%2FTileOPs.github.io%2Fstats%2Fnightly-vs-baseline.json&label=vs%20best" alt="Ascend 950 workloads ahead of or level with the fastest baseline in the latest published full nightly"></a>
   <a href="https://github.com/tile-ai/TileFoundry"><img src="https://img.shields.io/github/issues-search/tile-ai/TileOPs?query=is%3Apr%20is%3Amerged%20label%3Afoundry&label=Forged%20by%20TileFoundry&color=0891b2&logo=github" alt="Kernels forged by TileFoundry"></a>
 </p>
 
@@ -50,6 +50,11 @@ spec ──▶ coding agent ◀──▶ TileFoundry ──▶ kernel
 
 PRs whose kernels were generated with TileFoundry carry the `foundry` label. The badge above
 counts merged PRs with this label. These PRs go through the same CI as every other PR.
+
+The [**vs best** badge](https://yyttt6.github.io/TileOPs.github.io/benchmarks/) shows the share of
+Ascend 950 workloads that match or beat their fastest listed baseline in the latest published full nightly.
+Each workload counts once. A baseline time divided by TileOPs time of 0.99 or higher qualifies.
+For baselines under 10 µs, a workload counts as behind only after two consecutive runs below 0.99.
 
 ## Quick Start
 
