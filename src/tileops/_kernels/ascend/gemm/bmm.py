@@ -285,6 +285,125 @@ def _make_bmm_mha_decode_qk_kernel(dtype: str):
     return tilelang.compile(main_mha_decode_qk, target="ascend", out_idx=-1)
 
 
+_SQUARE_32 = {(8, 1024), (16, 512), (32, 256)}
+
+
+@functools.lru_cache(maxsize=6)
+def _make_square_panels(batch: int, size: int, dtype: str):
+    """Compute two 128-column panels with one activation tile per K step."""
+    cores, bm, bn, bk = 32, 256, 128, 128
+    steps = size // bk
+    stages = min(4, steps)
+    axis = size // bm
+    batches_per_wave = cores // (axis * axis)
+    waves = batch // batches_per_wave
+    assert (batch, size) in _SQUARE_32 and batch % batches_per_wave == 0
+    assert (bm + 2 * bn) * bk * 2 * stages <= 512 * 1024
+    assert 2 * bm * bn * 4 == 256 * 1024
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((batch, size, size), dtype),
+        B: T.Tensor((batch, size, size), dtype),
+        D: T.Tensor((batch, size, size), dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(cores) as core:
+            a = T.alloc_l1((bm, bk), dtype)
+            left = T.alloc_l1((bn, bk), dtype)
+            right = T.alloc_l1((bn, bk), dtype)
+            c = T.alloc_l0c((bm, bn), "float32")
+            d = T.alloc_l0c((bm, bn), "float32")
+            T.annotate_buffer_versions({a: stages, left: stages, right: stages, c: 1, d: 1})
+            # Continue across batch boundaries and clear each panel on
+            # its first MAD. Every wave covers complete matrices.
+            for q in T.Pipelined(
+                waves * steps, num_stages=stages, annotations={"enable_offset": True}
+            ):
+                i = core % axis * bm
+                j = core // axis % axis * (2 * bn)
+                g = q // steps * batches_per_wave + core // (axis * axis)
+                z = q % steps
+                lo = z * bk
+                with T.Stage(0), T.Task():
+                    T.copy(A[g, i : i + bm, lo : lo + bk], a)
+                    T.copy(B[g, lo : lo + bk, j : j + bn], left, transpose=True)
+                    T.copy(B[g, lo : lo + bk, j + bn : j + 2 * bn], right, transpose=True)
+                with T.Stage(1), T.Task():
+                    flag = T.Select(z == steps - 1, 3, 2)
+                    T.gemm(a, left, c, transpose_B=True, clear_accum=z == 0, unit_flag_ctrl=flag)
+                    T.gemm(a, right, d, transpose_B=True, clear_accum=z == 0, unit_flag_ctrl=flag)
+                with T.Stage(1), T.Task():
+                    if z == steps - 1:
+                        T.copy(c, D[g, i, j], unit_flag_ctrl=3)
+                        T.copy(d, D[g, i, j + bn], unit_flag_ctrl=3)
+
+    return tilelang.compile(
+        main, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+    )
+
+
+@functools.lru_cache(maxsize=12)
+def _make_tiled_bmm_kernel(batch: int, m: int, n: int, k: int, dtype: str):
+    """Pipeline complete tiles in four-row windows on the selected grid."""
+    bm, bn, bk, stages, cores = _TILED_36[batch, m, n, k, dtype]
+    mt, nt, kt = m // bm, n // bn, k // bk
+    window = min(mt, 4)
+    if not window or mt % window or m % bm or n % bn or k % bk:
+        raise ValueError("large BMM requires complete tiles and row windows")
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((batch, m, k), dtype),
+        B: T.Tensor((batch, k, n), dtype),
+        D: T.Tensor((batch, m, n), dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(cores) as bx:
+            a = T.alloc_l1((bm, bk), dtype)
+            b = T.alloc_l1((bn, bk), dtype)
+            acc = T.alloc_l0c((bm, bn), "float32")
+            T.annotate_buffer_versions({a: stages, b: stages})
+            for t in T.Persistent([batch * mt * nt], cores, bx):
+                bi = t // (mt * nt)
+                row = t // (nt * window) % (mt // window)
+                mi = (row * window + t % window) * bm
+                col = t // window % nt
+                ni = T.Select(row % 2 == 0, col, nt - 1 - col) * bn
+                for z in T.Pipelined(kt, num_stages=stages):
+                    T.copy(A[bi, mi : mi + bm, z * bk : (z + 1) * bk], a)
+                    T.copy(B[bi, z * bk : (z + 1) * bk, ni : ni + bn], b, transpose=True)
+                    T.gemm(
+                        a,
+                        b,
+                        acc,
+                        transpose_B=True,
+                        clear_accum=z == 0,
+                        unit_flag_ctrl=T.Select(z == kt - 1, 3, 2),
+                    )
+                T.copy(acc, D[bi, mi, ni], unit_flag_ctrl=3)
+
+    return tilelang.compile(
+        main, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+    )
+
+
+# The grid is capped at 32 for smaller batches that divide into whole
+# waves on 32 cores. Dimensions are M, N, K, L1 stages and launched cores.
+_TILED_36 = {
+    (4, 4096, 4096, 4096, "bfloat16"): (256, 256, 256, 2, 36),
+    (8, 2048, 2048, 2048, "float16"): (256, 256, 256, 2, 36),
+    (8, 2048, 2048, 2048, "bfloat16"): (256, 256, 256, 2, 36),
+    (128, 512, 512, 2048, "bfloat16"): (256, 256, 256, 2, 36),
+    (8, 128, 128, 128, "bfloat16"): (64, 64, 128, 1, 32),
+    **{
+        (b, d, d, d, dt): (h, 256, 128, 4, 32)
+        for b, d, h in ((8, 1024, 256), (16, 512, 256), (32, 256, 128))
+        for dt in ("float16", "bfloat16")
+    },
+}
+
+
 _ALIGNED_L1_SELECTIONS = {
     (64, 128, 2048, 128, "float16"): (128, 256, 128, 2, 32),
     (64, 128, 2048, 128, "bfloat16"): (128, 256, 128, 2, 32),
@@ -334,8 +453,15 @@ class AscendBMMKernel(Kernel, BMMFwdInterface):
             self._compiled_fn = None
             return
         dtype_name = _dtype_str(dtype)
-        selection = _ALIGNED_L1_SELECTIONS.get((batch, m, n, k, dtype_name))
-        if (batch, m, n, k) == (64, 128, 2048, 128) and dtype_name in ("float16", "bfloat16"):
+        key = batch, m, n, k, dtype_name
+        selection = _ALIGNED_L1_SELECTIONS.get(key)
+        tiled = key in _TILED_36
+        cubes = get_num_cube_cores(device_id=device_index or 0) if tiled else None
+        if cubes == 32 and m == n == k and (batch, m) in _SQUARE_32:
+            self._compiled_fn = _make_square_panels(batch, m, dtype_name)
+        elif tiled and (cubes == 36 or (batch, m, n, k) == (8, 1024, 1024, 1024)):
+            self._compiled_fn = _make_tiled_bmm_kernel(batch, m, n, k, dtype_name)
+        elif (batch, m, n, k) == (64, 128, 2048, 128) and dtype_name in ("float16", "bfloat16"):
             self._compiled_fn = _make_bmm_mha_decode_qk_kernel(dtype_name)
         elif (batch, m, n, k) == (16, 512, 512, 512) and dtype_name in ("float16", "bfloat16"):
             self._compiled_fn = _make_bmm_square512_kernel(dtype_name)

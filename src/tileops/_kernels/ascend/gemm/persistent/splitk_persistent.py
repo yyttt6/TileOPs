@@ -23,19 +23,36 @@ _CONFIGS = {
 }
 
 
-def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str):
+def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str, *, cube_cores: int = 32):
     """Compile the two-stage split-K BF16 NT schedule serving ``(m, n, k)``."""
     if not trans_b or dtype != "bfloat16":
         raise ValueError(f"splitk_persistent serves bfloat16 NT only, got {dtype}, {trans_b}")
-    cfg = _CONFIGS[m, n, k]
-    bm = cfg["block_m"]
-    bn = cfg["block_n"]
-    bk = cfg["block_k"]
-    stages = cfg["stages"]
-    sk = cfg["split_k"]
-    rvec = cfg["reduce_vec"]
+    if cube_cores in (32, 36) and (m, n, k) in ((96, 2112, 7168), (128, 2112, 7168)):
+        # Eight or nine column tiles times four K slices fill the board in one wave.
+        # Reduce four FP32 partials at once, including any final short chunk.
+        bm, bn, bk, stages, sk, rvec = (
+            m,
+            (240 if cube_cores == 36 else 272),
+            128,
+            4,
+            4,
+            (4096 if cube_cores == 36 else 4224),
+        )
+        cubes, vectors = cube_cores, 2 * cube_cores
+    else:
+        cubes, vectors = 32, 64
+        cfg = _CONFIGS[m, n, k]
+        bm = cfg["block_m"]
+        bn = cfg["block_n"]
+        bk = cfg["block_k"]
+        stages = cfg["stages"]
+        sk = cfg["split_k"]
+        rvec = cfg["reduce_vec"]
+    vector_weights = cube_cores == 32 and (m, n, k) == (128, 4096, 12288)
+    if vector_weights:
+        rvec = 4096
     if m > bm or k % (sk * bk) != 0 or sk not in (2, 4):
-        raise ValueError(f"invalid split-K geometry for ({m}, {n}, {k}): {cfg}")
+        raise ValueError(f"invalid split-K geometry for ({m}, {n}, {k})")
     if 2 * (bm + bn) * bk * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * bm * bn > 256 * 1024:
@@ -45,7 +62,7 @@ def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str):
     k_per_split = k // sk
     k_tiles = k_per_split // bk
     total = n_tiles * sk
-    grid = min(32, total)
+    grid = min(cubes, total)
     mn = m * n
     nblk = (mn + rvec - 1) // rvec
 
@@ -91,11 +108,11 @@ def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str):
         D: T.Tensor((mn,), dtype),
     ):
         T.func_attr({"tilelang_callee_allocated_outputs": 0})
-        with T.Kernel(64) as bx:
+        with T.Kernel(vectors) as bx:
             p_ub = T.alloc_shared((sk, rvec), "float32")
             o_ub = T.alloc_shared((rvec,), dtype)
             T.annotate_buffer_versions({p_ub: 2, o_ub: 2})
-            for idx in T.Persistent([nblk], 64, bx, num_stages=2):
+            for idx in T.Persistent([nblk], vectors, bx, num_stages=2):
                 off = idx * rvec
                 cnt = T.min(rvec, mn - off)
                 for s in T.unroll(sk, explicit=True):
@@ -124,9 +141,14 @@ def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str):
                             )
                 T.copy(o_ub[:cnt], D[off : off + cnt])
 
-    f1 = tilelang.compile(
-        stage1, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
-    )
+    if vector_weights:
+        from tileops._kernels.ascend.gemm.persistent.swizzled_persistent import compile_vector_nt
+
+        f1 = compile_vector_nt(m, n, k, bn, stages, 2, 1, 1, "NORMAL_LV", split_k=sk)
+    else:
+        f1 = tilelang.compile(
+            stage1, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+        )
     f2 = tilelang.compile(
         stage2, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
     )

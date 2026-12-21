@@ -287,6 +287,45 @@ class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
         dtype = str(call.ab_dtype).removeprefix("torch.")
         dst = str(call.cd_dtype).removeprefix("torch.")
         kind = "masked" if call.kind == "masked" else call.metadata_kind
+        if (
+            kind == "masked"
+            and call.max_m == 128
+            and call.num_groups == 32
+            and tuple(a.shape) == (32, 128, 7168)
+            and call.n == 4096
+            and dtype == dst == "bfloat16"
+            and activation is None
+            and bias is None
+            and all(
+                x.is_contiguous() and x.storage_offset() == 0 for x in (a, b, layout_metadata, out)
+            )
+        ):
+            from tileops._kernels.ascend.moe import streaming_projection
+
+            props = torch.npu.get_device_properties(a.device.index)
+            if (props.cube_core_num, props.vector_core_num) in {(32, 64), (36, 72)}:
+                with torch.npu.device(a.device):
+                    product = streaming_projection._direct_projection(
+                        m, cols, call.k, 128, 128, 3, cores=props.cube_core_num, masked=True
+                    )
+                    product(a.view(m, call.k), b, layout_metadata, out.view(m, cols))
+                return out
+        if (
+            call.kind == "contiguous"
+            and call.packing == "tight"
+            and kind == "physical_psum"
+            and call.alignment == 1
+            and a.ndim == 2
+            and all(
+                x.is_contiguous() and x.storage_offset() == 0 for x in (a, b, layout_metadata, out)
+            )
+        ):
+            from tileops._kernels.ascend.moe import streaming_projection
+
+            if streaming_projection.try_projection(
+                call, a, b, layout_metadata, out, bias, activation
+            ):
+                return out
         if _uses_tight_bf16_projection(call, a, b, layout_metadata, out, bias):
             from tileops._kernels.ascend.moe.tight_bf16_projection import projection
 

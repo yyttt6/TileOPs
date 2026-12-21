@@ -24,12 +24,11 @@ def _make_gemm_kernel(m: int, n: int, k: int, dtype: str, device_index: int):
     name = torch.npu.get_device_name(device_index)
     if "Ascend950" not in name:
         raise RuntimeError(f"These GEMM schedules require Ascend 950, got {name}")
-    # The schedules launch a fixed grid of 32 blocks. Larger devices can run that
-    # grid unchanged; do not enlarge it without retuning the schedule.
+    # Keep the original schedules on boards other than the measured 36-Cube part.
     cube_cores = get_num_cube_cores(device_id=device_index or 0)
     if cube_cores < 32:
         raise RuntimeError(f"These GEMM schedules require at least 32 Cube cores, got {cube_cores}")
-    return compile_schedule(m, n, k, dtype)
+    return compile_schedule(m, n, k, dtype, cube_cores=cube_cores)
 
 
 class AscendGEMMKernel(Kernel, GEMMFwdInterface):

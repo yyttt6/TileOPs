@@ -67,8 +67,8 @@ def build(
         raise ValueError("16-aligned physical tiles required")
     if k % block_k:
         raise ValueError("this schedule requires whole K tiles; M and N tails are supported")
-    if dtype != "bfloat16":
-        raise ValueError(f"this schedule serves bfloat16 only, got {dtype}")
+    if dtype not in ("bfloat16", "float16"):
+        raise ValueError(f"this schedule serves 16-bit floats, got {dtype}")
     if 2 * (block_m + block_n) * block_k * stages > 512 * 1024:
         raise ValueError("L1 operand versions exceed the 512 KiB capacity")
     if 4 * block_m * block_n > 256 * 1024:

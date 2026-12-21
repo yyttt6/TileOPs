@@ -1,4 +1,4 @@
-"""Unpack per-32 e2m1 weight blocks on the vector cores, retaining float32 scales for GEMM."""
+"""Grouped E2M1 products with native exponent scales and an FP32 fallback."""
 
 from functools import lru_cache
 
@@ -90,6 +90,82 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
             return out.zero_()
         rows = a.numel() // k
         encoded = b_scale.dtype == torch.float8_e8m0fnu
+        masked = self.call.kind == "masked"
+        aligned = (
+            not masked
+            and self.call.metadata_kind == "per_row"
+            and self.call.packing == "aligned"
+            and self.call.alignment == 128
+        )
+        if (
+            encoded
+            and e == 32
+            and n == 4096
+            and k in (2048, 4096)
+            and ((masked and self.call.max_m in (64, 256)) or (aligned and rows in (4096, 24576)))
+            and all(
+                x.is_contiguous() and x.storage_offset() == 0
+                for x in (a, a_scale, b, b_scale, out, layout_metadata)
+            )
+        ):
+            props = torch.npu.get_device_properties(a.device.index)
+            if (props.cube_core_num, props.vector_core_num) in {(32, 64), (36, 72)}:
+                from tileops._kernels.ascend.moe import mx_expert
+
+                with torch.npu.device(a.device):
+                    # Each activation scale spans 128 K elements, i.e. four
+                    # adjacent MX scale bytes. The hardware loads byte pairs.
+                    limit = self.call.max_m if masked else 0
+                    if mx_expert.inline_activation_scales(rows, n, k, limit, props.cube_core_num):
+                        sa = a_scale.view(torch.uint8).view(rows, k // 128)
+                    else:
+                        if aligned and props.cube_core_num == 32:
+                            repeat = mx_expert.repeat_activation_scales(rows, k)
+                            sa = repeat(a_scale.view(torch.uint8).view(-1))
+                        else:
+                            sa = a_scale.view(torch.uint8).view(rows, k // 128, 1).expand(-1, -1, 4)
+                            sa = sa.contiguous()
+                        sa = sa.view(rows, k // 32).view(torch.uint16)
+                    product_kernel = mx_expert.product(e, rows, n, k, limit, props.cube_core_num)
+                    product_kernel(
+                        a.view(rows, k),
+                        b,
+                        sa,
+                        b_scale.view(torch.uint16),
+                        layout_metadata,
+                        out.view(rows, n),
+                    )
+                return out
+        if (
+            not encoded
+            and masked
+            and self.call.max_m == 256
+            and (e, n, k) == (32, 4096, 4096)
+            and all(
+                x.is_contiguous() and x.storage_offset() == 0
+                for x in (a, a_scale, b, b_scale, layout_metadata, out)
+            )
+        ):
+            props = torch.npu.get_device_properties(a.device.index)
+            if (props.cube_core_num, props.vector_core_num) in {(32, 64), (36, 72)}:
+                from tileops._kernels.ascend.moe import mx_expert
+
+                with torch.npu.device(a.device):
+                    if (
+                        props.cube_core_num == 32
+                        and a_scale.dtype == b_scale.dtype == torch.float32
+                    ):
+                        mx_expert.masked_block_product()(
+                            a, a_scale, b, b_scale, layout_metadata, out
+                        )
+                        return out
+                    lhs = mx_expert.masked_fp32_activations(props.vector_core_num)(
+                        a, a_scale, layout_metadata
+                    )
+                    mx_expert.masked_fp32_product(props.cube_core_num)(
+                        lhs, b, b_scale, layout_metadata, out
+                    )
+                return out
         weight_kernel = _weights(n, k, encoded)
         weights = torch.empty((n * k,), dtype=torch.float32, device=a.device)
         weights_t = weights.view(n, k).T
@@ -111,7 +187,7 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
             else:
                 if kind == "masked":
                     start = expert * self.call.max_m
-                    end = start + bounds[expert]
+                    end = start + min(self.call.max_m, max(0, bounds[expert]))
                 else:
                     align = self.call.alignment
                     start = (start + align - 1) // align * align

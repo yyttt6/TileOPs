@@ -396,6 +396,7 @@ class BMMFP8FwdInterface(KernelInterface):
     """Batched FP8 matmul with one per-tensor scale on each operand."""
 
     request = BMMFP8Call
+    accepts_kn_view = False
 
     @abstractmethod
     def forward(
@@ -403,9 +404,9 @@ class BMMFP8FwdInterface(KernelInterface):
     ) -> torch.Tensor:
         """Multiply the two batches and apply both scales; nothing is in place.
 
-        Every tensor is contiguous on ``call.device``. FP8 WGMMA reads *b* K-innermost
-        and has no transposed operand mode, so the op hands it that way whatever axis
-        order the caller passed.
+        Tensors are contiguous on ``call.device``. A kernel setting
+        ``accepts_kn_view`` can additionally receive *b* as the transpose
+        of a contiguous ``(batch, K, N)`` tensor. WGMMA requires K innermost.
 
         Args:
             a: ``(call.batch, call.m, call.k)`` in ``call.dtype``.

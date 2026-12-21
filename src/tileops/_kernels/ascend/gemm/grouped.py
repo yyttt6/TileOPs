@@ -44,6 +44,15 @@ _CONFIGS: dict[tuple[int, int, int, int, bool, bool], tuple[int, int, int, int, 
 }
 
 
+# The 36-core walk advances monotonically through the groups. A 208-column
+# tile covers 4096 columns in 20 tiles, with 144 live columns in the last.
+_STREAMING_36 = {
+    (4096, 16, 4096, 4096, False, True): (256, 208, 128, 3, 36),
+    (4096, 16, 4096, 4096, False, False): (256, 256, 256, 2, 36),
+    (8, 16, 1536, 2048, False, True): (16, 128, 256, 3, 36),
+}
+
+
 def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
@@ -79,6 +88,50 @@ def _m_grouped_program(
     if 4 * tile_m * tile_n > 256 * 1024:
         raise ValueError("FP32 accumulator exceeds the 256 KiB L0C capacity")
 
+    streaming = blocks == 36 or (blocks == 32 and (numel, experts, n, k) == (4096, 16, 4096, 4096))
+
+    @T.macro
+    def multiply(A, B, D, a_l1, b_l1, a_l0, b_l0, acc, group, row, rows, n_start, cols):
+        for ki in T.Pipelined(k_tiles, num_stages=stages):
+            start = ki * tile_k
+            # Tail lanes hold whatever the previous tile left; the L0 stage below
+            # narrows the MAD to the live region, and the store uses the same one.
+            T.copy(A[row : row + rows, start : start + tile_k], a_l1[0:rows, 0:tile_k])
+            if trans_b:
+                T.copy(
+                    B[group, n_start : n_start + cols, start : start + tile_k],
+                    b_l1[0:cols, 0:tile_k],
+                )
+            else:
+                T.copy(
+                    B[group, start : start + tile_k, n_start : n_start + cols],
+                    b_l1[0:cols, 0:tile_k],
+                    transpose=True,
+                )
+            # One L1 stage feeds tile_k // mad_k MAD steps, so the MTE1 traffic
+            # and the MAD issue overlap inside a stage.
+            for m_slice in range(tile_k // mad_k):
+                k_slice = m_slice * mad_k
+                T.copy(a_l1[0:rows, k_slice : k_slice + mad_k], a_l0[0:rows, 0:mad_k])
+                T.copy(b_l1[0:cols, k_slice : k_slice + mad_k], b_l0[0:cols, 0:mad_k])
+                T.gemm(
+                    a_l0[0:rows, 0:mad_k],
+                    b_l0[0:cols, 0:mad_k],
+                    acc[0:rows, 0:cols],
+                    transpose_B=True,
+                    clear_accum=ki == 0 and m_slice == 0,
+                    unit_flag_ctrl=T.Select(
+                        ki == k_tiles - 1 and m_slice == tile_k // mad_k - 1, 3, 2
+                    )
+                    if streaming
+                    else None,
+                )
+        T.copy(
+            acc[0:rows, 0:cols],
+            D[row : row + rows, n_start : n_start + cols],
+            unit_flag_ctrl=3 if streaming else None,
+        )
+
     @T.prim_func
     def main(
         A: T.Tensor((numel, k), dtype),
@@ -95,68 +148,199 @@ def _m_grouped_program(
             b_l0 = T.alloc_l0b((tile_n, mad_k), dtype)
             acc = T.alloc_l0c((tile_m, tile_n), "float32")
             T.annotate_buffer_versions({a_l1: stages, b_l1: stages, a_l0: 2, b_l0: 2})
-            total = T.alloc_var("int32", init=0)
-            tile = T.alloc_var("int32", init=bx)
-            group = T.alloc_var("int32")
-            rem = T.alloc_var("int32")
-            found = T.alloc_var("int32")
-            for g in range(experts):
-                total = total + T.ceildiv(Sizes[g], tile_m)
-            total = total * n_tiles
-            while tile < total:
-                # Walk the groups until this tile lands in one.
-                group = 0
-                rem = tile
-                found = 0
+            if streaming:
+                # Carry the remaining job index into the next group, including
+                # empty groups. No assumption about the distribution of rows.
+                job = T.alloc_var("int32", init=bx)
+                for g in T.serial(experts):
+                    count = T.ceildiv(Sizes[g], tile_m) * n_tiles
+                    while job < count:
+                        skip = job // n_tiles * tile_m
+                        i = Offsets[g] + skip
+                        j = job % n_tiles * tile_n
+                        h = T.min(Sizes[g] - skip, tile_m)
+                        w = T.min(n - j, tile_n)
+                        T.assume(h > 0 and h <= tile_m)
+                        T.assume(i >= 0 and i + h <= numel)
+                        T.assume(j >= 0 and j + w <= n)
+                        multiply(A, B, D, a_l1, b_l1, a_l0, b_l0, acc, g, i, h, j, w)
+                        job = job + blocks
+                    job = job - count
+            else:
+                total = T.alloc_var("int32", init=0)
+                tile = T.alloc_var("int32", init=bx)
+                group = T.alloc_var("int32")
+                rem = T.alloc_var("int32")
+                found = T.alloc_var("int32")
                 for g in range(experts):
-                    if found == 0:
-                        if rem >= T.ceildiv(Sizes[g], tile_m) * n_tiles:
-                            rem = rem - T.ceildiv(Sizes[g], tile_m) * n_tiles
-                            group = group + 1
-                        else:
-                            found = 1
-                m_tile = rem // n_tiles
-                n_tile = rem % n_tiles
-                row = Offsets[group] + m_tile * tile_m
-                rows = T.min(Sizes[group] - m_tile * tile_m, tile_m)
-                cols = T.min(n - n_tile * tile_n, tile_n)
-                n_start = n_tile * tile_n
-                # State what the packed layout guarantees, so the copies are not padded.
-                T.assume(group >= 0 and group < experts)
-                T.assume(rows > 0 and rows <= tile_m)
-                T.assume(row >= 0 and row + rows <= numel)
-                T.assume(n_start >= 0 and n_start + cols <= n)
-                for ki in T.Pipelined(k_tiles, num_stages=stages):
-                    start = ki * tile_k
-                    # Tail lanes hold whatever the previous tile left; the L0 stage below
-                    # narrows the MAD to the live region, and the store uses the same one.
-                    T.copy(A[row : row + rows, start : start + tile_k], a_l1[0:rows, 0:tile_k])
-                    if trans_b:
-                        T.copy(
-                            B[group, n_start : n_start + cols, start : start + tile_k],
-                            b_l1[0:cols, 0:tile_k],
-                        )
+                    total = total + T.ceildiv(Sizes[g], tile_m)
+                total = total * n_tiles
+                while tile < total:
+                    # Walk the groups until this tile lands in one.
+                    group = 0
+                    rem = tile
+                    found = 0
+                    for g in range(experts):
+                        if found == 0:
+                            if rem >= T.ceildiv(Sizes[g], tile_m) * n_tiles:
+                                rem = rem - T.ceildiv(Sizes[g], tile_m) * n_tiles
+                                group = group + 1
+                            else:
+                                found = 1
+                    m_tile = rem // n_tiles
+                    n_tile = rem % n_tiles
+                    row = Offsets[group] + m_tile * tile_m
+                    rows = T.min(Sizes[group] - m_tile * tile_m, tile_m)
+                    cols = T.min(n - n_tile * tile_n, tile_n)
+                    n_start = n_tile * tile_n
+                    # State what the packed layout guarantees, so the copies are not padded.
+                    T.assume(group >= 0 and group < experts)
+                    T.assume(rows > 0 and rows <= tile_m)
+                    T.assume(row >= 0 and row + rows <= numel)
+                    T.assume(n_start >= 0 and n_start + cols <= n)
+                    multiply(A, B, D, a_l1, b_l1, a_l0, b_l0, acc, group, row, rows, n_start, cols)
+                    tile = tile + blocks
+
+    return main
+
+
+def _paired_k_grouped(m: int, groups: int, n: int, k: int):
+    """Share one transposed A tile between two 128-column gradient panels."""
+    cores, stages, bm, bn, bk = 32, 4, 256, 128, 64
+    assert n % bm == k % (2 * bn) == 0
+    mt, nt = n // bm, k // (bn * 2)
+    assert (bm + 2 * bn) * bk * stages * 2 <= 524288 and 4 * 2 * bn * bk <= 65536
+    assert bm * 2 * bn * 4 == 256 * 1024
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, n), "float16"),
+        B: T.Tensor((m, k), "float16"),
+        sizes: T.Tensor((groups,), "int32"),
+        offsets: T.Tensor((groups,), "int32"),
+        ZA: T.Tensor((bm, 16), "float16"),
+        ZB: T.Tensor((256, 16), "float16"),
+        D: T.Tensor((groups, n, k), "float16"),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(cores) as bx:
+            a = T.alloc_l1((bm, bk), "float16")
+            b = T.alloc_l1((bn, bk), "float16")
+            b1 = T.alloc_l1((bn, bk), "float16")
+            al = T.alloc_l0a((bm, bk), "float16")
+            bl = T.alloc_l0b((bn, bk), "float16")
+            bl1 = T.alloc_l0b((bn, bk), "float16")
+            c = T.alloc_l0c((bm, bn), "float32")
+            c1 = T.alloc_l0c((bm, bn), "float32")
+            T.annotate_buffer_versions(
+                {a: stages, b: stages, b1: stages, al: 2, bl: 2, bl1: 2, c: 1, c1: 1}
+            )
+            for task in T.Persistent([groups * mt * nt], cores, bx):
+                g = task // (mt * nt)
+                i = task % mt * bm
+                j = task // mt % nt * (2 * bn)
+                # Empty groups still need a defined output. Issue one zero
+                # multiply on both panels, without dereferencing offsets[g]
+                # in either packed operand.
+                count = sizes[g]
+                off = offsets[g]
+                steps = T.max(T.ceildiv(count, bk), 1)
+                for z in T.Pipelined(steps, num_stages=stages):
+                    start = off + z * bk
+                    h = T.Select(count == 0, 16, T.min(bk, count - z * bk))
+                    T.assume(h > 0 and h <= bk)
+                    if count == 0:
+                        T.copy(ZA, a[:, :16])
+                        T.copy(ZB[:bn, :], b[:, :16])
+                        T.copy(ZB[bn:, :], b1[:, :16])
                     else:
-                        T.copy(
-                            B[group, start : start + tile_k, n_start : n_start + cols],
-                            b_l1[0:cols, 0:tile_k],
-                            transpose=True,
-                        )
-                    # One L1 stage feeds tile_k // mad_k MAD steps, so the MTE1 traffic
-                    # and the MAD issue overlap inside a stage.
-                    for m_slice in range(tile_k // mad_k):
-                        k_slice = m_slice * mad_k
-                        T.copy(a_l1[0:rows, k_slice : k_slice + mad_k], a_l0[0:rows, 0:mad_k])
-                        T.copy(b_l1[0:cols, k_slice : k_slice + mad_k], b_l0[0:cols, 0:mad_k])
-                        T.gemm(
-                            a_l0[0:rows, 0:mad_k],
-                            b_l0[0:cols, 0:mad_k],
-                            acc[0:rows, 0:cols],
-                            transpose_B=True,
-                            clear_accum=ki == 0 and m_slice == 0,
-                        )
-                T.copy(acc[0:rows, 0:cols], D[row : row + rows, n_start : n_start + cols])
-                tile = tile + blocks
+                        T.assume(start >= 0 and start + h <= m)
+                        T.copy(A[start : start + h, i : i + bm], a[:, :h], transpose=True)
+                        T.copy(B[start : start + h, j : j + bn], b[:, :h], transpose=True)
+                        T.copy(B[start : start + h, j + bn : j + 2 * bn], b1[:, :h], transpose=True)
+                    T.copy(a[:, :h], al[:, :h])
+                    T.copy(b[:, :h], bl[:, :h])
+                    T.copy(b1[:, :h], bl1[:, :h])
+                    T.gemm(
+                        al[:, :h],
+                        bl[:, :h],
+                        c,
+                        transpose_B=True,
+                        clear_accum=z == 0,
+                        unit_flag_ctrl=T.Select(z == steps - 1, 3, 2),
+                    )
+                    T.gemm(
+                        al[:, :h],
+                        bl1[:, :h],
+                        c1,
+                        transpose_B=True,
+                        clear_accum=z == 0,
+                        unit_flag_ctrl=T.Select(z == steps - 1, 3, 2),
+                    )
+                T.copy(c1, D[g, i, j + bn], unit_flag_ctrl=3, l2_cache_ctrl="NOTALLOC_CI")
+                T.copy(c, D[g, i, j], unit_flag_ctrl=3, l2_cache_ctrl="NOTALLOC_CI")
+
+    return main
+
+
+def _pipelined_k_grouped(m: int, groups: int, n: int, k: int, dtype: str, cores: int = 36):
+    """Transpose both inputs during GM-to-L1 copies and overlap K slices.
+
+    Only an empty group executes a zero contraction. Keeping it in the same
+    pipeline as nonempty groups preserves L0 buffer rotation at boundaries.
+    """
+    bm, bn, bk, stages = 256, 256, 64, 2
+    if n % bm or k % bn:
+        raise ValueError("full output tiles required")
+    mt, nt = n // bm, k // bn
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, n), dtype),
+        B: T.Tensor((m, k), dtype),
+        sizes: T.Tensor((groups,), "int32"),
+        offsets: T.Tensor((groups,), "int32"),
+        ZA: T.Tensor((bm, 16), dtype),
+        ZB: T.Tensor((bn, 16), dtype),
+        D: T.Tensor((groups, n, k), dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(cores) as bx:
+            a = T.alloc_l1((bm, bk), dtype)
+            b = T.alloc_l1((bn, bk), dtype)
+            al = T.alloc_l0a((bm, bk), dtype)
+            bl = T.alloc_l0b((bn, bk), dtype)
+            acc = T.alloc_l0c((bm, bn), "float32")
+            T.annotate_buffer_versions({a: stages, b: stages, al: 2, bl: 2})
+            for task in T.Persistent([groups * mt * nt], cores, bx):
+                g = task // (mt * nt)
+                i = task // nt % mt * bm
+                j = task % nt * bn
+                count = sizes[g]
+                off = offsets[g]
+                steps = T.max(T.ceildiv(count, bk), 1)
+                for z in T.Pipelined(steps, num_stages=stages):
+                    start = off + z * bk
+                    h = T.Select(count == 0, 16, T.min(bk, count - z * bk))
+                    T.assume(h > 0 and h <= bk)
+                    if count == 0:
+                        T.copy(ZA, a[:, :16])
+                        T.copy(ZB, b[:, :16])
+                    else:
+                        T.assume(start >= 0 and start + h <= m)
+                        T.copy(A[start : start + h, i : i + bm], a[:, :h], transpose=True)
+                        T.copy(B[start : start + h, j : j + bn], b[:, :h], transpose=True)
+                    T.copy(a[:, :h], al[:, :h])
+                    T.copy(b[:, :h], bl[:, :h])
+                    T.gemm(
+                        al[:, :h],
+                        bl[:, :h],
+                        acc,
+                        transpose_B=True,
+                        clear_accum=z == 0,
+                        unit_flag_ctrl=T.Select(z == steps - 1, 3, 2),
+                    )
+                T.copy(acc, D[g, i, j], unit_flag_ctrl=3)
 
     return main
 
@@ -287,13 +471,25 @@ def _k_grouped_program(
 
 @functools.lru_cache(maxsize=32)
 def _make_grouped_kernel(
-    numel: int, experts: int, n: int, k: int, transpose_a: bool, transpose_b: bool, dtype: str
+    numel: int,
+    experts: int,
+    n: int,
+    k: int,
+    transpose_a: bool,
+    transpose_b: bool,
+    dtype: str,
+    cube_cores: int = 32,
 ):
     """Compile the schedule serving ``(numel, experts, n, k)``, its layouts and ``dtype``."""
-    tile_m, tile_n, tile_k, stages, blocks = _CONFIGS[
-        numel, experts, n, k, transpose_a, transpose_b
-    ]
-    if transpose_a:
+    key = numel, experts, n, k, transpose_a, transpose_b
+    configs = _STREAMING_36 if cube_cores == 36 and key in _STREAMING_36 else _CONFIGS
+    tile_m, tile_n, tile_k, stages, blocks = configs[key]
+    if cube_cores in (32, 36) and key == (4096, 16, 4096, 4096, True, False):
+        if cube_cores == 32 and dtype == "float16":
+            program = _paired_k_grouped(numel, experts, n, k)
+        else:
+            program = _pipelined_k_grouped(numel, experts, n, k, dtype, cube_cores)
+    elif transpose_a:
         program = _k_grouped_program(
             numel, experts, n, k, dtype, tile_m, tile_n, tile_k, stages, blocks
         )
@@ -340,9 +536,8 @@ class AscendGroupedGEMMKernel(Kernel, GroupedGEMMFwdInterface):
         name = torch.npu.get_device_name(device_index)
         if "Ascend950" not in name:
             raise RuntimeError(f"These grouped GEMM schedules require Ascend 950, got {name}")
-        # The schedules launch a fixed grid of 32 blocks. Larger devices can run
-        # that grid unchanged; do not enlarge it without retuning the schedule.
-        if get_num_cube_cores(device_id=device_index or 0) < 32:
+        cubes = get_num_cube_cores(device_id=device_index or 0)
+        if cubes < 32:
             raise RuntimeError("These grouped GEMM schedules require at least 32 Cube cores")
         dtype = _dtype_name(call.dtype)
         self._compiled_fn = _make_grouped_kernel(
@@ -353,8 +548,9 @@ class AscendGroupedGEMMKernel(Kernel, GroupedGEMMFwdInterface):
             call.transpose_a,
             call.transpose_b,
             dtype,
+            cubes,
         )
-        # The k-grouped walk opens every tile by multiplying these two zero tiles.
+        # K-grouped schedules need a defined zero output for empty experts.
         self._zero_tiles = ()
         if call.transpose_a:
             tile_m, tile_n = _CONFIGS[

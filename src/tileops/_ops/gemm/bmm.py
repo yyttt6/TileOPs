@@ -100,11 +100,12 @@ class BMMFP8FwdOp(Op):
     flashinfer's and torch.bmm's $[B \\times K \\times N]$; ``True`` is
     $[B \\times N \\times K]$.
 
-    FP8 WGMMA reads ``b`` K-innermost and has no transposed operand mode, so a
+    The WGMMA path reads ``b`` K-innermost and has no transposed operand mode, so a
     ``b`` that does not already lie that way is transposed into a new buffer,
     costing one extra read and write of it. Which calls pay is decided by ``b``'s
     strides, not by ``trans_b``: passing ``b`` K-innermost avoids the copy under
-    either value of the flag, and is the faster call. The in-tree kernel needs $K$
+    either value of the flag. Kernels supporting a KN view can transpose during
+    the load and skip this extra copy. The in-tree kernel needs $K$
     to be a multiple of 32 and refuses other calls when built.
     """
 
@@ -169,7 +170,7 @@ class BMMFP8FwdOp(Op):
             ```
         """
         a = a.contiguous()
-        b = self._as_k_innermost(b, a.dtype, a.device)
+        b_nk = b if self.trans_b else b.transpose(-2, -1)
         a_scale, b_scale = a_scale.reshape(1), b_scale.reshape(1)
         batch, m, k = a.shape
         kernel = self.kernel_for(
@@ -177,14 +178,18 @@ class BMMFP8FwdOp(Op):
             lambda: BMMFP8Call(
                 batch=batch,
                 m=m,
-                n=b.shape[1],
+                n=b_nk.shape[1],
                 k=k,
                 dtype=a.dtype,
                 out_dtype=self.out_dtype,
                 device=a.device,
             ),
         )
-        return kernel(a, b, a_scale, b_scale)
+        # The kernel still receives logical [batch, N, K]. Only opt-in kernels
+        # can consume the transposed view of a contiguous [batch, K, N] buffer.
+        if getattr(kernel, "accepts_kn_view", False) and b_nk.transpose(-2, -1).is_contiguous():
+            return kernel(a, b_nk, a_scale, b_scale)
+        return kernel(a, self._as_k_innermost(b, a.dtype, a.device), a_scale, b_scale)
 
     def _as_k_innermost(
         self, b: torch.Tensor, dtype: torch.dtype, device: torch.device

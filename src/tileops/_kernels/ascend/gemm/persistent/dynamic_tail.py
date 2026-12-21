@@ -123,3 +123,50 @@ def compile_kernel(m: int, n: int, k: int, trans_b: bool, dtype: str):
         out_idx=-1,
         pass_configs={"tl.enable_fast_math": False},
     )
+
+
+def compile_square(dtype: str):
+    """Compute the 1K NN product in one wave of 32 output tiles."""
+    bm, bn, bk = 256, 128, 128
+    stages = 4
+    ntiles = 1024 // bn
+    steps = 1024 // bk
+    assert (1024 // bm) * ntiles == 32
+    assert stages * (bm + bn) * bk * 2 <= 512 * 1024
+    assert bm * bn * 4 <= 256 * 1024
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((1024, 1024), dtype),
+        B: T.Tensor((1024, 1024), dtype),
+        D: T.Tensor((1024, 1024), dtype),
+    ):
+        T.func_attr({"tilelang_callee_allocated_outputs": 0})
+        with T.Kernel(32) as core:
+            a = T.alloc_l1((bm, bk), dtype)
+            b = T.alloc_l1((bn, bk), dtype)
+            acc = T.alloc_l0c((bm, bn), "float32")
+            T.annotate_buffer_versions({a: stages, b: stages, acc: 1})
+            row = core // ntiles * bm
+            col = core % ntiles * bn
+            # Prefetch two K tiles ahead. Transpose B during the GM to L1
+            # transfer so each 64-wide inner multiply reads contiguous K.
+            for z in T.Pipelined(steps, num_stages=stages, annotations={"enable_offset": True}):
+                lo = z * bk
+                with T.Stage(0), T.Task():
+                    T.copy(A[row : row + bm, lo : lo + bk], a)
+                    T.copy(B[lo : lo + bk, col : col + bn], b, transpose=True)
+                with T.Stage(2), T.Task():
+                    T.gemm(
+                        a,
+                        b,
+                        acc,
+                        transpose_B=True,
+                        clear_accum=z == 0,
+                        unit_flag_ctrl=T.Select(z == steps - 1, 3, 2),
+                    )
+            T.copy(acc, D[row : row + bm, col : col + bn], unit_flag_ctrl=3)
+
+    return tilelang.compile(
+        main, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+    )
