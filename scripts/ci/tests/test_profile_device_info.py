@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.smoke
+
 SUPPORT = Path(__file__).resolve().parents[1] / "nightly_support"
 SPEC = importlib.util.spec_from_file_location("device_decoder", SUPPORT / "complete_profile.py")
 decoder = importlib.util.module_from_spec(SPEC)
