@@ -7,6 +7,7 @@ profiler code is changed. Unmatched or uncovered named tasks fail closed.
 
 import hashlib
 import json
+import re
 import shutil
 import struct
 import types
@@ -22,13 +23,28 @@ def names_for(path):
     return _resolve_kernel_names(path)
 
 
+def device_info(directory):
+    """CANN names the metadata after the recording device, even under a runtime mask."""
+    match = re.fullmatch(r"device_([0-9]+)", directory.name)
+    if not match:
+        raise ValueError(f"Unexpected device trace directory: {directory}")
+    device = match.group(1)
+    info = json.loads((directory / f"info.json.{device}").read_text())
+    records = info["DeviceInfo"]
+    if len(records) != 1 or str(records[0].get("id", device)) != device:
+        raise ValueError(f"Device metadata does not match {directory}")
+    return info
+
+
 def decode(path):
     path = Path(path)
     names = names_for(path)
     ffts = set()
+    device_dirs = set()
     for f in path.rglob("ffts_profile*.slice_*"):
         if f.name.endswith(".done"):
             continue
+        device_dirs.add(f.parent.parent)
         data = f.read_bytes()
         assert len(data) % 128 == 0
         for v in struct.iter_unpack("<16q", data):
@@ -38,7 +54,8 @@ def decode(path):
     for f in path.rglob("stars_soc.data.*.slice_*"):
         if f.name.endswith(".done"):
             continue
-        info = json.loads((f.parent.parent / "info.json.0").read_text())
+        device_dirs.add(f.parent.parent)
+        info = device_info(f.parent.parent)
         assert str(info["platform_version"]) == "15", "decoder limited to verified V6 platform"
         mhz = float(info["DeviceInfo"][0]["hwts_frequency"])
         assert mhz > 0
@@ -72,6 +89,8 @@ def decode(path):
                     )
                 )
         assert not pending, ("unmatched start", pending)
+    if len(device_dirs) > 1:
+        raise ValueError("Cannot merge task IDs across device trace directories")
     covered = ffts | {t["seq"] for t in tasks if t["type"] in (4, 5)}
     missing = {seq: name for seq, name in names.items() if seq not in covered}
     assert not missing, ("uncovered tracked kernels", missing)
