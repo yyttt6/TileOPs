@@ -52,6 +52,7 @@ def build(
     stages: int,
     blocks: int,
     notalloc: bool = False,
+    output_fp32: bool = False,
 ):
     """Build one ``D = A @ B`` with ``B`` stored ``(n, k)`` when ``trans_b``.
 
@@ -59,6 +60,7 @@ def build(
     scheduler hands out M/N tile remainders to the copy and store views, so a
     partial M or N tile only writes lanes the output discards. K must be a whole
     number of ``block_k`` tiles: this schedule reads a fixed K span per GEMM.
+    Set ``output_fp32`` to store the accumulator without rounding for logits or bias.
     """
     parameters = (m, n, k, block_m, block_n, block_k, stages, blocks)
     if any(type(value) is not int or value <= 0 for value in parameters):
@@ -78,13 +80,14 @@ def build(
     out_tiles = m_tiles * n_tiles
     k_tiles = k // block_k
     grid = min(blocks, out_tiles)
+    out_dtype = "float32" if output_fp32 else dtype
     b_shape = (n, k) if trans_b else (k, n)
 
     @T.prim_func
     def main(
         A: T.Tensor((m, k), dtype),
         B: T.Tensor(b_shape, dtype),
-        D: T.Tensor((m, n), dtype),
+        D: T.Tensor((m, n), out_dtype),
     ):
         T.func_attr({"tilelang_callee_allocated_outputs": 0})
         with T.Kernel(grid) as bx:
