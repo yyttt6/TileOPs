@@ -1,5 +1,7 @@
 # Ascend SGLang with TileOPs
 
+[中文代码讲解与双卡复现步骤](../../docs/ascend950/qwen-sglang.md) · [Optional profiler compatibility patch for torch_npu 2.13](patches/torch-npu-2.13.patch)
+
 This example targets dense, local BF16 Qwen3-0.6B and Qwen2.5-72B-Instruct checkpoints on a peer-accessible pair of Ascend 950DT NPUs. The full 72B checkpoint exceeds the memory of one 96 GiB card.
 
 ## Entry point
@@ -36,4 +38,4 @@ The standalone example optionally saves logits for the emitted tokens. Run the i
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python examples/ascend/qwen/check_reference.py "$QWEN3" /tmp/qwen3.pt --dtype float32
 ```
 
-Use `--prompt` and `--chat` consistently between generation and validation. The comparison is separate from the inference code.
+Use `--prompt` and `--chat` consistently between generation and validation. The comparison is separate from the inference code. On the default Qwen3-0.6B prompt, the FP32 reference and the pipeline agreed at 7 of 8 positions, so the strict check above raises. See the walkthrough for a passing prompt and the exact discrepancy.
