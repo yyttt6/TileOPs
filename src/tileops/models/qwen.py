@@ -1,4 +1,4 @@
-"""Single-request BF16 Qwen2.5 and Qwen3 inference with two Ascend pipeline stages."""
+"""Single-request BF16 Qwen2.5 and Qwen3 inference over caller-provided layer states."""
 
 import math
 from collections import Counter
@@ -13,17 +13,14 @@ from tileops.attention import GQADenseFwdOp
 from tileops.communication import PeerChannel
 from tileops.elementwise import AddFwdOp, SiLUAndMulFwdOp
 from tileops.indexing import EmbeddingFwdOp
+from tileops.models._components.step import AttentionState, Step
 from tileops.norm import RMSNormFwdOp
 
 
-class QwenPipeline:
-    """Own both stages and their KV caches. All activations stay on device.
+class QwenForCausalLM:
+    """Dense decoder with optional placement of the last MLPs on a peer NPU."""
 
-    The embedding and vocabulary projection live on the first device. Only the
-    last hidden vector returns from the second stage for next-token sampling.
-    """
-
-    def __init__(self, config, max_length=512, devices=(0, 1)):
+    def __init__(self, config, *, max_seq_len=512, remote_mlp_layers=0):
         if config.model_type not in ("qwen2", "qwen3") or config.hidden_act != "silu":
             raise ValueError("Expected dense Qwen2/3 with SwiGLU")
         rope = (
@@ -34,50 +31,46 @@ class QwenPipeline:
             or rope.get("rope_type", rope.get("type", "default")) != "default"
         ):
             raise ValueError("Sliding windows and scaled RoPE are unsupported")
-        self.devices = devices
         self.config = c = config
         self.dim = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
-        self.split = c.num_hidden_layers // 2
-        if not 1 <= max_length <= min(512, c.max_position_embeddings):
+        if not 0 <= remote_mlp_layers <= c.num_hidden_layers:
+            raise ValueError("Invalid number of peer MLPs")
+        self.local_layers = c.num_hidden_layers - remote_mlp_layers
+        self.device = torch.device("npu", torch.npu.current_device())
+        if remote_mlp_layers and self.device.index != 0:
+            raise ValueError("Two-device mode requires logical NPUs 0 and 1")
+        if not 1 <= max_seq_len <= min(512, c.max_position_embeddings):
             raise ValueError("Expected a context length of at most 512")
-        if c.hidden_size % 1024 or self.dim != 128 or self.split == 0:
-            raise ValueError("Need at least two layers, D=128 and hidden size divisible by 1024")
-        self.max_length = max_length
+        if c.hidden_size % 1024 or self.dim != 128:
+            raise ValueError("Need D=128 and hidden size divisible by 1024")
+        self.max_seq_len = max_seq_len
         self.weights = {}
-        self.kv = {}
-        self.length = 0
         self.stats = Counter()
-        first, second = devices
+        self.norm = RMSNormFwdOp((c.hidden_size,), eps=c.rms_norm_eps)
+        self.qk_norm = RMSNormFwdOp((self.dim,), eps=c.rms_norm_eps)
+        self.embedding = EmbeddingFwdOp()
+        self.add = AddFwdOp()
+        self.swiglu = SiLUAndMulFwdOp()
+        self.gqa = GQADenseFwdOp(is_causal=True, pos_encoding_mode="rope", rotary_dim=self.dim)
+        theta = getattr(c, "rope_theta", None) or rope["rope_theta"]
+        idx = torch.arange(0, self.dim, 2, device=self.device, dtype=torch.float32)
+        freq = torch.exp(idx * (-math.log(theta) / self.dim))
+        angles = torch.arange(max_seq_len, device=self.device, dtype=torch.float32)[:, None] * freq
+        self._cos_sin = (angles.cos().bfloat16(), angles.sin().bfloat16())
         with ExitStack() as stack:
-            self.send = PeerChannel(first, second, max_length * c.hidden_size)
-            stack.callback(self.send.close)
-            self.back = PeerChannel(second, first, c.hidden_size)
-            stack.callback(self.back.close)
-            self.norm = RMSNormFwdOp((c.hidden_size,), eps=c.rms_norm_eps)
-            self.qk_norm = RMSNormFwdOp((self.dim,), eps=c.rms_norm_eps)
-            self.embedding = EmbeddingFwdOp()
-            self.add = AddFwdOp()
-            self.swiglu = SiLUAndMulFwdOp()
-            self.gqa = GQADenseFwdOp(is_causal=True, pos_encoding_mode="rope", rotary_dim=self.dim)
-            self.rope = {}
-            theta = getattr(c, "rope_theta", None) or rope["rope_theta"]
-            for d in devices:
-                with torch.npu.device(d):
-                    dev = torch.device("npu", d)
-                    idx = torch.arange(0, self.dim, 2, device=dev, dtype=torch.float32)
-                    freq = torch.exp(idx * (-math.log(theta) / self.dim))
-                    angles = (
-                        torch.arange(max_length, device=dev, dtype=torch.float32)[:, None] * freq
-                    )
-                    self.rope[d] = (angles.cos().bfloat16(), angles.sin().bfloat16())
+            if remote_mlp_layers:
+                capacity = max_seq_len * c.hidden_size
+                self.send = PeerChannel(0, 1, capacity)
+                stack.callback(self.send.close)
+                self.back = PeerChannel(1, 0, capacity)
+                stack.callback(self.back.close)
             self.resources = stack.pop_all()
 
     def close(self):
         self.resources.close()
 
     def load_weights(self, weights):
-        """Stream CPU checkpoint tensors directly to the rank owning each layer."""
-        first, second = self.devices
+        """Stream CPU checkpoint tensors directly to the device running each projection."""
         c = self.config
         required = {"model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"}
         for i in range(c.num_hidden_layers):
@@ -106,7 +99,7 @@ class QwenPipeline:
             if value.device.type != "cpu" or value.dtype != torch.bfloat16:
                 raise ValueError(f"Expected BF16 CPU checkpoint tensor for {key}")
             layer = int(key.split(".")[2]) if key.startswith("model.layers.") else -1
-            device = second if layer >= self.split or key == "model.norm.weight" else first
+            device = 1 if layer >= self.local_layers and ".mlp." in key else self.device.index
             if key not in required:
                 raise ValueError(f"Unexpected weight {key}")
             if key in self.weights:
@@ -118,12 +111,13 @@ class QwenPipeline:
         missing = required.difference(self.weights)
         if missing:
             raise ValueError(f"Missing {len(missing)} weights, including {min(missing)}")
-        for device in self.devices:
+        self._lm_head = self.weights["lm_head.weight"]
+        for device in {w.device.index for w in self.weights.values()}:
             self.stats[f"weight_bytes_npu{device}"] = sum(
                 w.nbytes for w in set(self.weights.values()) if w.device.index == device
             )
 
-    def _layer(self, x, i, end):
+    def _layer(self, x, i, step, state):
         c = self.config
         n = x.shape[0]
         w = self.weights
@@ -145,47 +139,48 @@ class QwenPipeline:
         q = project("q", c.num_attention_heads)
         k = project("k", c.num_key_value_heads)
         v = project("v", c.num_key_value_heads)
-        if i not in self.kv:
-            self.kv[i] = k.new_empty((2, self.max_length, c.num_key_value_heads, self.dim))
-        keys, values = self.kv[i].unbind()
-        keys[end - n : end].copy_(k)
-        values[end - n : end].copy_(v)
-        cos, sin = self.rope[x.device.index]
-        a = self.gqa(q[None], keys[None, :end], values[None, :end], rope_cos=cos, rope_sin=sin)
+        keys, values = state.update(k, v)
+        cos, sin = step.cos_sin
+        a = self.gqa(q[None], keys[None], values[None], rope_cos=cos, rope_sin=sin)
         x = self.add(x, linear(a.reshape(n, -1), w[attn + "o_proj.weight"]))
         h = self.norm(x, w[prefix + "post_attention_layernorm.weight"])
+        if i >= self.local_layers:
+            h = self.send(h)
+            with torch.npu.device(1):
+                y = self.back(self._mlp(h, prefix))
+        else:
+            y = self._mlp(h, prefix)
+        return self.add(x, y)
+
+    def _mlp(self, h, prefix):
+        w = self.weights
         mlp = prefix + "mlp."
         gate = linear(h, w[mlp + "gate_proj.weight"])
         up = linear(h, w[mlp + "up_proj.weight"])
         y = self.swiglu(torch.cat((gate, up), dim=-1))
-        self.stats[f"layers_npu{x.device.index}"] += 1
-        return self.add(x, linear(y, w[mlp + "down_proj.weight"]))
+        self.stats[f"mlp_npu{h.device.index}"] += 1
+        return linear(y, w[mlp + "down_proj.weight"])
 
-    @torch.inference_mode()
-    def step(self, ids, *, prefill: bool):
-        if ids.ndim != 1 or ids.device != torch.device("npu", self.devices[0]):
-            raise ValueError("One flat input sequence on the first NPU is required")
-        if not prefill and (not self.length or ids.numel() != 1):
-            raise ValueError("Expected prefill followed by one token per decode")
-        end = ids.numel() + (0 if prefill else self.length)
-        if not 0 < end <= self.max_length:
-            raise ValueError("Sequence outside KV cache capacity")
-        first, second = self.devices
-        with torch.npu.device(first):
-            x = self.embedding(ids, self.weights["model.embed_tokens.weight"])
-            for i in range(self.split):
-                x = self._layer(x, i, end)
-            x = self.send(x)
-        with torch.npu.device(second):
-            for i in range(self.split, self.config.num_hidden_layers):
-                x = self._layer(x, i, end)
-            x = self.norm(x[-1:], self.weights["model.norm.weight"])
-            x = self.back(x)
-        with torch.npu.device(first):
-            # Retain FP32 logits for the sampler to avoid BF16 ties.
-            logits = linear(x, self.weights["lm_head.weight"], fp32=True)
-        self.length = end
-        self.stats["prefill" if prefill else "decode"] += 1
-        self.stats["peer_calls"] = self.send.calls + self.back.calls
-        self.stats["peer_bytes"] = self.send.bytes + self.back.bytes
-        return logits
+    @staticmethod
+    def gemm_f32(x, weight):
+        return linear(x, weight, fp32=True)
+
+    @torch.no_grad()
+    def _hidden_states(self, ids, step: Step, states: list[AttentionState]):
+        """Return all final-norm rows. The caller selects rows for the LM head."""
+        n, end = ids.numel(), step.cache_length
+        if ids.ndim != 1 or ids.device != self.device or not 0 < n <= end <= self.max_seq_len:
+            raise ValueError("Expected one request within the configured context")
+        if step.decode and n != 1:
+            raise ValueError("Decode requires one token")
+        # Fused RoPE derives query positions from the length of the dense KV prefix.
+        if not torch.equal(step.positions, torch.arange(end - n, end, device=self.device)):
+            raise ValueError("GQA requires consecutive text positions ending at the cache length")
+        x = self.embedding(ids, self.weights["model.embed_tokens.weight"])
+        for i, state in zip(range(self.config.num_hidden_layers), states, strict=True):
+            x = self._layer(x, i, step, state)
+        self.stats["decode" if step.decode else "prefill"] += 1
+        if self.local_layers < self.config.num_hidden_layers:
+            self.stats["peer_calls"] = self.send.calls + self.back.calls
+            self.stats["peer_bytes"] = self.send.bytes + self.back.bytes
+        return self.norm(x, self.weights["model.norm.weight"])

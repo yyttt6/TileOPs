@@ -17,6 +17,13 @@ def main():
             assert torch.equal(x, z)
             assert torch.equal(x.cpu(), y.cpu())  # independent check outside transport
             print("roundtrip", n, "bitwise match")
+        # Reuse both mappings for more messages than two 72B generation requests.
+        for i in range(1500):
+            x = torch.full(
+                (1024 if i % 2 else 8192,), i % 127, dtype=torch.bfloat16, device="npu:0"
+            )
+            assert torch.equal(backward(forward(x)), x)
+        assert forward.calls == backward.calls == 1505
         print("bytes", forward.bytes, backward.bytes)
     finally:
         backward.close()

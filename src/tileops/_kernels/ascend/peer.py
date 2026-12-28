@@ -96,6 +96,11 @@ class PeerChannel:
             _call("aclrtMapMem", self.ptr, size, 0, handle, 0)
             cleanup.callback(_call, "aclrtUnmapMem", self.ptr)
             _call("aclrtMemSetAccess", self.ptr, size, ct.byref(access), 1)
+            # Bind one non-owning view per device for the entire mapping lifetime.
+            # Rebinding foreign storage with set_ on every message is unsafe on NPU.
+            self._publish = self._view(src, capacity)
+            with torch.npu.device(dst):
+                self._receive = self._view(dst, capacity)
             self._cleanup = cleanup.pop_all()
 
     def _view(self, device, n):
@@ -112,11 +117,11 @@ class PeerChannel:
             raise ValueError("Peer transport requires contiguous BF16")
         with torch.npu.device(self.src):
             copy = _transfer(n)
-            copy(x.view(-1), self._view(self.src, n))
+            copy(x.view(-1), self._publish[:n])
             torch.npu.current_stream().synchronize()
         with torch.npu.device(self.dst):
             y = torch.empty(x.shape, dtype=x.dtype, device=f"npu:{self.dst}")
-            copy(self._view(self.dst, n), y.view(-1))
+            copy(self._receive[:n], y.view(-1))
             torch.npu.current_stream().synchronize()
         self.calls += 1
         self.bytes += x.nbytes
@@ -125,5 +130,6 @@ class PeerChannel:
     def close(self):
         if self.ptr is not None:
             with torch.npu.device(self.src):
+                self._publish = self._receive = None
                 self._cleanup.close()
             self.ptr = None

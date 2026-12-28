@@ -38,5 +38,3 @@ def _check_request(manager, obj, *args, **kwargs) -> None:
     prefix = getattr(obj, "bidir_prefix_len", None)
     if prefix is not None and prefix >= 0:
         raise ValueError("TileOPs Qwen requires causal attention")
-    if getattr(obj, "return_logprob", False):
-        raise ValueError("TileOPs Qwen only returns next-token logits")
