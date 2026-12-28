@@ -4,8 +4,10 @@ import logging
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
-from sglang.srt.server_args import get_global_server_args
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_server_args
 
 from tileops.models.qwen import QwenPipeline
 
@@ -15,13 +17,15 @@ logger = logging.getLogger(__name__)
 class _Qwen(torch.nn.Module):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__()
-        args = get_global_server_args()
+        args = get_server_args()
         if quant_config is not None or args.tp_size != 1 or args.pp_size != 1:
             raise ValueError("TileOPs owns both NPUs in one BF16 SGLang worker")
         if args.max_running_requests != 1 or not args.disable_radix_cache:
             raise ValueError("Use a single request with radix caching disabled")
-        if not args.disable_cuda_graph or args.chunked_prefill_size > 0:
+        if not cuda_graph_fully_disabled() or args.chunked_prefill_size > 0:
             raise ValueError("Disable graphs and chunked prefill")
+        if args.speculative_algorithm is not None or not args.disable_overlap_schedule:
+            raise ValueError("Disable speculative decoding and overlap scheduling")
         self.pipeline = QwenPipeline(config, max_length=args.context_length or 512)
 
     def load_weights(self, weights):

@@ -8,7 +8,7 @@
 
 | 先看这里 | 要核对的问题 |
 |---|---|
-| [SGLang 启动入口](../../integrations/sglang/generate.py) 和 [模型注册](../../integrations/sglang/src/tileops_sglang/models/qwen.py) | 谁决定使用 TileOPs？哪些请求会被拒绝？ |
+| [SGLang 启动入口](../../integrations/sglang/generate.py) 和 [模型注册](../../integrations/sglang/src/tileops_sglang/__init__.py) | 谁决定使用 TileOPs？哪些请求会被拒绝？ |
 | [QwenPipeline.step](../../src/tileops/models/qwen.py#L165) | 哪些数据跨卡？下一步 logits 在哪张卡产生？ |
 | [load_weights 和单层计算](../../src/tileops/models/qwen.py#L78) | 每份权重、每层 KV 缓存归哪张卡所有？ |
 | [PeerChannel](../../src/tileops/_kernels/ascend/peer.py#L68) 和 [peer_copy](../../src/tileops/_kernels/ascend/peer.py#L13) | 哪一次读触发跨卡访问？缓存何时可以复用？ |
@@ -18,10 +18,11 @@
 
 SGLang 管理请求、分词、权重迭代、采样和解码文本。一个 worker 持有两张可互访的 NPU，`QwenPipeline` 在这个进程中依次执行两段网络。SGLang 的 `tp_size` 和 `pp_size` 都设为 1。把任一参数改成 2 会触发插件的参数检查。
 
-`integrations/sglang/generate.py` 在导入 SGLang 前设置
-`SGLANG_EXTERNAL_MODEL_PACKAGE=tileops_sglang.models`。SGLang 在外部包里找到
-`EntryClass`，按 checkpoint 的架构名选择 `Qwen2ForCausalLM` 或
-`Qwen3ForCausalLM`。两者共用 `_Qwen`。请把这个环境变量限定在运行示例的进程内，避免影响其他同名架构的模型。
+安装插件时，Python 包在 `sglang.srt.plugins` 组中声明入口 `tileops = tileops_sglang:register`。
+SGLang 在启动时调用 [register()](../../integrations/sglang/src/tileops_sglang/__init__.py)，严格导入外部模型并覆盖同名架构。
+[EntryClass](../../integrations/sglang/src/tileops_sglang/models/qwen.py) 包含 `Qwen2ForCausalLM` 和 `Qwen3ForCausalLM`。
+两者共用 `_Qwen`。请求检查通过 `HookRegistry` 在进入调度器前执行。这个包会影响该环境中两个同名架构的所有实例。
+使用专用环境，或在启动新进程前设置 `SGLANG_PLUGINS=none` 以禁用插件。不要另外设置 `SGLANG_EXTERNAL_MODEL_PACKAGE`。
 
 ```text
 Engine.generate
@@ -106,16 +107,16 @@ peer_bytes = 2 × H × (P + 2 × G − 1)
 ## 4. 如何复现与判读结果
 
 实测环境为两张 Ascend 950DT、Python 3.12、torch 2.13.0、torch_npu 2.13.0rc1、
-TileLang 0.1.15 的 `tilelang.ascend.language`、Transformers 5.3.0、
-[ascend-sglang](https://github.com/Ascend/ascend-sglang/tree/f30df723bf146d4a8037010b0b11939a601df423)
+TileLang 0.1.15 的 `tilelang.ascend.language`、Transformers 5.19.0、
+[SGLang 主仓 v1.0.1](https://github.com/sgl-project/sglang/tree/v1.0.1)
 和 [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu/tree/8c33bc104e1e668074ff2cb22a135cb1cd85a032)。
 环境还需可用的 CANN、Triton Ascend 及 SGLang 依赖。这里沿用仓库的 TileLang 版本锁定，没有使用独立的 tilelang-ascend 包。
 
-若指定版本的 ascend-sglang 在导入 profiler 时找不到 `torch_npu._apply_patches`，可在干净的框架源码上应用[兼容补丁](../../integrations/sglang/patches/torch-npu-2.13.patch)。补丁只处理 profiler 的导入位置和重复初始化。已包含该修复的环境可跳过此步。下文从 TileOPs 仓库根目录运行，`ASCEND_SGLANG` 指向框架源码根目录。
+在安装了该版本主仓 NPU 运行环境和 Ascend TileOPs 的独立环境中，从仓库根目录安装[插件](../../integrations/sglang/README.md)。主仓已提供 torch_npu profiler 兼容逻辑。使用 Python 包安装才能发现插件入口。
 
 ```bash
-patch="$PWD/integrations/sglang/patches/torch-npu-2.13.patch"
-git -C "$ASCEND_SGLANG" apply --check "$patch" && git -C "$ASCEND_SGLANG" apply "$patch"
+python -m pip install --no-deps -e integrations/sglang
+unset SGLANG_EXTERNAL_MODEL_PACKAGE SGLANG_PLUGINS
 ```
 
 ### 双卡执行
@@ -123,7 +124,6 @@ git -C "$ASCEND_SGLANG" apply --check "$patch" && git -C "$ASCEND_SGLANG" apply 
 按所在机器的预约规则取得两张卡，进程内设备编号为 0 和 1。先设置 `QWEN72` 指向包含配置、分词器和全部 safetensors 的本地目录。以下命令使用 Bash。
 
 ```bash
-export PYTHONPATH="$PWD/src:$PWD/integrations/sglang/src:$ASCEND_SGLANG/python:${PYTHONPATH:-}"
 python tests/ascend/communication/peer_roundtrip.py
 python tests/ascend/gemm/linear_check.py
 
@@ -165,7 +165,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=16 \
   --chat --prompt '请用一句中文回答，法国和日本的首都分别是什么？' --dtype bfloat16
 ```
 
-本次 72B 输出为“法国的首都是巴黎，日本的首都是东京。”，最后一个 ID 为 151645。下表按相同前缀比较首选 token。脚本同时要求所有首选 token 相同且逐位置余弦相似度均高于 0.99。
+迁移前的独立数值基线使用 Transformers 5.3.0 和同一套 TileOPs 模型权重。原始 72B 输出为“法国的首都是巴黎，日本的首都是东京。”，最后一个 ID 为 151645。下表按相同前缀比较首选 token。脚本同时要求所有首选 token 相同且逐位置余弦相似度均高于 0.99。
 
 | 模型与输入 | HF 精度 | 首选 token 一致 | 最低余弦相似度 |
 |---|---|---:|---:|

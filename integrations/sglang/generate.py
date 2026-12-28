@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 
 
 def main():
@@ -14,7 +13,6 @@ def main():
     args = parser.parse_args()
     if args.tokens <= 0 or not args.prompt:
         parser.error("Need a nonempty prompt and positive token count")
-    os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "tileops_sglang.models"
     import sglang as sgl
 
     prompt = args.prompt
@@ -38,8 +36,8 @@ def main():
         chunked_prefill_size=-1,
         max_prefill_tokens=512,
         disable_radix_cache=True,
-        disable_cuda_graph=True,
-        disable_piecewise_cuda_graph=True,
+        disable_prefill_cuda_graph=True,
+        disable_decode_cuda_graph=True,
         disable_overlap_schedule=True,
         sampling_backend="pytorch",
         skip_server_warmup=True,
