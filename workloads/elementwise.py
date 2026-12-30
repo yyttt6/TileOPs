@@ -431,6 +431,7 @@ _REFERENCES = {
         lambda a, x, y: torch.div(x, y, rounding_mode=a.get("rounding_mode", None)),
         exact_in_storage=lambda a: a.get("rounding_mode") is not None,
     ),
+    "GcdFwdOp": lambda a, x, y: torch.gcd(x, y),
     "RemainderFwdOp": lambda a, x, y: torch.remainder(x, y),
     "PowFwdOp": _in_float32(lambda a, x, y: torch.pow(x, y)),
     "FloorDivideFwdOp": lambda a, x, y: torch.floor_divide(x, y),
@@ -492,6 +493,7 @@ class ElementwiseWorkload(WorkloadBase):
             return fused_gated_verification(inputs[0].dtype)
         if name in {
             "FloorDivideFwdOp",
+            "GcdFwdOp",
             "RemainderFwdOp",
             "WhereFwdOp",
             "ClampFwdOp",

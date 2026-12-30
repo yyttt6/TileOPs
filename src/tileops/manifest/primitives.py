@@ -401,6 +401,11 @@ def random_ids(rng, rows, width, upper):
     return [[rng.randrange(upper) for _ in range(width)] for _ in range(rows)]
 
 
+def bag_indices(rng, batch, features, taps, vocab):
+    """Draw independent rows per feature, allowing repeated IDs in each bag."""
+    return [random_ids(rng, features, taps, vocab) for _ in range(batch)]
+
+
 def sample_indices(rng, n, hi):
     """`n` distinct random values in `[0, hi)`."""
     if not 0 <= n <= hi:
@@ -575,6 +580,7 @@ GENERATORS = {
     "nsa_block_counts": nsa_block_counts,
     "topk_ids": topk_ids,
     "random_ids": random_ids,
+    "indexing.bag_indices": bag_indices,
     "sample_indices": sample_indices,
     "moe.layout_metadata": moe_layout_metadata,
     "moe.masked_routed_metadata": moe_masked_routed_metadata,
@@ -598,6 +604,7 @@ GENERATOR_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "nsa_block_counts": (("Int", "Int", "Int"), "Value"),
     "topk_ids": (("Int", "Int", "Int"), "Value"),
     "random_ids": (("Int", "Int", "Int"), "Value"),
+    "indexing.bag_indices": (("Int", "Int", "Int", "Int"), "Value"),
     "sample_indices": (("Int", "Int"), "Value"),
     "moe.layout_metadata": (("ADT", "Int", "Int"), "Value"),
     "moe.masked_routed_metadata": (("ADT", "Int", "Int"), "Value"),
@@ -621,6 +628,7 @@ GENERATOR_RANKS = {
     "nsa_block_counts": 2,
     "topk_ids": 2,
     "random_ids": 2,
+    "indexing.bag_indices": 3,
     "sample_indices": 1,
     "moe.layout_metadata": 1,
     "moe.masked_routed_metadata": 1,
@@ -643,6 +651,7 @@ GENERATOR_SHAPES = {
     "nsa_block_counts": lambda tokens, heads, selected: (tokens, heads),
     "topk_ids": lambda rows, k, experts: (rows, k),
     "random_ids": lambda rows, width, upper: (rows, width),
+    "indexing.bag_indices": lambda batch, features, taps, vocab: (batch, features, taps),
     "sample_indices": lambda n, hi: (n,),
     "moe.layout_metadata": lambda layout, rows, experts: (
         (rows,) if layout.kind == "contiguous" and layout.metadata_kind == "per_row" else (experts,)
@@ -666,6 +675,7 @@ RANDOM_GENERATORS = frozenset(
         "nsa_block_counts",
         "topk_ids",
         "random_ids",
+        "indexing.bag_indices",
         "sample_indices",
         "causal_topk_indices",
         "attn.sparse_row_indices",

@@ -44,6 +44,30 @@ EmbeddingFwdOp:
     # Each distinct row `input` names is read once.
     func: "tileops._perf.formulas.embedding_roofline"
 
+CategoricalEmbeddingBagFwdOp:
+  family: indexing
+  status: implemented
+  signature:
+    forall: {B: Dim, F: Dim, K: Dim, V: Dim, D: Dim, I: "DType[int32 | int64]", T: "DType[float16 | bfloat16 | float32]", U: "DType[float16 | bfloat16 | float32]"}
+    params:
+      mean_pool: {type: bool, default: false}
+      padding_idx: {type: int, default: -1}
+    inputs:
+      indices: {dtype: I, shape: "[B, F, K]", values: "indexing.bag_indices(B, F, K, V)"}
+      embedding_table: {dtype: T, shape: "[V, D]"}
+      bias: {dtype: U, shape: "[F, D]", optional: true}
+    outputs:
+      output: {dtype: T, shape: "[B, F, D]"}
+    shape_rules:
+    - "B > 0 and F > 0 and K > 0 and V > 0 and D > 0"
+  workloads:
+  - {B: 128, F: 3, K: 3, V: 300000, D: 128, dtype_cases: [{I: int64, T: float16}], label: short-bags}
+  - {B: 512, F: 6, K: 24, V: 150000, D: 256, mean_pool: true, some: [bias], dtype_cases: [{I: int32, T: bfloat16, U: float32}], label: wide-mean}
+  - {B: 257, F: 5, K: 17, V: 4096, D: 97, padding_idx: 0, some: [bias], dtype_cases: [{I: int64, T: float32, U: float32}], label: unaligned-sum}
+  - {B: 256, F: 16, K: 64, V: 8192, D: 64, mean_pool: true, dtype_cases: [{I: int32, T: float32}], label: long-bags}
+  roofline:
+    func: "tileops._perf.formulas.categorical_embedding_bag_roofline"
+
 MaskedScatterFwdOp:
   # Out of place: output = input broadcast with mask, whose true positions take the
   # elements of source in row-major order. The caller passes a source holding at least as

@@ -1089,6 +1089,24 @@ def embedding_roofline(call: CallView) -> tuple[int, int]:
     return flops, moved
 
 
+def categorical_embedding_bag_roofline(call: CallView) -> tuple[int, int]:
+    """Read each distinct non-padding table row once and pool its occurrences."""
+    dims = call.indices
+    padding = dims["padding_idx"]
+    rows = set()
+    flops = 0
+    for batch in call.metadata_values("indices"):
+        for bag in batch:
+            valid = [idx for idx in bag if idx != padding]
+            rows.update(valid)
+            flops += max(len(valid) - 1, 0) + int(bool(valid) and dims["mean_pool"])
+    moved = call.bytes("indices") + len(rows) * dims["D"] * _elem_bytes(call, "embedding_table")
+    if call.present("bias"):
+        flops += dims["B"] * dims["F"]
+        moved += call.bytes("bias")
+    return flops * dims["D"], moved + call.bytes("output")
+
+
 def ngram_hash_roofline(call: CallView) -> tuple[int, int]:
     """Integer hashing only. The context row of each sequence with tokens is read at its N - 1
     history columns and written at the columns the call rewrites: N - 1, or with
