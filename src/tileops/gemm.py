@@ -8,6 +8,7 @@ from tileops._ops.gemm import (
     GEMMINT8W8A8FwdOp,
     GEMMW4A8FwdOp,
     GEMMW4A16FwdOp,
+    GEMMW8A16FwdOp,
     GroupedGEMMFwdOp,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "GEMMINT8W8A8FwdOp",
     "GEMMW4A8FwdOp",
     "GEMMW4A16FwdOp",
+    "GEMMW8A16FwdOp",
     "GroupedGEMMFwdOp",
 ]

@@ -3,6 +3,7 @@
 from tileops._kernels.ascend.moe.fused_topk import AscendFusedTopKKernel
 from tileops._kernels.ascend.moe.grouped_gemm import AscendMoEGroupedGEMMKernel
 from tileops._kernels.ascend.moe.grouped_mxfp4 import AscendMoEGroupedMXFP4Kernel
+from tileops._kernels.ascend.moe.grouped_swiglu_quant import AscendGroupedSwiGLUQuantKernel
 from tileops._kernels.ascend.moe.indexed_expert import (
     AscendIndexedExpertDownKernel,
     AscendIndexedExpertGateUpKernel,
@@ -36,6 +37,7 @@ from tileops._kernels.ascend.moe.shared_expert_mlp import AscendSharedExpertMLPK
 
 __all__ = [
     "AscendFusedTopKKernel",
+    "AscendGroupedSwiGLUQuantKernel",
     "AscendIndexedExpertDownFusedKernel",
     "AscendIndexedExpertDownGroupedKernel",
     "AscendIndexedExpertDownKernel",

@@ -1,4 +1,4 @@
-"""Benchmark TileOPs GEMM, FP8 GEMM, INT8 W8A8 GEMM, W4A8 GEMM and W4A16 GEMM, one case per manifest call, against cuBLAS and the library kernels available for each."""
+"""Benchmark dense and quantized GEMMs against available baselines per manifest call."""
 
 import contextlib
 from typing import Any, Callable, Optional
@@ -21,12 +21,19 @@ from benchmarks.baselines import (
 )
 from benchmarks.timing import bench_kernel, median_busy_ms
 from tileops._utils import get_sm_version
-from tileops.gemm import GEMMFP8FwdOp, GEMMFwdOp, GEMMINT8W8A8FwdOp, GEMMW4A8FwdOp, GEMMW4A16FwdOp
+from tileops.gemm import (
+    GEMMFP8FwdOp,
+    GEMMFwdOp,
+    GEMMINT8W8A8FwdOp,
+    GEMMW4A8FwdOp,
+    GEMMW4A16FwdOp,
+    GEMMW8A16FwdOp,
+)
+from workloads.device import run_device
 from workloads.gemm import (
     GEMMFP8Workload,
     GEMMWorkload,
     dequantize_row_major_w4a16_weight,
-    dequantize_w4a16_weight,
     matmul_fp32_reduction,
 )
 
@@ -550,6 +557,14 @@ def test_gemm_int8_w8a8_bench(case) -> None:
 
         implementations[VLLM_TAG] = vllm_fn
     bench.Runner(op, case).compare(implementations)
+
+
+@pytest.mark.parametrize("case", bench.cases(GEMMW8A16FwdOp), ids=lambda case: case.id)
+def test_gemm_w8a16_bench(case) -> None:
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("requires the Ascend backend")
+    op = GEMMW8A16FwdOp(**case.arguments)
+    bench.Runner(op, case).compare({"torch": case.torch})
 
 
 @pytest.mark.parametrize("case", bench.cases(GEMMW4A16FwdOp), ids=lambda case: case.id)

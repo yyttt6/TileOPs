@@ -733,3 +733,32 @@ MoEGroupedGEMMMXFP4FwdOp:
   - {N: 4096, K: 2048, E: 32, sizes: 'balanced_sizes(24576, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, dtype_cases: [{S: float8_e8m0fnu}], label: dsv4-ep8-32k-down}
   roofline:
     func: tileops._perf.formulas.moe_grouped_gemm_block_scaled_roofline
+
+MoEGroupedGEMMSwiGLUQuantFwdOp:
+  family: moe
+  status: implemented
+  ref_api: workloads.moe.ref_grouped_swiglu_quant
+  signature:
+    forall: {M: Dim, E: Dim, K: Dim, N: Dim}
+    inputs:
+      x: {dtype: int8, shape: "[M, K]", contiguous: true}
+      weight: {dtype: int8, shape: "[E, K, N]", contiguous: true}
+      weight_scale: {dtype: float32, shape: "[E, N]", contiguous: true}
+      x_scale: {dtype: float32, shape: "[M]", contiguous: true}
+      group_ends: {dtype: int32, shape: "[E]", contiguous: true}
+    outputs:
+      y: {dtype: int8, shape: "[M, N // 2]"}
+      scale: {dtype: float32, shape: "[M]"}
+    shape_rules:
+    - "M > 0 and E > 0"
+    - "K > 0 and K % 16 == 0 and K <= 131071"
+    - "N > 0 and N % 32 == 0 and N <= 10240"
+  roofline:
+    # INT8 projection only. N includes both gate and up channels.
+    flops: "2 * M * K * N"
+  workloads:
+  - {M: 64, E: 2, K: 256, N: 512, label: small}
+  - {M: 1009, E: 4, K: 1024, N: 1024, label: uneven}
+  - {M: 512, E: 4, K: 1040, N: 1056, label: tails}
+  - {M: 128, E: 8, K: 7168, N: 4096, label: decode}
+  - {M: 2048, E: 8, K: 7168, N: 4096, label: prefill}

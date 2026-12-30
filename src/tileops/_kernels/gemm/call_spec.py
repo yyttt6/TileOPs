@@ -27,6 +27,8 @@ __all__ = [
     "GEMMW4A8FwdInterface",
     "GEMMW4A16Call",
     "GEMMW4A16FwdInterface",
+    "GEMMW8A16Call",
+    "GEMMW8A16FwdInterface",
     "W4A8RepackCall",
     "W4A8RepackFwdInterface",
     "W4A16RepackCall",
@@ -79,6 +81,18 @@ class GEMMINT8W8A8Call(CallSpec):
     per_channel: bool = False
     out_dtype: Optional[torch.dtype] = None
     has_bias: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class GEMMW8A16Call(CallSpec):
+    """One NN product with per-output-channel INT8 weight dequantization."""
+
+    m: int = 0
+    n: int = 0
+    k: int = 0
+    dtype: torch.dtype | None = None
+    has_offset: bool = False
+    bias_dtype: torch.dtype | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -258,6 +272,23 @@ class GEMMINT8W8A8FwdInterface(KernelInterface):
         Returns:
             A new ``(call.m, call.n)`` tensor in ``call.out_dtype``.
         """
+
+
+class GEMMW8A16FwdInterface(KernelInterface):
+    """An FP16 or BF16 matrix times a per-channel scaled INT8 matrix."""
+
+    request = GEMMW8A16Call
+
+    @abstractmethod
+    def forward(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        offset: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return x @ ((weight + offset) * scale) + bias, rounding weights to x.dtype."""
 
 
 class GEMMW4A16FwdInterface(KernelInterface):

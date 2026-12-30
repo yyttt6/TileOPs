@@ -9,6 +9,7 @@ from workloads.gemm import (
     GEMMINT8W8A8Workload,
     GEMMW4A8Workload,
     GEMMW4A16Workload,
+    GEMMW8A16Workload,
     GEMMWorkload,
     GroupedGEMMWorkload,
 )
@@ -28,5 +29,6 @@ ENTRIES = {
     "GEMMINT8W8A8FwdOp": Entry(GEMMINT8W8A8Workload.from_call),
     "GEMMW4A8FwdOp": Entry(GEMMW4A8Workload.from_call, binder=_prepacked_weight),
     "GEMMW4A16FwdOp": Entry(GEMMW4A16Workload.from_call, binder=_prepacked_weight),
+    "GEMMW8A16FwdOp": Entry(GEMMW8A16Workload),
     "GroupedGEMMFwdOp": Entry(GroupedGEMMWorkload.from_call),
 }

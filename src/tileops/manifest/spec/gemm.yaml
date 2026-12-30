@@ -452,3 +452,44 @@ GEMMW4A8FwdOp:
     # The contraction; one multiply per weight for the group scale; and the epilogue,
     # which scales each result by its channel and its token scale.
     flops: "2 * M * N * K + N * K + 2 * M * N"
+
+GEMMW8A16FwdOp:
+  family: gemm
+  status: implemented
+  ref_api: torch_npu.npu_weight_quant_batchmatmul
+  signature:
+    forall: {M: Dim, K: Dim, N: Dim, T: "DType[float16 | bfloat16]", B: "DType[float16 | float32]"}
+    inputs:
+      x: {dtype: T, shape: "[M, K]", contiguous: true}
+      weight: {dtype: int8, shape: "[K, N]", contiguous: true}
+      scale: {dtype: T, shape: "[N]", contiguous: true}
+      offset: {dtype: T, shape: "[N]", optional: true, contiguous: true}
+      bias: {dtype: B, shape: "[N]", optional: true, contiguous: true}
+    outputs:
+      y: {dtype: T, shape: "[M, N]"}
+    shape_rules:
+    - "M > 0 and K > 0 and N > 0"
+  roofline:
+    flops: "2 * M * N * K + K * N * (2 if present(offset) else 1) + (M * N if present(bias) else 0)"
+  workloads:
+    # Per-channel output, gate, QKV and down projections at decode and short prefill.
+  - {M: 1, K: 2048, N: 2048, some: [offset, bias], dtype_cases: [{T: float16, B: float16}], label: m1-k2048-n2048}
+  - {M: 4, K: 2048, N: 4096, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m4-k2048-n4096}
+  - {M: 8, K: 4096, N: 2048, dtype_cases: [{T: float16}], label: m8-k4096-n2048}
+  - {M: 1, K: 2048, N: 1408, some: [offset], dtype_cases: [{T: float16}], label: m1-k2048-n1408}
+  - {M: 2, K: 5120, N: 1536, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m2-k5120-n1536}
+  - {M: 4, K: 7168, N: 2048, some: [offset, bias], dtype_cases: [{T: float16, B: float16}], label: m4-k7168-n2048}
+  - {M: 8, K: 4096, N: 6400, some: [bias], dtype_cases: [{T: bfloat16, B: float32}], label: m8-k4096-n6400}
+  - {M: 1, K: 4096, N: 4096, some: [offset, bias], dtype_cases: [{T: float16, B: float16}], label: m1-k4096-n4096}
+  - {M: 2, K: 4096, N: 12288, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m2-k4096-n12288}
+  - {M: 4, K: 4096, N: 6144, some: [offset], dtype_cases: [{T: float16}], label: m4-k4096-n6144}
+  - {M: 8, K: 3584, N: 4608, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m8-k3584-n4608}
+  - {M: 16, K: 4096, N: 11008, some: [offset], dtype_cases: [{T: float16}], label: m16-k4096-n11008}
+  - {M: 32, K: 11008, N: 4096, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m32-k11008-n4096}
+  - {M: 64, K: 4096, N: 14336, dtype_cases: [{T: float16}], label: m64-k4096-n14336}
+  - {M: 96, K: 5120, N: 13824, some: [bias], dtype_cases: [{T: bfloat16, B: float32}], label: m96-k5120-n13824}
+  - {M: 128, K: 5120, N: 5120, some: [offset, bias], dtype_cases: [{T: float16, B: float16}], label: m128-k5120-n5120}
+  - {M: 64, K: 14336, N: 4096, some: [offset], dtype_cases: [{T: bfloat16}], label: m64-k14336-n4096}
+  - {M: 1, K: 8192, N: 8192, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m1-k8192-n8192}
+  - {M: 8, K: 8192, N: 10240, some: [offset], dtype_cases: [{T: float16}], label: m8-k8192-n10240}
+  - {M: 32, K: 28672, N: 8192, some: [offset, bias], dtype_cases: [{T: bfloat16, B: float32}], label: m32-k28672-n8192}

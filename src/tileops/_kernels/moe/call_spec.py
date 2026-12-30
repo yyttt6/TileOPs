@@ -29,6 +29,8 @@ __all__ = [
     "MGroupedGEMMFP8Call",
     "MGroupedGEMMFP8FwdInterface",
     "MGroupedGEMMFwdInterface",
+    "MGroupedSwiGLUQuantCall",
+    "MGroupedSwiGLUQuantFwdInterface",
     "PermuteAlignCall",
     "PermuteAlignFwdInterface",
     "PostPermuteCall",
@@ -607,3 +609,30 @@ class MGroupedGEMMMXFP4FwdInterface(KernelInterface):
             ``(call.m, call.n)``, or ``(call.num_groups, call.max_m, call.n)`` when masked, in
             ``bfloat16``.
         """
+
+
+@dataclasses.dataclass(frozen=True)
+class MGroupedSwiGLUQuantCall(CallSpec):
+    """Projection sizes only. Different routings share one kernel entry."""
+
+    m: int = 0
+    k: int = 0
+    n: int = 0
+    experts: int = 0
+
+
+class MGroupedSwiGLUQuantFwdInterface(KernelInterface):
+    """Contiguous INT8 experts with per-token and per-channel scales."""
+
+    request = MGroupedSwiGLUQuantCall
+
+    @abstractmethod
+    def forward(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        x_scale: torch.Tensor,
+        group_ends: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return INT8 gated activations and their FP32 per-row scales."""
