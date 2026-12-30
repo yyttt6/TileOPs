@@ -4,6 +4,7 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -48,6 +49,8 @@ def run(source, jobs, root, label, owner, *, timer="auto", case_plan=None):
         "1800",
         "--timeout",
         "7200",
+        "--segment-summary",
+        str(summary),
         "--receipt",
         str(receipt),
         "--",
@@ -62,8 +65,10 @@ def run(source, jobs, root, label, owner, *, timer="auto", case_plan=None):
     ]
     started = time.monotonic()
     with log.open("x") as stream:
-        completed = subprocess.run(command, cwd=source, stdout=stream, stderr=subprocess.STDOUT)
-    meta = json.loads(receipt.read_text()) if receipt.exists() else {}
+        from guard_policy import guarded
+
+        completed = guarded(command, cwd=source, stdout=stream, stderr=subprocess.STDOUT)
+    meta = json.loads(receipt.read_text()) if receipt.exists() and receipt.stat().st_size else {}
     code = completed.returncode
     if not code and not (
         meta.get("owner") == owner
@@ -102,6 +107,7 @@ def worker(source, plan, summary):
         if plan.get("case_plan"):
             arguments += ["--case-plan", plan["case_plan"]]
         begin = time.monotonic()
+        begin_ns = time.monotonic_ns()
         fatal = None
         try:
             nightly_device.main(arguments)
@@ -110,18 +116,26 @@ def worker(source, plan, summary):
             code = exc.code or 0
         except Exception:
             code, fatal = 1, traceback.format_exc()
+        if not fatal and not code:
+            import torch
+
+            torch.npu.synchronize()
         records.append(
-            dict(op=job["op"], exit_code=code, seconds=time.monotonic() - begin, fatal=fatal)
+            dict(
+                op=job["op"],
+                exit_code=code,
+                begin_ns=begin_ns,
+                end_ns=time.monotonic_ns(),
+                seconds=time.monotonic() - begin,
+                fatal=fatal,
+            )
         )
-        write(summary, dict(records=records, seconds=time.monotonic() - started))
+        write(summary, dict(pid=os.getpid(), records=records, seconds=time.monotonic() - started))
         if fatal:
             return 1
         if code:
             # The controller can start untouched operators in a fresh process.
             break
-        import torch
-
-        torch.npu.synchronize()
         gc.collect()
         torch.npu.empty_cache()
     return 0

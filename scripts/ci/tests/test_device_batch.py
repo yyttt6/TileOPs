@@ -42,7 +42,10 @@ def test_guard_success_requires_complete_private_receipt(monkeypatch, tmp_path, 
             receipt.write_text(json.dumps(meta))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(batch.subprocess, "run", run)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import guard_policy
+
+    monkeypatch.setattr(guard_policy, "guarded", run)
     result = batch.run(
         tmp_path, [dict(op="AbsFwdOp", output=str(tmp_path / "op"))], tmp_path, "batch-0", "owner"
     )

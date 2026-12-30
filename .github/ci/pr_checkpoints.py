@@ -16,6 +16,7 @@ HARNESS_FILES = (
     "pr_performance.py",
     "gemm_selection.py",
     "device_batch.py",
+    "guard_policy.py",
     "nightly_support/session_profile.py",
     "baseline_contracts.py",
     "nightly_device.py",
@@ -205,7 +206,15 @@ def verify(record, evidence, cases, sources, hardware, replay, provenance):
     receipt = safe_child(root, record["guard"])
     raw = receipt.read_bytes()
     g = json.loads(raw)
-    if digest(raw) != record["guard_sha256"] or not valid_guard(g):
+    if digest(raw) != record["guard_sha256"]:
+        raise ValueError("Guard checksum mismatch")
+    if g.get("observation_schema") is not None:
+        from guard_policy import valid_guard as complete
+        from guard_policy import valid_segment
+
+        if not (complete(g) or valid_segment(g, record["op"])):
+            raise ValueError("No verified operator interval")
+    elif not valid_guard(g):
         raise ValueError("Invalid guard")
     # The guard must protect the batch that explicitly listed this exact output path.
     label = receipt.name.removesuffix(".guard.json")
@@ -215,7 +224,10 @@ def verify(record, evidence, cases, sources, hardware, replay, provenance):
         j["op"] == record["op"] and Path(j["output"]).resolve() == target.resolve()
         for j in plan["jobs"]
     )
-    summary = read(receipt.with_name(label + ".summary.json"))
+    summary_path = receipt.with_name(label + ".summary.json")
+    if g.get("segments") and digest(summary_path.read_bytes()) != g["summary_sha256"]:
+        raise ValueError("Modified worker timing summary")
+    summary = read(summary_path)
     assert any(
         r["op"] == record["op"] and r["exit_code"] == 0 and r["fatal"] is None
         for r in summary["records"]
@@ -373,6 +385,22 @@ def measure(args):
 
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    from guard_policy import cancellation, event, verify_environment
+
+    with cancellation(out):
+        try:
+            verify_environment()
+            return run_measurement(
+                args, root, harness, out, pr, comparison_identity, replay_coverage, run_batch
+            )
+        except Exception as exc:
+            event(out, "failed", reason=str(exc)[:300])
+            raise
+
+
+def run_measurement(args, root, harness, out, pr, comparison_identity, replay_coverage, run_batch):
+    from guard_policy import event, fd_visibility_failure, guarded, valid_segment, verify_report
+
     origin = out.name
     run_id = os.environ["GITHUB_RUN_ID"]
     assert origin == run_id + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
@@ -390,33 +418,47 @@ def measure(args):
     if not plan["operators"]:
         (out / "summary.md").write_text("No affected Ascend operators detected.\n")
         return
-    with (out / "__list__.log").open("x") as log:
-        subprocess.run(
-            [
-                "npu-guard",
-                "run",
-                "--owner",
-                f"pr/{run_id}/__list__",
-                "--wait",
-                "1800",
-                "--timeout",
-                "7200",
-                "--",
-                sys.executable,
-                str(harness / "nightly_device.py"),
-                "--source",
-                str(root),
-                "--op",
-                "__list__",
-                "--output",
-                str(out / "registered.json"),
-                "--verify-measured-output",
-            ],
-            cwd=root,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=True,
-        )
+    for attempt in range(2):
+        receipt = out / f"__list__-{attempt}.guard.json"
+        registration = out / f"registered-{attempt}.json"
+        with (out / f"__list__-{attempt}.log").open("x") as log:
+            result = guarded(
+                [
+                    "npu-guard",
+                    "run",
+                    "--owner",
+                    f"pr/{run_id}/__list__",
+                    "--wait",
+                    "1800",
+                    "--timeout",
+                    "7200",
+                    "--receipt",
+                    str(receipt),
+                    "--",
+                    sys.executable,
+                    str(harness / "nightly_device.py"),
+                    "--source",
+                    str(root),
+                    "--op",
+                    "__list__",
+                    "--output",
+                    str(registration),
+                    "--verify-measured-output",
+                ],
+                cwd=root,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        if result.returncode == 0:
+            registration.replace(out / "registered.json")
+            break
+        if (
+            attempt
+            or not receipt.is_file()
+            or not fd_visibility_failure(result.returncode, read(receipt))
+        ):
+            raise RuntimeError(f"PR listing guard failed: {result.returncode}")
+        event(out, "retry", op="__list__")
     reg = read(out / "registered.json")
     cases = reg["cases"]
     if args.operators:
@@ -561,19 +603,47 @@ def measure(args):
             timer="auto",
             case_plan=str(case_plan) if case_plan else None,
         )
-        assert report["code"] == 0 and valid_guard(report["guard"]), (
-            f"{label}: invalid host-guard result {report['code']}"
-        )
+        verify_report(report, out / f"{label}.summary.json", f"pr/{run_id}/{label}")
+        if set(r["op"] for r in report["worker"]["records"]) != {j["op"] for j in jobs} or any(
+            r.get("exit_code") or r.get("fatal") for r in report["worker"]["records"]
+        ):
+            raise ValueError(f"{label}: worker failed")
         for (op, ids, partial), job in zip(group, jobs, strict=True):
             target = Path(job["output"])
+            selected = report
+            if report["code"] and not valid_segment(report["guard"], op):
+                outcome = read(target / "result.json")
+                if (
+                    outcome.get("status") != "passed"
+                    or outcome.get("source_changed") is not False
+                    or outcome.get("failed") != 0
+                ):
+                    raise ValueError(f"{label}: invalid result for {op}")
+                retry_label = f"{label}-retry-{op}"
+                event(out, "retry", op=op, batch=label)
+                target = out / "retry" / retry_label / op
+                target.parent.mkdir(parents=True, exist_ok=False)
+                owner = f"pr/{run_id}/{retry_label}"
+                selected = run_batch(
+                    root,
+                    [dict(op=op, output=str(target))],
+                    out,
+                    retry_label,
+                    owner,
+                    timer="auto",
+                    case_plan=str(case_plan) if case_plan else None,
+                )
+                verify_report(selected, out / f"{retry_label}.summary.json", owner)
+                if selected["code"] != 0:
+                    raise ValueError(f"{label}: exhausted visibility retry for {op}")
             record = dict(
                 op=op,
                 cases=ids,
                 origin=origin,
                 commit=prov["commit"],
                 directory=str(target.relative_to(out)),
-                guard=Path(report["guard_receipt"]).name,
-                guard_sha256=report["guard_sha256"],
+                guard=Path(selected["guard_receipt"]).name,
+                guard_sha256=selected["guard_sha256"],
                 sources_sha256=fingerprint(sources),
                 rows_sha256=digest((target / "results.jsonl").read_bytes()),
                 scope="case-sample" if partial else "all-cases",

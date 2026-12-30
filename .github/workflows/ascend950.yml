@@ -92,7 +92,7 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/prior-checkpoints.zip"
             CHECKPOINTS=ci-harness/.github/ci/pr_checkpoints.py
             if [[ ! -f "$CHECKPOINTS" ]]; then CHECKPOINTS=.github/ci/pr_checkpoints.py; fi
-            echo "27870d5e5039505798c9f91733256ea4e01ae96569a54bfdcd953e365332e754  $CHECKPOINTS" | sha256sum --check
+            echo "b24e413532222ecb9b1c1c564f710f251282b6e3f3d1260d213e3a9375f7a25b  $CHECKPOINTS" | sha256sum --check
             env -u GH_TOKEN python -I -S "$CHECKPOINTS" index "$RUNNER_TEMP/prior-checkpoints.zip" "$sha" "$RUNNER_TEMP/prior-checkpoints.json"
             echo "Prepared checkpoint index from run $id, artifact $artifact"
             break
@@ -328,8 +328,8 @@ jobs:
           python ci-harness/scripts/ci/seed_pr_cache.py --cache-root /opt/tileops-ci/server2-20261030/cache --report "$RUNNER_TEMP/pr-cache.json"
           CHECKPOINTS=ci-harness/.github/ci/pr_checkpoints.py
           if [[ ! -f "$CHECKPOINTS" ]]; then CHECKPOINTS=.github/ci/pr_checkpoints.py; fi
-          echo "27870d5e5039505798c9f91733256ea4e01ae96569a54bfdcd953e365332e754  $CHECKPOINTS" | sha256sum --check
-          python -I "$CHECKPOINTS" measure --cache "$RUNNER_TEMP/pr-cache.json" --toolchain "$RUNNER_TEMP/pr-toolchain.json" --prior baseline-cache/data/baseline-cache/prior-checkpoints.json --operators "$MANUAL_OPERATORS" --base "$PR_BASE" --baseline baseline-cache/data/baseline-cache/snapshot.json --output "/opt/tileops-ci/server2-20261030/pr-evidence-v010/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "b24e413532222ecb9b1c1c564f710f251282b6e3f3d1260d213e3a9375f7a25b  $CHECKPOINTS" | sha256sum --check
+          exec python -I "$CHECKPOINTS" measure --cache "$RUNNER_TEMP/pr-cache.json" --toolchain "$RUNNER_TEMP/pr-toolchain.json" --prior baseline-cache/data/baseline-cache/prior-checkpoints.json --operators "$MANUAL_OPERATORS" --base "$PR_BASE" --baseline baseline-cache/data/baseline-cache/snapshot.json --output "/opt/tileops-ci/server2-20261030/pr-evidence-v010/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -431,7 +431,7 @@ jobs:
           export ASCEND950_GOLDEN_CACHE_MAX_BYTES=412316860416
           export ASCEND950_GOLDEN_CACHE_MIN_FREE_BYTES=214748364800
           TORCH_DEVICE_BACKEND_AUTOLOAD=0 python /opt/tileops-ci/server2-20261030/config/check-toolchain-v1.py --lock /opt/tileops-ci/server2-20261030/config/toolchain-v1.lock.json --output "$RUNNER_TEMP/toolchain-npu.json"
-          python /opt/tileops-ci/server2-20261030/config/device-job.py "$PWD" "$RUNNER_TEMP/device-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          exec python /opt/tileops-ci/server2-20261030/config/device-job.py "$PWD" "$RUNNER_TEMP/device-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
