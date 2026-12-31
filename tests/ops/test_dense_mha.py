@@ -8,7 +8,10 @@ from workloads.device import run_device
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(("q_len", "kv_len"), [(128, 128), (7168, 2048), (4097, 4096), (4097, 256)])
+@pytest.mark.parametrize(
+    ("q_len", "kv_len"),
+    [(128, 128), (256, 128), (1024, 1024), (7168, 2048), (4224, 384), (4097, 4096), (4097, 256)],
+)
 def test_dense_mha(q_len, kv_len):
     device = torch.device(run_device())
     if device.type != "npu":
