@@ -1100,7 +1100,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
     @T.macro
     def update_output(
         pv,
-        accum,
+        prior_slot,
         output,
         alpha,
         denominator,
@@ -1142,7 +1142,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     if first:
                         updated = current
                     else:
-                        prev = S.vld(accum[r, c], "NORM")
+                        prev = S.vld(pv[prior_slot, r, c], "NORM")
                         if packed_d128 or (VECTOR_UPDATE and last):
                             result = S.alloc_local((1,), "float32")
                             result[0] = prev
@@ -1159,7 +1159,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         bf16 = S.vcvt(normalized, out_dtype, full)
                         S.vsts(output[r, c], bf16, full, "PK_B32")
                     else:
-                        S.vsts(accum[r, c], updated, full, "NORM_B32")
+                        S.vsts(pv[2, r, c], updated, full, "NORM_B32")
 
     window_blocks = (1 + (window_left + BC - 1) // BC) if packed and window_left >= 0 else 2
 
@@ -1233,8 +1233,8 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         score = T.alloc_shared((3, ROWS, BC), "float32")
         prob = T.alloc_shared((2, ROWS + 1, BC), out_dtype)
         T.annotate_layout({prob: make_ascend_compact_nz_layout(prob)})
-        pv = T.alloc_shared((2, ROWS, D0), "float32")
-        accum = T.alloc_shared((ROWS, D0), "float32")
+        # Slots 0 and 1 receive PV in turn. Slot 2 holds the running sum.
+        pv = T.alloc_shared((3, ROWS, D0), "float32")
         maximum = T.alloc_shared((pv_lag, ROWS), "float32")
         denominator = T.alloc_shared((pv_lag, ROWS), "float32")
         alpha = T.alloc_shared((pv_lag, ROWS), "float32")
@@ -1526,6 +1526,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     tile = output_task * num_cores + cid
                     last = okv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len) - 1
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 9 + g % 2)
+                    # A multi-tile row starts with PV itself. Hold the first slot
+                    # until the second tile consumes it, avoiding a full UB copy.
+                    prior_slot = T.if_then_else(okv == 1, (g + 1) % 2, 2) if partial else 2
                     if last:
                         T.ascend_wait_flag("MTE3_V", 2)
                         if call.has_sinks and not cache_sinks:
@@ -1538,7 +1541,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         if okv == 0:
                             update_output(
                                 pv,
-                                accum,
+                                prior_slot,
                                 output,
                                 alpha,
                                 denominator,
@@ -1553,7 +1556,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         else:
                             update_output(
                                 pv,
-                                accum,
+                                prior_slot,
                                 output,
                                 alpha,
                                 denominator,
@@ -1565,10 +1568,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                                 False,
                                 True,
                             )
-                    elif okv == 0:
+                    elif not partial and okv == 0:
                         update_output(
                             pv,
-                            accum,
+                            prior_slot,
                             output,
                             alpha,
                             denominator,
@@ -1580,10 +1583,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             True,
                             False,
                         )
-                    else:
+                    elif okv != 0:
                         update_output(
                             pv,
-                            accum,
+                            prior_slot,
                             output,
                             alpha,
                             denominator,
@@ -1595,7 +1598,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             False,
                             False,
                         )
-                    T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + g % 2)
+                    if partial and okv == 1:
+                        T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + (g + 1) % 2)
+                    if not partial or last or okv != 0:
+                        T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + g % 2)
                     if last:
                         T.assume(0 <= tile < TASKS)
                         request = tile // (num_heads * M_TILES)
