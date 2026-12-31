@@ -77,6 +77,42 @@ package under [`integrations/<engine>/`](../../integrations/), released beside `
 
 → Rules: [testing.md §Model tests](testing.md#model-tests)
 
+### Selecting a model from a backend
+
+A backend can register a decoder from the same `tileops.backends` entry point that
+registers its device detector. For example, an Ascend backend can add this call
+after registering its `ascend950` detector. The class path below is illustrative.
+
+```python
+from tileops.models import register_model
+
+register_model(
+    "qwen3_8", "ascend950", "tileops_ascend.models.qwen3_8:AscendQwen3_8ForCausalLM"
+)
+```
+
+`resolve_model_cls` looks up the class without constructing a decoder. A direct
+class object also works. For a first test, a backend can register
+`"tileops.models.qwen3_8:Qwen3_8ForCausalLM"` to reuse the host implementation.
+
+```python
+from tileops.models import create_model, resolve_model_cls
+
+cls = resolve_model_cls("qwen3_8", device="npu:0")
+model = create_model(
+    "qwen3_8", config, device="npu:0", max_seq_len=2048, cuda_graph=False
+)
+assert type(model) is cls
+```
+
+Here `config` is a `Qwen3_8Config`. The factory passes it and the options to the
+selected constructor. Direct class calls and `from_pretrained` keep their existing
+behavior. As with ops, an explicit `target` takes precedence over the process
+default and device detection. It only selects the model class. Ops inside the
+model dispatch independently. An external target must register each model it
+serves. Duplicate registrations fail, and a failed entry point rolls back its
+registrations. Engine-specific cache handling belongs in the integration package.
+
 ## Benchmark
 
 Benchmarks consume the same workload reference and verification contract as tests,

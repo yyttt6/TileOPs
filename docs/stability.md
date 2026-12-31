@@ -8,10 +8,11 @@ This page defines what TileOPs supports as public API and what a release may cha
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `tileops`                | The family modules, `Op`, and the backend names it re-exports.                                                   |
 | `tileops.<family>`       | The ops of one family, and the value types their constructors take (for example `tileops.moe.MaskedLayoutSpec`). |
-| `tileops.backend`        | Target selection and registration of out-of-tree kernels.                                                        |
+| `tileops.backend`        | Target selection and registration of out-of-tree kernels and models.                                             |
 | `tileops.authoring`      | The classes code outside TileOPs uses to write a new op.                                                         |
 | `tileops.manifest`       | The names in its `__all__`, the `tileops.manifest.primitives` module, and the spec format.                       |
 | `tileops.trace`          | The in-kernel timeline tracer.                                                                                   |
+| `tileops.models`         | Explicit model registration, class resolution and construction.                                                  |
 | `tileops.models.<model>` | One model and its config.                                                                                        |
 
 A name is public when it is listed in the `__all__` of a public module.

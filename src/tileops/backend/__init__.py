@@ -62,6 +62,7 @@ from tileops.backend._dispatch import (
     default_target,
     load_failures,
     registered_targets,
+    select_target,
     set_default_target,
 )
 from tileops.backend._errors import (
@@ -84,6 +85,8 @@ from tileops.backend._registry import (
     register_detector,
     register_device_facts,
     register_kernel_builder,
+    register_model,
+    registered_model,
 )
 
 __all__ = [
@@ -104,6 +107,9 @@ __all__ = [
     "register_detector",
     "register_device_facts",
     "register_kernel_builder",
+    "register_model",
+    "registered_model",
     "registered_targets",
+    "select_target",
     "set_default_target",
 ]

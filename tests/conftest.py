@@ -583,6 +583,7 @@ def isolated_registry():
     """An empty kernel registry for the test, restored afterwards."""
     state = _registry.snapshot()
     _registry.DETECTORS.clear()
+    _registry.MODELS.clear()
     _registry.BUILDERS.clear()
     _registry.LOAD_FAILURES.clear()
     _registry.default_target = None

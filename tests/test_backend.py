@@ -296,13 +296,57 @@ def test_backends_load_in_a_fixed_order(installed):
     assert [line.split()[0] for line in failures] == ["alpha", "zeta"]
 
 
+def test_model_factory_discovers_a_backend_before_any_op(installed):
+    from tileops.models import create_model, register_model, resolve_model_cls
+
+    def load():
+        backend.register_detector("example", lambda device: device == torch.device("cpu:2"))
+        register_model("qwen3_8", "example", "collections:UserDict")
+
+    installed(example=load)
+    cls = resolve_model_cls("qwen3_8", device="cpu:2")
+    config = {"depth": 2}
+    model = create_model("qwen3_8", config, device="cpu:2", max_seq_len=16)
+    assert type(model) is cls
+    assert (model["depth"], model["device"], model["max_seq_len"]) == (2, "cpu:2", 16)
+    assert backend.default_target() is None
+
+
+def test_model_factory_honours_the_target_without_changing_the_concrete_class():
+    from tileops.models import register_model, resolve_model_cls
+    from tileops.models.qwen3_8 import Qwen3_8ForCausalLM
+
+    register_model("qwen3_8", "external", dict)
+    assert resolve_model_cls("qwen3_8", device="cpu") is Qwen3_8ForCausalLM
+    backend.set_default_target("external")
+    assert resolve_model_cls("qwen3_8", device="cpu") is dict
+    assert resolve_model_cls("qwen3_8", device="cpu", target=BUILTIN) is Qwen3_8ForCausalLM
+    with pytest.raises(BackendError, match="qwen3_5_moe.*external"):
+        resolve_model_cls("qwen3_5_moe", device="cpu")
+
+
+def test_model_registration_rejects_duplicates_and_resolves_only_the_selected_path():
+    from tileops.models import register_model, resolve_model_cls
+
+    register_model("other", "external", "types:FunctionType")
+    register_model("bad", "external", "types:Missing")
+    with pytest.raises(BackendError, match="already registered"):
+        register_model("other", "external", dict)
+    with pytest.raises(BackendError, match="module:Class"):
+        register_model("broken", "external", "missing_separator")
+    assert resolve_model_cls("other", device="cpu", target="external") is type(fake_build_kernel)
+    with pytest.raises(BackendError, match="does not name a model class"):
+        resolve_model_cls("bad", device="cpu", target="external")
+
+
 def test_a_backend_that_fails_midway_registers_nothing(installed):
     """A half-registered backend would advertise ops its distribution never finished."""
 
     def half():
         backend.register_detector("half", lambda device: True)
         backend.register_kernel_builder("LayerNormFwdOp", "half", fake_build_kernel)
-        raise RuntimeError("failed after registering two things")
+        backend.register_model("decoder", "half", dict)
+        raise RuntimeError("failed during registration")
 
     installed(
         half=half,
@@ -313,6 +357,8 @@ def test_a_backend_that_fails_midway_registers_nothing(installed):
         assert backend.registered_targets("RMSNormFwdOp") == ["intact"]
     assert backend.registered_targets("LayerNormFwdOp") == []
     assert "half" not in backend.registered_targets()
+    with pytest.raises(BackendError, match="No model registered"):
+        backend.registered_model("decoder", "half")
 
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])

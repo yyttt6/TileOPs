@@ -17,6 +17,7 @@ from tileops.backend._errors import BackendError
 from tileops.backend._protocol import BuildKernel, DetectFn, ReadDeviceFacts, Target
 
 DETECTORS: dict[str, DetectFn] = {}
+MODELS: dict[tuple[str, str], type | str] = {}
 BUILDERS: dict[tuple[str, str], BuildKernel] = {}
 # Kernel implementations a backend added to an op, ``{op: {key: implementation}}``.
 REGISTERED_KERNEL_TYPES: dict[str, dict[str, type]] = {}
@@ -97,6 +98,42 @@ def register_kernel_builder(op: str, target: str, build_kernel: BuildKernel) -> 
         BUILDERS[(op, target)] = build_kernel
 
 
+def register_model(architecture: str, target: str, model_cls: type | str) -> None:
+    """Associate a backend model class or lazy ``module:Class`` path with an architecture.
+
+    Register from the backend entry point so that a failed import rolls back models
+    together with detectors and kernel builders.
+    """
+    if not isinstance(architecture, str) or not architecture.strip():
+        raise BackendError("Expected a model architecture name")
+    if not isinstance(target, str) or not target.strip():
+        raise BackendError("Expected a backend target name")
+    if isinstance(model_cls, str):
+        module, _, name = model_cls.partition(":")
+        if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+            raise BackendError(f"Expected module:Class, got {model_cls!r}")
+    elif not isinstance(model_cls, type):
+        raise BackendError("Expected a model class or module:Class")
+    key = (architecture, target)
+    with _LOCK:
+        if key in MODELS:
+            raise BackendError(f"Model {key!r} is already registered to {MODELS[key]!r}")
+        MODELS[key] = model_cls
+
+
+def registered_model(architecture: str, target: str) -> type | str:
+    """Return the registration for this exact pair without importing the model module."""
+    ensure_loaded()
+    with _LOCK:
+        try:
+            return MODELS[architecture, target]
+        except KeyError:
+            raise BackendError(
+                f"No model registered for architecture {architecture!r} on target {target!r}"
+                f"{load_failure_suffix()}"
+            ) from None
+
+
 def register_kernel_type(op: str, key: str, kernel_type: type) -> None:
     """Add *kernel_type* to *op* under *key*, beside the in-tree implementations.
 
@@ -167,13 +204,15 @@ def known_targets() -> set[str]:
     A target with no detector never wins by detection but stays reachable by ``target=``.
     """
     with _LOCK:
-        return set(DETECTORS) | {target for _, target in BUILDERS}
+        return (
+            set(DETECTORS) | {target for _, target in BUILDERS} | {target for _, target in MODELS}
+        )
 
 
 def ensure_loaded() -> None:
     """Import every declared backend module, once.
 
-    Called when the first op is constructed, which is before any traced region.
+    Called before the first op is constructed or a model class is selected.
     """
     global _loaded
     if _loaded:  # fast path: one bool read, no lock
@@ -234,6 +273,7 @@ class RegistryState(NamedTuple):
     """What `snapshot` captures, named so `restore` cannot mis-order it."""
 
     detectors: dict[str, DetectFn]
+    models: dict[tuple[str, str], type | str]
     builders: dict[tuple[str, str], BuildKernel]
     registered_kernel_types: dict[str, dict[str, type]]
     device_facts: dict[str, ReadDeviceFacts]
@@ -250,6 +290,7 @@ def snapshot() -> RegistryState:
     with _LOCK:
         return RegistryState(
             detectors=dict(DETECTORS),
+            models=dict(MODELS),
             builders=dict(BUILDERS),
             registered_kernel_types={
                 op: dict(added) for op, added in REGISTERED_KERNEL_TYPES.items()
@@ -267,6 +308,8 @@ def restore(state: RegistryState) -> None:
     with _LOCK:
         DETECTORS.clear()
         DETECTORS.update(state.detectors)
+        MODELS.clear()
+        MODELS.update(state.models)
         BUILDERS.clear()
         BUILDERS.update(state.builders)
         REGISTERED_KERNEL_TYPES.clear()
