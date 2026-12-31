@@ -16,3 +16,5 @@ def register() -> None:
     ModelRegistry.register_model(
         "TileOpsQwen3_8ForCausalLM", "tileops_vllm.models.qwen3_8:TileOpsQwen3_8ForCausalLM"
     )
+    for name in ("TileOpsQwen2ForCausalLM", "TileOpsQwen3ForCausalLM"):
+        ModelRegistry.register_model(name, f"tileops_vllm.models.qwen:{name}")

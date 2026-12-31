@@ -8,6 +8,7 @@ FP32 logits as in the earlier adapter, add `"head_dtype": "float32"` to
 `hf_overrides` in both runs. The decoder reads its settings from the checkpoint.
 
 For another device, see [registering a decoder and a vLLM adapter](BACKENDS.md).
+For dense Qwen2.5 and Qwen3 on Ascend 950, see the [external adapter example](examples/ascend/README.md).
 The launch settings below apply to the built-in NVIDIA adapter.
 
 ## Run

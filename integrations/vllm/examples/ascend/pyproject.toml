@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tileops-ascend-vllm"
+version = "0.1.0"
+description = "Ascend 950 dense Qwen example for the TileOPs vLLM backend factory"
+requires-python = ">=3.12"
+dependencies = ["tileops-ascend", "tileops-vllm"]
+
+[project.entry-points."tileops.backends"]
+ascend950_qwen = "tileops_ascend_vllm"
+
+[project.entry-points."tileops_vllm.adapters"]
+"qwen2.ascend950" = "tileops_ascend_vllm.adapter:AscendQwenAdapter"
+"qwen3.ascend950" = "tileops_ascend_vllm.adapter:AscendQwenAdapter"
+
+[tool.setuptools.packages.find]
+where = ["src"]
