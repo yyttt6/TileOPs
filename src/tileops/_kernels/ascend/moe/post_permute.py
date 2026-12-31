@@ -20,6 +20,8 @@ def _build(tokens, top_k, hidden, rows, dtype, out_dtype, scale):
     if tokens < 32:
         channels = min(channels, max(64, ((hidden * tokens + 4095) // 4096) * 64))
     channels = min(channels, max(64, (32768 // max(1, top_k) // 64) * 64))
+    if tokens == 1 and hidden == 2048 and top_k == 8 and dtype == "bfloat16":
+        channels = 256
     tiles = (hidden + channels - 1) // channels
     routes = min(top_k, 32)
     blocks = (top_k + routes - 1) // routes

@@ -17,6 +17,9 @@ if T is not None:
     @functools.lru_cache(maxsize=128)
     def build(batch, heads, dk, dv, dtype, scale):
         columns = 16 if batch * heads < 16 else 32
+        # A larger state tile amortizes the query and key loads across value columns.
+        if dtype == "bfloat16" and dk == dv == 128 and batch * heads >= 8:
+            columns = 64 if batch * heads <= 32 else 128
         keys = tilelang.next_power_of_2(dk)
         kp = (dk + 15) // 16 * 16
         tiles = (dv + columns - 1) // columns

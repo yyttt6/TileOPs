@@ -60,7 +60,10 @@ def _make_nsa_compressed_varlen_kernel(
     assert block_size > 0 and num_blocks > 0
     assert dtype in ("float16", "bfloat16")
     head_tile = 16
-    vector_rows = 8
+    # For this profile each token contributes 16 rows per KV head.
+    # Eight adjacent positions with the same closed chunks fill a 128-row tile.
+    grouped = (heads, heads_kv, dim_k, dim_v, block_size, num_blocks) == (32, 2, 128, 128, 32, 32)
+    vector_rows = 64 if grouped else 8
     key_tile = 32
     softmax_tile = 64
     head_groups = heads // heads_kv // head_tile
@@ -125,6 +128,46 @@ def _make_nsa_compressed_varlen_kernel(
                     dist="PK_B32",
                     extent=16,
                 )
+
+    @T.macro
+    def parallel_softmax(scores, maximum, alpha, block_sum, probabilities, valid, first):
+        # One FP32 vector contains four tokens by sixteen query heads.
+        with T.SimdVF():
+            full = T.simd.pset(32, "PAT_ALL")
+            packed_mask = T.simd.pset(16, "PAT_VL64")
+            neg = T.simd.vdup(-T.infinity("float32"), "float32", full)
+            zero = T.simd.vdup(T.float32(0), "float32", full)
+            high = T.simd.alloc_var("float32")
+            if first:
+                high = neg
+            else:
+                prior = T.simd.vld(maximum[0])
+                high = prior
+            for row in T.serial(valid):
+                raw = T.simd.vmuls(T.simd.vld(scores[row, 0]), scale, full)
+                high = T.simd.vmax(high, raw, full)
+            if not first:
+                T.simd.vsts(alpha[0], T.simd.vexpdif(prior, high, full), full)
+            T.simd.vsts(maximum[0], high, full)
+            total = T.simd.alloc_var("float32")
+            total = zero
+            for key in T.serial(32):
+                x = T.simd.vmuls(T.simd.vld(scores[key, 0]), scale, full)
+                keep = T.simd.update_mask(64 * T.min(1, T.max(0, valid - key)), 32)
+                p = T.simd.vexpdif(T.simd.vsel(x, neg, keep), high, full)
+                total = T.simd.vadd(total, p, full)
+                y = T.simd.vcvt(p, dtype, full, round="ROUND_R", sat=False, part=0)
+                packed = T.simd.vpack(T.reinterpret(y, "uint32x64"), part=0)
+                T.simd.vsstb(
+                    T.reinterpret(packed, dtype + "x128"),
+                    probabilities[key, 0],
+                    T.int32(33 << 16),
+                    packed_mask,
+                )
+            T.simd.vsts(block_sum[0], total, full)
+
+    if grouped:
+        return _grouped_chunks(dtype, parallel_softmax, normalize_rows)
 
     @T.prim_func
     def main(
@@ -407,6 +450,211 @@ def _make_nsa_compressed_varlen_kernel(
     return main
 
 
+def _grouped_chunks(dtype: str, softmax_simd, normalize_rows):
+    """Use packed request offsets directly, preserving the token order of both outputs.
+
+    A permutation of token_indices changes the old kernel's work order only.
+    Each job here covers the same token positions in offset order. The final
+    token of a 32-token chunk can already see that chunk, so each group
+    starts one position before a multiple of eight.
+    """
+    heads, heads_kv, dim_k, dim_v = 32, 2, 128, 128
+    group = 8
+    tokens = T.dynamic("tokens")
+    batch = T.dynamic("batch")
+    chunk_num = T.dynamic("chunk_num")
+    vector_rows = group * 8
+    halves = group // 2
+    stats = max(64, vector_rows)
+    bm = group * 16
+
+    @T.prim_func
+    def main(
+        q: T.Tensor((tokens, heads, dim_k), dtype),
+        k_cmp: T.Tensor((chunk_num, heads_kv, dim_k), dtype),
+        v_cmp: T.Tensor((chunk_num, heads_kv, dim_v), dtype),
+        offsets: T.Tensor((batch + 1,), "int32"),
+        chunk_offsets: T.Tensor((batch + 1,), "int32"),
+        token_indices: T.Tensor((tokens, 2), "int32"),
+        output: T.Tensor((tokens, heads, dim_v), dtype),
+        lse: T.Tensor((heads, tokens), "float32"),
+    ):
+        with T.MixedKernel(32, sids=2) as (bx, sid):
+            q2 = T.view(q, (tokens, 4096))
+            out2 = T.view(output, (tokens, 4096))
+            q_l1 = T.alloc_l1((bm, 128), dtype)
+            k_l1 = T.alloc_l1((32, 128), dtype)
+            v_l1 = T.alloc_l1((128, 32), dtype)
+            p_l1 = T.alloc_l1((32, bm), dtype)
+            key_a = T.alloc_l0a((32, 128), dtype)
+            query_b = T.alloc_l0b((bm, 128), dtype)
+            prob_a = T.alloc_l0a((32, bm), dtype)
+            value_b = T.alloc_l0b((128, 32), dtype)
+            scores_c = T.alloc_l0c((32, bm), "float32")
+            pv_c = T.alloc_l0c((bm, 128), "float32")
+            qu = T.alloc_shared((vector_rows, 128), dtype)
+            qr = T.view(qu, (halves, 2048))
+            scores = T.alloc_shared((32, vector_rows), "float32")
+            probabilities = T.alloc_shared((33, vector_rows), dtype)
+            partial = T.alloc_shared((vector_rows, 128), "float32")
+            numerator = T.alloc_shared((vector_rows, 128), "float32")
+            result = T.alloc_shared((vector_rows, 128), dtype)
+            result_rows = T.view(result, (halves, 2048))
+            maximum = T.alloc_shared((stats,), "float32")
+            alpha = T.alloc_shared((vector_rows,), "float32")
+            denominator = T.alloc_shared((stats,), "float32")
+            block_sum = T.alloc_shared((vector_rows,), "float32")
+            lse_values = T.alloc_shared((16, 8), "float32")
+            logrows = T.view(lse_values, (128,))
+            T.annotate_buffer_versions(
+                {
+                    qu: 1,
+                    qr: 1,
+                    maximum: 1,
+                    denominator: 1,
+                    numerator: 1,
+                    partial: 1,
+                    probabilities: 1,
+                    scores: 1,
+                    result: 1,
+                    result_rows: 1,
+                }
+            )
+            T.annotate_layout({probabilities: make_ascend_compact_nz_layout(probabilities)})
+            task = T.alloc_var("int32", init=bx)
+            for b in T.serial(batch):
+                n = offsets[b + 1] - offsets[b]
+                # Each position p sees (p+1)//32 closed chunks. Shift by one
+                # before grouping so every valid token in a tile agrees.
+                jobs = T.ceildiv(n + 1, group) * 2
+                while task < jobs:
+                    head = task % 2
+                    start = (task // 2) * group - 1
+                    lo = T.max(0, start)
+                    end = T.min(n, start + group)
+                    row = offsets[b] + lo + sid * halves
+                    live = T.max(0, T.min(halves, end - lo - sid * halves))
+                    closed = (start + 1) // 32
+                    if closed > 0:
+                        if live < halves:
+                            with T.SimdVF():
+                                T.fill(qu, T.cast(0, dtype))
+                        if live > 0:
+                            T.copy(
+                                q2[row : row + live, head * 2048 : head * 2048 + 2048], qr[:live, :]
+                            )
+                        T.dual_copy(qu, q_l1)
+                        begin = chunk_offsets[b]
+                        count = T.min(32, closed)
+                        T.copy(k_cmp[begin : begin + count, head, :], k_l1)
+                        T.copy(v_cmp[begin : begin + count, head, :], v_l1, transpose=True)
+                        T.copy(k_l1, key_a)
+                        T.copy(q_l1, query_b)
+                        T.gemm(key_a, query_b, scores_c, transpose_B=True, clear_accum=True)
+                        T.dual_copy(scores_c, scores)
+                        softmax_simd(
+                            scores, maximum, alpha, denominator, probabilities, count, True
+                        )
+                        T.dual_copy(probabilities[:32, :], p_l1)
+                        T.copy(p_l1, prob_a)
+                        T.copy(v_l1, value_b)
+                        T.gemm(
+                            prob_a,
+                            value_b,
+                            pv_c,
+                            transpose_A=True,
+                            transpose_B=True,
+                            clear_accum=True,
+                        )
+                        T.dual_copy(pv_c, numerator)
+                        for tile in T.serial(1, T.ceildiv(closed, 32)):
+                            begin = chunk_offsets[b] + tile * 32
+                            count = T.min(32, closed - tile * 32)
+                            T.copy(k_cmp[begin : begin + count, head, :], k_l1)
+                            T.copy(v_cmp[begin : begin + count, head, :], v_l1, transpose=True)
+                            T.copy(k_l1, key_a)
+                            T.copy(q_l1, query_b)
+                            T.gemm(key_a, query_b, scores_c, transpose_B=True, clear_accum=True)
+                            T.dual_copy(scores_c, scores)
+                            softmax_simd(
+                                scores, maximum, alpha, block_sum, probabilities, count, False
+                            )
+                            T.dual_copy(probabilities[:32, :], p_l1)
+                            T.copy(p_l1, prob_a)
+                            T.copy(v_l1, value_b)
+                            T.gemm(
+                                prob_a,
+                                value_b,
+                                pv_c,
+                                transpose_A=True,
+                                transpose_B=True,
+                                clear_accum=True,
+                            )
+                            T.dual_copy(pv_c, partial)
+                            with T.SimdVF():
+                                mask = T.simd.pset(32)
+                                one = T.simd.pset(32, "PAT_VL1")
+                                for r in T.serial(vector_rows):
+                                    factor = T.simd.vld(alpha[r], dist="BRC_B32")
+                                    old = T.simd.vld(denominator[r], dist="BRC_B32")
+                                    curr = T.simd.vld(block_sum[r], dist="BRC_B32")
+                                    total = T.simd.vadd(T.simd.vmul(old, factor, mask), curr, one)
+                                    T.simd.vsts(denominator[r], total, one, dist="ONEPT_B32")
+                                    for c in T.serial(2):
+                                        prev = T.simd.vld(numerator[r, c * 64])
+                                        part = T.simd.vld(partial[r, c * 64])
+                                        out = T.simd.vadd(
+                                            T.simd.vmul(prev, factor, mask), part, mask
+                                        )
+                                        T.simd.vsts(
+                                            numerator[r, c * 64], out, mask, dist="NORM_B32"
+                                        )
+                        normalize_rows(numerator, denominator, result)
+                        with T.SimdVF():
+                            full = T.simd.pset(32, "PAT_ALL")
+                            valid = T.simd.pset(32, "PAT_ALL")
+                            one = T.simd.vdup(T.float32(1.0), "float32", full)
+                            neg = T.simd.vdup(-T.infinity("float32"), "float32", full)
+                            for r in T.serial(stats // 64):
+                                den = T.simd.vld(denominator[r * 64])
+                                high = T.simd.vld(maximum[r * 64])
+                                active = T.simd.vcmps(den, T.float32(0), full, op="gt")
+                                safe = T.simd.vsel(den, one, active)
+                                value = T.simd.vadd(high, T.simd.vln(safe, full), full)
+                                value = T.simd.vsel(value, neg, active)
+                                # The four positions occupy the first half of each
+                                # 32-byte local row. Keep DMA source rows aligned.
+                                lane = T.reinterpret(T.simd.vci(0, "int32"), "uint32x64")
+                                channel = T.simd.vand(
+                                    lane, T.simd.vdup(T.uint32(15), "uint32", full), full
+                                )
+                                index = T.simd.vadd(
+                                    T.simd.vshls(channel, 3, full),
+                                    T.simd.vshrs(lane, 4, full),
+                                    full,
+                                )
+                                T.simd.vscatter(
+                                    value, T.access_ptr(logrows[0], "w", extent=128), index, valid
+                                )
+                    else:
+                        # An empty causal prefix has zero value and logsumexp -inf.
+                        with T.SimdVF():
+                            T.fill(result, T.cast(0, dtype))
+                            T.fill(logrows, -T.infinity("float32"))
+                    if live > 0:
+                        T.copy(
+                            result_rows[:live, :],
+                            out2[row : row + live, head * 2048 : head * 2048 + 2048],
+                        )
+                        T.copy(
+                            lse_values[:, :live], lse[head * 16 : head * 16 + 16, row : row + live]
+                        )
+                    task += 32
+                task -= jobs
+
+    return main
+
+
 @functools.lru_cache(maxsize=64)
 def _compile_nsa_compressed_varlen_kernel(
     heads: int,
@@ -473,6 +721,8 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
         super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
         self.dtype = call.dtype
+        blocks = calibrated_cube_blocks()
+        self._head_major = blocks == 32
         self._compiled = _compile_nsa_compressed_varlen_kernel(
             call.heads,
             call.heads_kv,
@@ -481,7 +731,7 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
             call.block_size,
             call.scale,
             self.dtype_str,
-            calibrated_cube_blocks(),
+            blocks,
         )
 
     def forward(
@@ -527,7 +777,7 @@ class AscendNSACompressedFwdVarlenKernel(Kernel, NSACompressedFwdInterface):
             vector_aligned(tensor) if i < 3 else tensor for i, tensor in enumerate(normalized)
         )
         output, lse = self._compiled(*normalized)
-        return output, lse.T.contiguous()
+        return output, lse if self._head_major else lse.T.contiguous()
 
 
 register_kernel_type("NSACompressedVarlenFwdOp", "ascend", AscendNSACompressedFwdVarlenKernel)

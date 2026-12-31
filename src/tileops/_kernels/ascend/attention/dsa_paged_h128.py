@@ -105,8 +105,14 @@ def paged_attention_inline_split(
     cores = min(jobs, num_blocks)
     blocks = topk // 128
     fp32_partial = query_splits == 4
-    overlap = schedule in ("overlap", "balanced_split")
+    overlap = schedule in ("overlap", "balanced_split", "direct")
     balanced_split = schedule == "balanced_split"
+    # Alternate QK operands and PV destinations on full waves of H128 queries.
+    # Each projection keeps its original reduction and output order.
+    rotate = num_blocks == 32 and (
+        (schedule == "overlap" and query_splits == 2 and topk == 1024)
+        or (schedule == "direct" and query_splits == 1 and topk == 2048)
+    )
     metadata_batch = batch // query_splits if balanced_split else batch
     short_cores = 2 * metadata_batch - 4 * cores if balanced_split else 0
     if balanced_split and (
@@ -131,7 +137,7 @@ def paged_attention_inline_split(
             for r in T.Serial(rows):
                 physical = T.int32(idx[row_start + r])
                 T.copy(KV[physical, :], raw[r, :656])
-            if query_splits == 2:
+            if query_splits == 2 or schedule == "direct":
                 decode_shared_kv_fast(raw_codes, raw_scales, raw_rope, nz)
             else:
                 decode_shared_kv(raw_codes, raw_scales, raw_rope, nz)
@@ -154,7 +160,7 @@ def paged_attention_inline_split(
                     physical = T.int32(idx[row_start + r])
                     T.copy(KV[physical, :], raw[r, :656])
             with T.Stage(1):
-                if query_splits == 2:
+                if query_splits == 2 or schedule == "direct":
                     decode_shared_kv_fast(raw_codes, raw_scales, raw_rope, nz)
                 else:
                     decode_shared_kv(raw_codes, raw_scales, raw_rope, nz)
@@ -201,6 +207,9 @@ def paged_attention_inline_split(
             # Separate ordinary 2D tiles retain the validated MAD interface;
             # no nonzero-origin trailing C slice or higher-rank C is required.
             values_c = T.alloc_l0c((M, 128), accum_dtype)
+            if rotate:
+                values_odd = T.alloc_l0c((M, 128), accum_dtype)
+                T.annotate_buffer_versions({values_odd: 1})
             if WIDE:
                 values_c1 = T.alloc_l0c((M, 128), accum_dtype)
                 values_c2 = T.alloc_l0c((M, 128), accum_dtype)
@@ -238,8 +247,8 @@ def paged_attention_inline_split(
                     q_l1: 1,
                     kv_l1: 2,
                     p_l1: 2,
-                    qa: 1,
-                    kb: 1,
+                    qa: 2 if rotate else 1,
+                    kb: 2 if rotate else 1,
                     score_c: 1,
                     values_c: 1,
                     kv_nz: STAGING,
@@ -332,7 +341,16 @@ def paged_attention_inline_split(
                         raw_scales,
                         raw_rope,
                     )
-                qk_blocks(q_l1, kv_l1, qa, kb, score_c)
+                if rotate:
+                    for kd in T.Serial(
+                        qk_dim // qk_chunk, annotations={"multi_buffer_eligible": [qa, kb]}
+                    ):
+                        start = kd * qk_chunk
+                        T.copy(q_l1[:, start : start + qk_chunk], qa)
+                        T.copy(kv_l1[:, start : start + qk_chunk], kb)
+                        T.gemm(qa, kb, score_c, transpose_B=True, clear_accum=kd == 0)
+                else:
+                    qk_blocks(q_l1, kv_l1, qa, kb, score_c)
                 T.dual_copy(score_c, scores)
                 softmax_pack(scores, prob, maxima, denom, alpha, old_m, count)
                 T.dual_copy(prob[:HEADS_PER_AIV, :], p_l1)
@@ -343,10 +361,14 @@ def paged_attention_inline_split(
                     pv_chunk(2, kv_l1, pa, vb, values_c2, partial)
                     pv_chunk(3, kv_l1, pa, vb, values_c3, partial)
                 else:
-                    for vd in T.unroll(4):
+                    for vd in T.unroll(4, explicit=rotate):
                         T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb)
-                        T.gemm(pa, vb, values_c, transpose_B=False, clear_accum=True)
-                        T.dual_copy(values_c, partial)
+                        if not rotate or vd % 2 == 0:
+                            T.gemm(pa, vb, values_c, transpose_B=False, clear_accum=True)
+                            T.dual_copy(values_c, partial)
+                        else:
+                            T.gemm(pa, vb, values_odd, transpose_B=False, clear_accum=True)
+                            T.dual_copy(values_odd, partial)
                         with T.SimdVF():
                             mask = S.pset(32, "PAT_ALL")
                             for r in range(HEADS_PER_AIV):
@@ -657,13 +679,25 @@ def forward_h128(
 ):
     b, s, heads, depth = q.shape
     rows = b * s
+    # On a complete grid each core owns all slots of a query. The direct
+    # path keeps valid positions in order, including repeated positions.
+    direct = (
+        schedule == "overlap"
+        and cube_cores == 32
+        and scale == 576**-0.5
+        and rows % cube_cores == 0
+        and indices.shape[-1] == 2048
+        and metadata_row_tile(rows, 2048, table.shape[1]) == 1
+    )
+    if direct:
+        schedule = "direct"
+        splits = 1
     metadata_splits = 1 if schedule == "balanced_split" else splits
     page_size = cache.shape[1]
     topk = indices.shape[-1]
     part = topk // metadata_splits
     full_row_fast = (
-        splits == 2
-        and schedule in ("balanced_split", "overlap")
+        (direct or (splits == 2 and schedule in ("balanced_split", "overlap")))
         and page_size == 64
         and part >= 128
         and part % 128 == 0
@@ -683,6 +717,14 @@ def forward_h128(
     part = physical.shape[-1]
     query = q.reshape(rows, 1, heads, depth).contiguous()
     packed = cache.reshape(-1, 656).contiguous()
+    if direct:
+        out = q.new_empty((rows, 1, heads, 512))
+        lse = torch.empty((rows, 1, heads), dtype=torch.float32, device=q.device)
+        attention = compile_attention(
+            rows, packed.shape[0], part, scale, cube_cores, q.device.index, 1, schedule
+        )
+        attention(query, packed, physical, lengths, out, lse)
+        return out.reshape(b, s, heads, 512), lse.reshape(b, s, heads).transpose(1, 2).contiguous()
     partial = q.new_empty(
         (rows * splits, 1, heads, 512), dtype=torch.float32 if splits == 4 else q.dtype
     )

@@ -22,6 +22,9 @@ if T is not None:
                 tilelang.next_power_of_2(dv),
                 64 if dtype == "float32" or batch * heads < 64 else 128,
             )
+        # A larger state tile amortizes the query and key loads across value columns.
+        if dtype == "bfloat16" and dk == dv == 128 and batch * heads in (8, 16, 48):
+            columns = 64 if batch * heads <= 32 else 128
         keys = tilelang.next_power_of_2(dk)
         kp = (dk + 15) // 16 * 16
         tiles = (dv + columns - 1) // columns

@@ -14,7 +14,7 @@ from tileops.backend._registry import register_kernel_type
 @lru_cache(maxsize=32)
 def _weights(n, k, encoded_scale):
     elements = n * k
-    tile = 2048
+    tile = 4096 if n == 4096 and k in (2048, 4096) else 2048
     blocks = min(64, (elements + tile - 1) // tile)
 
     @T.prim_func

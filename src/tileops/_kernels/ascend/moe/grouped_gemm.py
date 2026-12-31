@@ -245,6 +245,17 @@ def _uses_tight_bf16_projection(call, a, b, ends, out, bias):
     ) == (32, 64)
 
 
+@functools.lru_cache(maxsize=2)
+def _tight_fp16_projection(n, k, activation):
+    from tileops._kernels.moe.ascend.optimized.grouped_gemm_optimized import (
+        AscendMoEGroupedGEMMOptimizedKernel,
+    )
+
+    return AscendMoEGroupedGEMMOptimizedKernel(
+        4096, 128, n, k, torch.float16, activation=activation, num_cores=28
+    )
+
+
 class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
     devices = frozenset({"npu"})
 
@@ -326,6 +337,24 @@ class AscendMoEGroupedGEMMKernel(Kernel, MGroupedGEMMFwdInterface):
                 call, a, b, layout_metadata, out, bias, activation
             ):
                 return out
+        if (
+            call.kind == "contiguous"
+            and call.packing == "tight"
+            and kind == "physical_psum"
+            and call.num_groups == 128
+            and call.ab_dtype == call.cd_dtype == torch.float16
+            and bias is None
+            and a.ndim == 2
+            and m == 4096
+            and (call.n, call.k, activation) in ((3072, 4096, "silu_and_mul"), (4096, 1536, None))
+            and all(
+                t.is_contiguous() and t.storage_offset() == 0 for t in (a, b, layout_metadata, out)
+            )
+        ):
+            # Fuse the gated epilogue with the projection and avoid a full FP32 temporary.
+            return _tight_fp16_projection(call.n, call.k, activation)(
+                a, b, layout_metadata, out=out
+            )
         if _uses_tight_bf16_projection(call, a, b, layout_metadata, out, bias):
             from tileops._kernels.ascend.moe.tight_bf16_projection import projection
 

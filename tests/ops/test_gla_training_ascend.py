@@ -46,3 +46,18 @@ def test_ascend_gla_initial_gradient_matches_direct_autograd(chunk, keys, values
     )
     for current, saved in zip(inputs, before, strict=True):
         assert torch.equal(current.cpu(), saved)
+
+
+@pytest.mark.smoke
+def test_ascend_gla_reverse_full_columns():
+    """One worker owns the entire value dimension of a chunk transform."""
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("Ascend GLA reverse chunk regression")
+    inputs, _, expected = gla_gradient_case(64, 64, 64, torch.bfloat16)
+    expanded = tuple(torch.cat([x] * 4) for x in inputs)
+    actual = GLAChunkBwdOp(chunk_size=64, scale=0.23, has_initial_state=True)(*expanded)
+    compare_outputs(
+        tuple(x.cpu() for x in actual),
+        tuple(torch.cat([x] * 4) for x in expected),
+        chunkwise_verification(torch.bfloat16, backward=True),
+    )

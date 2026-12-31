@@ -180,8 +180,12 @@ def _dsa_separate_kv_prim_func(
             for pair in T.Serial(CHUNK_ROWS // 2):
                 lane0 = T.min(row_start + 2 * pair, valid_count - 1)
                 lane1 = T.min(row_start + 2 * pair + 1, valid_count - 1)
-                index0 = read_index(indices_src, batch_id, query_id, block_base, lane0)
-                index1 = read_index(indices_src, batch_id, query_id, block_base, lane1)
+                if CACHE_SPARSE_MASK:
+                    index0 = indices_src[block_base + lane0]
+                    index1 = indices_src[block_base + lane1]
+                else:
+                    index0 = read_index(indices_src, batch_id, query_id, block_base, lane0)
+                    index1 = read_index(indices_src, batch_id, query_id, block_base, lane1)
                 T.assume(index0 >= 0)
                 T.assume(index0 < kv_len)
                 T.assume(index1 >= 0)
@@ -428,6 +432,7 @@ def _dsa_separate_kv_prim_func(
             )
             mask_words_ub = T.alloc_shared((MASK_WORDS if VECTOR_MASK else 1,), "uint32")
             mask_indices_ub = T.alloc_shared((BLOCK_TOP_K,), "int32")
+            gather_idx = T.alloc_shared((top_k if CACHE_SPARSE_MASK else 1,), "int32")
             mask_flags_ub = T.alloc_shared(
                 (NUM_TOPK_BLOCKS if CACHE_SPARSE_MASK else 1, BLOCK_TOP_K), ACCUM_DTYPE
             )
@@ -499,22 +504,24 @@ def _dsa_separate_kv_prim_func(
                         _expand_mask_row(mask_row_ub, mask_words_ub, kv_len)
 
                 if CACHE_SPARSE_MASK:
-                    # One flag per sparse position, shared by all heads in the
-                    # task. Generate flags in the same ascending pair order as K/V.
-                    for tile in T.serial(NUM_TOPK_BLOCKS):
-                        for pair in T.serial(BLOCK_TOP_K // 2):
-                            index0 = read_index(
-                                Indices, batch_id, query_id, tile * BLOCK_TOP_K, pair * 2
-                            )
-                            index1 = read_index(
-                                Indices, batch_id, query_id, tile * BLOCK_TOP_K, pair * 2 + 1
-                            )
-                            keep0 = Mask[batch_id, 0, query_id, T.min(index0, index1)] != T.uint8(0)
-                            keep1 = Mask[batch_id, 0, query_id, T.max(index0, index1)] != T.uint8(0)
-                            mask_flags_ub[tile, pair * 2] = T.if_then_else(
+                    # Keep the same ascending pair order as the row DMA. Mask flags
+                    # are per query and are shared by all heads owned by this task.
+                    T.copy(Indices[batch_id, query_id, :], gather_idx)
+                    with T.SimtVF(threads=128):
+                        for pair in T.Parallel(top_k // 2):
+                            base = 2 * pair
+                            first = gather_idx[base]
+                            second = gather_idx[base + 1]
+                            lo = T.min(first, second)
+                            hi = T.max(first, second)
+                            tile = base // BLOCK_TOP_K
+                            col = base % BLOCK_TOP_K
+                            keep0 = Mask[batch_id, 0, query_id, lo] != T.uint8(0)
+                            keep1 = Mask[batch_id, 0, query_id, hi] != T.uint8(0)
+                            mask_flags_ub[tile, col] = T.if_then_else(
                                 keep0, T.float32(0), T.float32(1)
                             )
-                            mask_flags_ub[tile, pair * 2 + 1] = T.if_then_else(
+                            mask_flags_ub[tile, col + 1] = T.if_then_else(
                                 keep1, T.float32(0), T.float32(1)
                             )
 
@@ -550,7 +557,7 @@ def _dsa_separate_kv_prim_func(
                             block_base,
                             block_valid,
                             sid,
-                            Indices,
+                            gather_idx if CACHE_SPARSE_MASK else Indices,
                             K_ub,
                             K_nz_ub,
                             K_l1,
@@ -571,7 +578,7 @@ def _dsa_separate_kv_prim_func(
                             block_base,
                             block_valid,
                             sid,
-                            Indices,
+                            gather_idx if CACHE_SPARSE_MASK else Indices,
                             V_ub,
                             V_nz_ub,
                             V_l1,

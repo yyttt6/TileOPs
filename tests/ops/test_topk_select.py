@@ -126,3 +126,25 @@ def test_topk_select_window_past_the_bin_cache() -> None:
     compare_outputs(
         out, workload.ref_program(scores, starts, ends), workload.verification(scores, starts, ends)
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("topk", [1024, 2048])
+def test_topk_select_ascend_prefill_sparse_lanes(topk):
+    """Check full, partial and empty lane masks across panels and the last worker row."""
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("Ascend prefill integration regression")
+    rows, length = 65, 65536
+    # The 2,304 candidates share the same high 16 bits. Only their low bits
+    # distinguish the winners. Scatter them across panel and vector boundaries.
+    pos = torch.cat((torch.arange(64), 64 + 29 * torch.arange(2240)))
+    pos = (pos[None, :] + torch.arange(rows)[:, None]) % length
+    scores = torch.zeros(rows, length)
+    values = 2.0 + torch.arange(2304, dtype=torch.float32) * 2**-18
+    scores.scatter_(1, pos, values.expand(rows, -1))
+    starts = torch.zeros((1, rows), dtype=torch.int32, device=run_device())
+    ends = torch.full_like(starts, length)
+    out = TopKSelectFwdOp(topk)(scores.view(1, rows, length, 1).to(run_device()), starts, ends)
+    assert out.shape == (1, rows, 1, topk) and out.dtype == torch.int32
+    expected = pos[:, -topk:].to(torch.int32).sort(-1).values
+    assert torch.equal(out.cpu().reshape(rows, topk).sort(-1).values, expected)

@@ -13,6 +13,7 @@ class FwdTiling:
     block_q: int = 128
     block_kv: int = 128
     num_stages: int = 2
+    kv_slots: int = 2
 
 
 def flash_attention_fwd(
@@ -33,6 +34,33 @@ def flash_attention_fwd(
     BR = tiling.block_q
     BC = tiling.block_kv
     PIPELINE_STAGES = tiling.num_stages
+    KV_SLOTS = tiling.kv_slots
+    # In a square one-wave launch all rows use every KV block.
+    # Stagger independent DMA starts while keeping each key paired with its value.
+    stagger = (
+        isinstance(q_len, int)
+        and isinstance(kv_len, int)
+        and BR == BC == 128
+        and head_dim == 128
+        and num_blocks == 32
+        and not split_kv
+        and q_len == kv_len == BR * num_blocks
+        and out_dtype == "float32"
+        and PIPELINE_STAGES == 2
+        and KV_SLOTS == 3
+    )
+    # On the two-wave rectangular path, issue two independent output
+    # rows together. The reduction within each row stays in KV order.
+    paired_rows = (
+        isinstance(q_len, int)
+        and isinstance(kv_len, int)
+        and (q_len, kv_len) == (8192, 16384)
+        and num_blocks == 32
+        and not split_kv
+        and out_dtype == "float32"
+        and PIPELINE_STAGES == 2
+        and KV_SLOTS == 3
+    )
     ROWS = BR // 2
     VL = 64  # Ascend fp32 SIMD lane count
     D = head_dim
@@ -81,13 +109,24 @@ def flash_attention_fwd(
     def accumulate_output(O_tmp_ub, O_ub, alpha_ub):
         with T.SimdVF(latency=318):
             rescale_mask = S.pset(32, "PAT_ALL")
-            for i in range(ROWS):
-                alpha = S.vld(alpha_ub[i], "BRC_B32")
-                for c in range(0, D, VL):
-                    prev = S.vld(O_ub[i, c], "NORM")
-                    cur = S.vld(O_tmp_ub[i, c], "NORM")
-                    updated = S.vadd(S.vmul(alpha, prev, rescale_mask), cur, rescale_mask)
-                    S.vsts(O_ub[i, c], updated, rescale_mask, "NORM_B32")
+            if paired_rows:
+                for row_pair in T.serial(ROWS // 2):
+                    for lane in T.unroll(2, explicit=True):
+                        i = row_pair * 2 + lane
+                        alpha = S.vld(alpha_ub[i], "BRC_B32")
+                        for c in range(0, D, VL):
+                            prev = S.vld(O_ub[i, c], "NORM")
+                            cur = S.vld(O_tmp_ub[i, c], "NORM")
+                            updated = S.vadd(S.vmul(alpha, prev, rescale_mask), cur, rescale_mask)
+                            S.vsts(O_ub[i, c], updated, rescale_mask, "NORM_B32")
+            else:
+                for i in range(ROWS):
+                    alpha = S.vld(alpha_ub[i], "BRC_B32")
+                    for c in range(0, D, VL):
+                        prev = S.vld(O_ub[i, c], "NORM")
+                        cur = S.vld(O_tmp_ub[i, c], "NORM")
+                        updated = S.vadd(S.vmul(alpha, prev, rescale_mask), cur, rescale_mask)
+                        S.vsts(O_ub[i, c], updated, rescale_mask, "NORM_B32")
 
     @T.macro
     def kv_query_lanes(
@@ -256,8 +295,8 @@ def flash_attention_fwd(
                 lse_ub = T.alloc_shared((ROWS,), accum_dtype)
             T.annotate_buffer_versions(
                 {
-                    K_shared: 2,
-                    V_shared: 2,
+                    K_shared: KV_SLOTS,
+                    V_shared: KV_SLOTS,
                     qk_acc_l0c: 2,
                     pv_acc_l0c: 2,
                     S_ub: 2,
@@ -298,7 +337,7 @@ def flash_attention_fwd(
                         annotations={"enable_offset": True},
                     ):
                         kv_query_lanes(
-                            kv_begin + kv,
+                            (kv + mt * 2) % NUM_KV_BLOCKS if stagger else kv_begin + kv,
                             K,
                             V,
                             K_shared,

@@ -456,6 +456,13 @@ class AscendSharedExpertMLPKernel(Kernel, SharedExpertMLPFwdInterface):
             return
         dtype = str(call.dtype).split(".")[-1]
         cube_cores = int(get_num_cube_cores(device_id=index or 0) or 32)
+        if cube_cores == 32 and (call.num_tokens, call.hidden_size, call.ffn_size, dtype) == (
+            32,
+            7168,
+            2048,
+            "float16",
+        ):
+            cube_cores = 28
         config = {
             "gate_up": _projection_config(
                 call.num_tokens, 2 * call.ffn_size, call.hidden_size, cube_cores

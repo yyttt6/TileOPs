@@ -33,3 +33,33 @@ def test_ascend_gdn_packed_rectangular_transforms(dtype, keys, values):
     for tensor, before in zip(inputs, saved, strict=True):
         assert torch.equal(tensor.cpu().view(torch.uint8), before.view(torch.uint8))
         assert all((output.data_ptr() != tensor.data_ptr() for output in got))
+
+
+@pytest.mark.smoke
+@pytest.mark.in_tree_kernels
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "batch,heads,value_heads", [(1, 16, 16), (1, 16, 32), (4, 16, 32), (3, 16, 48), (2, 32, 64)]
+)
+def test_ascend_gdn_seeded_decode_panels(dtype, batch, heads, value_heads):
+    """Check both halves of a grouped value head and reuse the returned state."""
+    from workloads.linear_attention.gdn import gdn_ref
+
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend GDN panel regression")
+    rng = torch.Generator().manual_seed(1431)
+    state = torch.randn(batch, value_heads, 128, 128, generator=rng) * 0.01
+    op = GDNFwdOp()
+    for _ in range(2):
+        q, k = (
+            (torch.randn(batch, 1, heads, 128, generator=rng) * 0.1).to(dtype) for _ in range(2)
+        )
+        v = (torch.randn(batch, 1, value_heads, 128, generator=rng) * 0.1).to(dtype)
+        g = -torch.rand(batch, 1, value_heads, generator=rng, dtype=dtype)
+        beta = torch.rand(batch, 1, value_heads, generator=rng, dtype=dtype)
+        inputs = (q, k, v, g, beta, state)
+        expected = gdn_ref(*inputs)
+        result = tuple(x.cpu() for x in op(*(x.to(device) for x in inputs)))
+        compare_outputs(result, expected, gated_verification(inputs))
+        state = result[1]
