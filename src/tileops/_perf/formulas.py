@@ -1411,3 +1411,50 @@ def rope_positions_writes(call: "CallView") -> dict[str, int]:
         for name in ("query", "key")
         if call.present(name)
     }
+
+
+def _conv_state_token(call: "CallView", slots: str) -> int:
+    """Bytes of one token of a sequence's convolution state, a pool's when *slots* is passed."""
+    indices = call.indices
+    states = indices["P"] if call.present(slots) else indices["B"]
+    return call.bytes("conv_state") // (states * indices["L"])
+
+
+def causal_conv1d_writes(call: "CallView") -> dict[str, int]:
+    """The (W - 1) * dilation state tokens each sequence leaves."""
+    indices = call.indices
+    tokens = indices["B"] * (indices["W"] - 1) * indices["dilation"]
+    return {"conv_state": tokens * _conv_state_token(call, "cache_indices")}
+
+
+def causal_conv1d_update_writes(call: "CallView") -> dict[str, int]:
+    """The (W - 1) * dilation state tokens each sequence leaves, or, rolling back drafts,
+    (W - 1) * dilation + q - 1 for its q tokens."""
+    indices = call.indices
+    tokens = indices["B"] * (indices["W"] - 1) * indices["dilation"]
+    if call.present("num_accepted_tokens") and call.present("query_start_loc"):
+        tokens += indices["Tt"] - indices["B"]
+    return {"conv_state": tokens * _conv_state_token(call, "conv_state_indices")}
+
+
+def causal_conv1d_roofline(call: "CallView") -> tuple[int, int]:
+    """2 per tap and output value. A sequence with an initial state reads its
+    (W - 1) * dilation state tokens; every sequence writes as many. Every other tensor moves
+    once."""
+    indices = call.indices
+    flops = 2 * indices["D"] * indices["Tt"] * indices["W"]
+    written = causal_conv1d_writes(call)["conv_state"]
+    moved = sum(call.bytes(t) for t in call.tensors if t != "conv_state") + written
+    return flops, moved + (written if call.present("has_initial_state") else 0)
+
+
+def causal_conv1d_update_roofline(call: "CallView") -> tuple[int, int]:
+    """2 per tap and output value. Each sequence reads its (W - 1) * dilation state tokens
+    and writes those ``causal_conv1d_update_writes`` counts. Every other tensor moves once."""
+    indices = call.indices
+    rows = indices["Tt"] if call.present("query_start_loc") else indices["B"]
+    flops = 2 * rows * indices["D"] * indices["W"]
+    read = indices["B"] * (indices["W"] - 1) * indices["dilation"]
+    moved = sum(call.bytes(t) for t in call.tensors if t != "conv_state")
+    moved += read * _conv_state_token(call, "conv_state_indices")
+    return flops, moved + causal_conv1d_update_writes(call)["conv_state"]

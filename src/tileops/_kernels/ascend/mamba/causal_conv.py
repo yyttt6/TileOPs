@@ -246,6 +246,9 @@ class AscendCausalConv1dKernel(Kernel, CausalConv1dFwdInterface):
 
     def __init__(self, call):
         super().__init__(device_index=call.device.index)
+        self.call = call
+        if call.extended:
+            return
         dtype = self.dtype_to_str(call.dtype)
         # DMA rows require aligned half-precision strides; retain scalar gathers
         # for irregular channel counts covered by the public contract.
@@ -254,7 +257,31 @@ class AscendCausalConv1dKernel(Kernel, CausalConv1dFwdInterface):
         self._finish = _finish_state(call.dim, call.width, dtype, call.has_init)
         self._bias = torch.empty(call.dim, dtype=call.dtype, device=call.device)
 
-    def forward(self, x, weight, conv_state, cu_seqlens, bias=None, has_initial_state=None):
+    def forward(
+        self,
+        x,
+        weight,
+        conv_state,
+        cu_seqlens,
+        bias=None,
+        has_initial_state=None,
+        cache_indices=None,
+    ):
+        if self.call.extended:
+            from tileops._kernels.ascend.mamba.pooled_conv import run
+
+            return run(
+                self.call,
+                x,
+                weight,
+                conv_state,
+                bias,
+                cu_seqlens,
+                cache_indices,
+                None,
+                has_initial_state,
+                False,
+            )
         flags = has_initial_state
         if flags is None:
             flags = torch.empty(conv_state.shape[0], dtype=torch.bool, device=x.device)
@@ -272,12 +299,19 @@ class AscendCausalConv1dUpdateKernel(Kernel, CausalConv1dUpdateFwdInterface):
 
     def __init__(self, call):
         super().__init__(device_index=call.device.index)
+        self.call = call
+        if call.extended:
+            return
         self._run = _update(
             call.dim, call.width, self.dtype_to_str(call.dtype), call.has_bias, call.silu
         )
         self._bias = torch.empty(call.dim, dtype=call.dtype, device=call.device)
 
-    def forward(self, x, weight, conv_state, bias=None):
+    def forward(self, x, weight, conv_state, bias=None, slots=None, accepted=None, starts=None):
+        if self.call.extended:
+            from tileops._kernels.ascend.mamba.pooled_conv import run
+
+            return run(self.call, x, weight, conv_state, bias, starts, slots, accepted, None, True)
         return self._run(x, weight, conv_state, self._bias if bias is None else bias)
 
 

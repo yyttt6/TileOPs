@@ -240,6 +240,12 @@ def _vllm_state_lines(conv_state: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 @pytest.mark.parametrize("case", bench.cases(CausalConv1dFwdOp), ids=lambda case: case.id)
 def test_causal_conv1d_bench(case) -> None:
     """Prefill against vLLM, which takes the (D, Tt) transposed view of the same storage."""
+    if "dilation" in case.arguments:
+        # Include address mapping, speculative updates and FP32 weight handling.
+        bench.Runner(CausalConv1dFwdOp(**case.arguments), case).compare(
+            {"torch-ref": private_inputs(case.torch, case.inputs, 2)}
+        )
+        return
     x, weight, conv_state, cu_seqlens, bias, has_initial_state = case.inputs
     op = CausalConv1dFwdOp(**case.arguments)
     causal_conv1d_fn = vllm_op("causal_conv1d_fn", module=VLLM_CONV1D)
@@ -272,6 +278,12 @@ def test_causal_conv1d_bench(case) -> None:
 
 @pytest.mark.parametrize("case", bench.cases(CausalConv1dUpdateFwdOp), ids=lambda case: case.id)
 def test_causal_conv1d_update_bench(case) -> None:
+    if "dilation" in case.arguments:
+        # Include address mapping, speculative updates and FP32 weight handling.
+        bench.Runner(CausalConv1dUpdateFwdOp(**case.arguments), case).compare(
+            {"torch-ref": private_inputs(case.torch, case.inputs, 2)}
+        )
+        return
     x, weight, conv_state, bias = case.inputs
     op = CausalConv1dUpdateFwdOp(**case.arguments)
     causal_conv1d_update = vllm_op("causal_conv1d_update", module=VLLM_CONV1D)
