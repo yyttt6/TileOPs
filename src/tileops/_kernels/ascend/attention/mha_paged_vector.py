@@ -59,6 +59,10 @@ def paged_programs(call, cores):
             for wave in T.Pipelined((tasks + blocks - 1 - block) // blocks, num_stages=2):
                 task = block + wave * blocks
                 split, row = task % splits, (task // splits) * group
+                # Rotate the splits of each row group. Otherwise a short live
+                # prefix can repeatedly land on the same few vector cores.
+                if rows // group >= cores:
+                    split = (split + task // splits) % splits
                 # Grouped queries store partials in BHSD order, grouped heads in BSHD.
                 batch = row // (heads * qlen)
                 head = row // qlen % heads if share_kv else row % heads
@@ -67,80 +71,90 @@ def paged_programs(call, cores):
                 end = live - qlen + seq + 1 if call.is_causal and not share_kv else live
                 start = split * tile
                 count = T.max(0, T.min(tile, end - start))
-                # An inactive split reads a safe page and emits zero mass.
-                page_id = T.if_then_else(count > 0, Table[batch, start // page], 0)
-                phys = page_id * page + start % page
-                # Schedule all three loads together so both K and V double-buffer.
-                with T.Task():
-                    T.copy(K[phys : phys + tile, head : head + head_group, :], kbuf)
-                    T.copy(V[phys : phys + tile, head : head + head_group, :], vbuf)
-                    if share_kv:
-                        T.copy(Q[batch, :, head, :], query)
-                    else:
-                        T.copy(Q[batch, seq, head : head + group, :], query)
-                with T.SimdVF():
-                    full = S.pset(32, "PAT_ALL")
-                    one = S.pset(32, "PAT_VL1")
-                    qvec = S.alloc_local((group, chunks), "float32")
-                    for g in T.unroll(group, explicit=True):
-                        for c in T.unroll(chunks, explicit=True):
-                            qvec[g, c] = S.vcvt(
-                                S.vld(query[g, c * 64], "UNPK_B16"), "float32", full
+                if start < end:
+                    phys = Table[batch, start // page] * page + start % page
+                    # Schedule all three loads together so both K and V double-buffer.
+                    with T.Task():
+                        T.copy(K[phys : phys + tile, head : head + head_group, :], kbuf)
+                        T.copy(V[phys : phys + tile, head : head + head_group, :], vbuf)
+                        if share_kv:
+                            T.copy(Q[batch, :, head, :], query)
+                        else:
+                            T.copy(Q[batch, seq, head : head + group, :], query)
+                    with T.SimdVF():
+                        full = S.pset(32, "PAT_ALL")
+                        one = S.pset(32, "PAT_VL1")
+                        qvec = S.alloc_local((group, chunks), "float32")
+                        for g in T.unroll(group, explicit=True):
+                            for c in T.unroll(chunks, explicit=True):
+                                qvec[g, c] = S.vcvt(
+                                    S.vld(query[g, c * 64], "UNPK_B16"), "float32", full
+                                )
+                        for key in range(tile):
+                            kval = S.alloc_local((head_group, chunks), "float32")
+                            for h in T.unroll(head_group, explicit=True):
+                                for c in T.unroll(chunks, explicit=True):
+                                    kval[h, c] = S.vcvt(
+                                        S.vld(kbuf[key, h, c * 64], "UNPK_B16"), "float32", full
+                                    )
+                            for g in T.unroll(group, explicit=True):
+                                dot = S.alloc_local((1,), "float32")
+                                dot[0] = S.vmul(qvec[g, 0], kval[g % head_group, 0], full)
+                                if dim == 128:
+                                    S.vmula(dot[0], qvec[g, 1], kval[g % head_group, 1], full)
+                                S.vsts(scores[g, key], S.vcadd(dot[0], full), one, "ONEPT_B32")
+                        S.mem_bar("VST_VLD")
+                        for g in T.unroll(group, explicit=True):
+                            visible = (
+                                T.min(count, end - start - qlen + g + 1)
+                                if share_kv and call.is_causal
+                                else count
                             )
-                    for key in range(tile):
-                        kval = S.alloc_local((head_group, chunks), "float32")
-                        for h in T.unroll(head_group, explicit=True):
-                            for c in T.unroll(chunks, explicit=True):
-                                kval[h, c] = S.vcvt(
-                                    S.vld(kbuf[key, h, c * 64], "UNPK_B16"), "float32", full
-                                )
+                            valid = S.vcmps(S.vci(T.int32(0), "int32"), visible, full, "lt")
+                            logits = S.vmuls(S.vld(scores[g, 0]), T.float32(scale), full)
+                            masked = S.vsel(
+                                logits, S.vdup(T.float32(empty_max), "float32", full), valid
+                            )
+                            peak = S.vdupv(S.vcmax(masked, full), full)
+                            weights = S.vsel(
+                                S.vexpdif(masked, peak, full),
+                                S.vdup(T.float32(0), "float32", full),
+                                valid,
+                            )
+                            S.vsts(partial[g, dim], peak, one, "ONEPT_B32")
+                            S.vsts(partial[g, dim + 1], S.vcadd(weights, full), one, "ONEPT_B32")
+                            S.vsts(scores[g, 0], weights, full)
+                        S.mem_bar("VST_VLD")
+                        # Stop at count. Padding can contain NaNs even when weights are zero.
+                        acc = S.alloc_local((group, chunks), "float32")
                         for g in T.unroll(group, explicit=True):
-                            dot = S.alloc_local((1,), "float32")
-                            dot[0] = S.vmul(qvec[g, 0], kval[g % head_group, 0], full)
-                            if dim == 128:
-                                S.vmula(dot[0], qvec[g, 1], kval[g % head_group, 1], full)
-                            S.vsts(scores[g, key], S.vcadd(dot[0], full), one, "ONEPT_B32")
-                    S.mem_bar("VST_VLD")
-                    for g in T.unroll(group, explicit=True):
-                        visible = (
-                            T.min(count, end - start - qlen + g + 1)
-                            if share_kv and call.is_causal
-                            else count
-                        )
-                        valid = S.vcmps(S.vci(T.int32(0), "int32"), visible, full, "lt")
-                        logits = S.vmuls(S.vld(scores[g, 0]), T.float32(scale), full)
-                        masked = S.vsel(
-                            logits, S.vdup(T.float32(empty_max), "float32", full), valid
-                        )
-                        peak = S.vdupv(S.vcmax(masked, full), full)
-                        weights = S.vsel(
-                            S.vexpdif(masked, peak, full),
-                            S.vdup(T.float32(0), "float32", full),
-                            valid,
-                        )
-                        S.vsts(partial[g, dim], peak, one, "ONEPT_B32")
-                        S.vsts(partial[g, dim + 1], S.vcadd(weights, full), one, "ONEPT_B32")
-                        S.vsts(scores[g, 0], weights, full)
-                    S.mem_bar("VST_VLD")
-                    # Stop at count. Padding can contain NaNs even when weights are zero.
-                    acc = S.alloc_local((group, chunks), "float32")
-                    for g in T.unroll(group, explicit=True):
-                        for c in T.unroll(chunks, explicit=True):
-                            acc[g, c] = S.vdup(T.float32(0), "float32", full)
-                    for key in T.serial(count):
-                        value = S.alloc_local((head_group, chunks), "float32")
-                        for h in T.unroll(head_group, explicit=True):
                             for c in T.unroll(chunks, explicit=True):
-                                value[h, c] = S.vcvt(
-                                    S.vld(vbuf[key, h, c * 64], "UNPK_B16"), "float32", full
-                                )
+                                acc[g, c] = S.vdup(T.float32(0), "float32", full)
+                        for key in T.serial(count):
+                            value = S.alloc_local((head_group, chunks), "float32")
+                            for h in T.unroll(head_group, explicit=True):
+                                for c in T.unroll(chunks, explicit=True):
+                                    value[h, c] = S.vcvt(
+                                        S.vld(vbuf[key, h, c * 64], "UNPK_B16"), "float32", full
+                                    )
+                            for g in T.unroll(group, explicit=True):
+                                w = S.vld(scores[g, key], "BRC_B32")
+                                for c in T.unroll(chunks, explicit=True):
+                                    S.vmula(acc[g, c], value[g % head_group, c], w, full)
                         for g in T.unroll(group, explicit=True):
-                            w = S.vld(scores[g, key], "BRC_B32")
                             for c in T.unroll(chunks, explicit=True):
-                                S.vmula(acc[g, c], value[g % head_group, c], w, full)
-                    for g in T.unroll(group, explicit=True):
-                        for c in T.unroll(chunks, explicit=True):
-                            S.vsts(partial[g, c * 64], acc[g, c], full)
+                                S.vsts(partial[g, c * 64], acc[g, c], full)
+                else:
+                    with T.SimdVF():
+                        full = S.pset(32)
+                        one = S.pset(32, "PAT_VL1")
+                        zero = S.vdup(T.float32(0), "float32", full)
+                        neg = S.vdup(T.float32(empty_max), "float32", full)
+                        for g in T.unroll(group, explicit=True):
+                            for c in T.unroll(chunks, explicit=True):
+                                S.vsts(partial[g, c * 64], zero, full)
+                            S.vsts(partial[g, dim], neg, one, "ONEPT_B32")
+                            S.vsts(partial[g, dim + 1], zero, one, "ONEPT_B32")
                 T.copy(partial, Part[row : row + group, split, :])
 
     @T.prim_func
@@ -195,7 +209,112 @@ def paged_programs(call, cores):
                             value / T.max(total, T.float32(1e-30)), dtype
                         )
 
+    # For one or two waves of single-head FP16 tiles, the short serial
+    # producer avoids pipeline setup. Both producers use the same FP32 merge.
+    short = group == 1 and dtype == "float16" and tile == 64 and tasks <= 2 * cores
+    partials = _short_partials(call, cores, splits, rows) if short else paged_partials
     return (
-        tilelang.compile(paged_partials, target="ascend", out_idx=[5]),
+        tilelang.compile(partials, target="ascend", out_idx=[5]),
         tilelang.compile(paged_merge, target="ascend", out_idx=[1]),
     )
+
+
+def _short_partials(call, cores, splits, rows):
+    """Produce one FP32 numerator, maximum and mass for each 64-key tile."""
+    b, qlen, heads, dim = call.batch, call.max_seqlen_q, call.heads, call.dim
+    page, width, pool = call.page_size, call.max_pages_per_req, call.seqlen_kv
+    tile, dtype = 64, "float16"
+    tasks = rows * splits
+    blocks = min(tasks, cores)
+    stride = dim + 8
+    scale = dim**-0.5
+    empty_max = -3.402823466e38
+
+    @T.prim_func
+    def paged_partials(
+        Q: T.Tensor((b, qlen, heads, dim), dtype),
+        K: T.Tensor((pool, heads, dim), dtype),
+        V: T.Tensor((pool, heads, dim), dtype),
+        Length: T.Tensor((b,), "int32"),
+        Table: T.Tensor((b, width), "int32"),
+        Part: T.Tensor((rows, splits, stride), "float32"),
+    ):
+        with T.Kernel(blocks) as block:
+            kbuf = T.alloc_shared((tile, dim), dtype)
+            vbuf = T.alloc_shared((tile, dim), dtype)
+            query = T.alloc_shared((dim,), dtype)
+            scores = T.alloc_shared((tile,), "float32")
+            result = T.alloc_shared((stride,), "float32")
+            for wave in T.serial((tasks + blocks - 1 - block) // blocks):
+                task = block + wave * blocks
+                split, row = task % splits, task // splits
+                head, seq, batch = row % heads, row // heads % qlen, row // (heads * qlen)
+                live = Length[batch]
+                end = live - qlen + seq + 1 if call.is_causal else live
+                start = split * tile
+                if start < end:
+                    phys = Table[batch, start // page] * page + start % page
+                    T.copy(K[phys : phys + tile, head, :], kbuf)
+                    T.copy(V[phys : phys + tile, head, :], vbuf)
+                    T.copy(Q[batch, seq, head, :], query)
+                    valid = T.min(tile, end - start)
+                    with T.SimdVF():
+                        full = S.pset(32)
+                        one = S.pset(32, "PAT_VL1")
+                        q0 = S.vcvt(S.vld(query[0], dist="UNPK_B16"), "float32", full, part=0)
+                        if dim == 128:
+                            q1 = S.vcvt(S.vld(query[64], dist="UNPK_B16"), "float32", full, part=0)
+                        for key in T.serial(tile):
+                            k0 = S.vcvt(
+                                S.vld(kbuf[key, 0], dist="UNPK_B16"), "float32", full, part=0
+                            )
+                            dot = S.alloc_var("float32")
+                            dot = S.vmul(q0, k0, full)
+                            if dim == 128:
+                                k1 = S.vcvt(
+                                    S.vld(kbuf[key, 64], dist="UNPK_B16"),
+                                    "float32",
+                                    full,
+                                    part=0,
+                                )
+                                dot = S.vadd(dot, S.vmul(q1, k1, full), full)
+                            acc = S.vcadd(dot, full)
+                            S.vsts(scores[key], acc, one, dist="ONEPT_B32", extent=1)
+                    with T.SimdVF():
+                        full = S.pset(32)
+                        one = S.pset(32, "PAT_VL1")
+                        live_mask = S.update_mask(valid, 32)
+                        x = S.vmuls(S.vld(scores[0]), T.float32(scale), full)
+                        neg = S.vdup(-T.infinity("float32"), "float32", full)
+                        masked = S.vsel(x, neg, live_mask)
+                        peak = S.vdupv(S.vcmax(masked, full), full)
+                        weights = S.vexpdif(masked, peak, full)
+                        den = S.vcadd(weights, full)
+                        S.vsts(scores[0], weights, full)
+                        S.vsts(result[dim], peak, one, dist="ONEPT_B32", extent=1)
+                        S.vsts(result[dim + 1], den, one, dist="ONEPT_B32", extent=1)
+                    with T.SimdVF():
+                        full = S.pset(32)
+                        for seg in T.unroll(dim // 64, explicit=True):
+                            total = S.alloc_var("float32")
+                            total = S.vdup(T.float32(0), "float32", full)
+                            # Never multiply masked V rows, which may contain NaNs.
+                            for key in T.serial(valid):
+                                factor = S.vld(scores[key], dist="BRC_B32")
+                                vec = S.vld(vbuf[key, seg * 64], dist="UNPK_B16")
+                                values = S.vcvt(vec, "float32", full, part=0)
+                                total = S.vadd(total, S.vmul(values, factor, full), full)
+                            S.vsts(result[seg * 64], total, full)
+                else:
+                    with T.SimdVF():
+                        full = S.pset(32)
+                        one = S.pset(32, "PAT_VL1")
+                        zero = S.vdup(T.float32(0), "float32", full)
+                        neg = S.vdup(T.float32(empty_max), "float32", full)
+                        for seg in T.unroll(dim // 64, explicit=True):
+                            S.vsts(result[seg * 64], zero, full)
+                        S.vsts(result[dim], neg, one, dist="ONEPT_B32", extent=1)
+                        S.vsts(result[dim + 1], zero, one, dist="ONEPT_B32", extent=1)
+                T.copy(result[: dim + 2], Part[row, split, : dim + 2])
+
+    return paged_partials
