@@ -247,3 +247,37 @@ def test_mha_paged_empty_request_and_reused_metadata() -> None:
         torch.testing.assert_close(result.float(), ref.float(), rtol=1e-3, atol=1e-3)
         if first == 0:
             assert torch.count_nonzero(result[0]).item() == 0
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("page_size,dim", [(16, 64), (32, 128)])
+def test_mha_paged_ascend_short_pages(page_size: int, dim: int) -> None:
+    """Sub-vector pages leave masked score lanes, even for a completely live page."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires Ascend NPU")
+    test = MHADecodePagedTest(1, 8, 4, 8 * page_size, dim, page_size, True, torch.bfloat16)
+    q, k, v, table, lengths = test.gen_inputs()
+    # A single valid token on the final page makes the causal rows diverge.
+    lengths.fill_(page_size + 1)
+    op = MHAPagedFwdOp(page_size=page_size, is_causal=True)
+    got = op(q, k, v, table, lengths)
+    compare_outputs(got, test.ref_program(q, k, v, table, lengths), test.verification(q))
+
+
+@pytest.mark.smoke
+def test_mha_paged_bf16_decode_reuses_metadata() -> None:
+    """Page alignment can change between calls to one BF16 decode operator."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires Ascend NPU")
+    test = MHADecodePagedTest(1, 1, 1, 256, 128, 128, False, torch.bfloat16)
+    q, k, v, table, lengths = test.gen_inputs()
+    op = MHAPagedFwdOp(page_size=128)
+    for live in (0, 128, 129, 256):
+        lengths.fill_(live)
+        table.copy_(table.flip([1]))
+        got = op(q, k, v, table, lengths)
+        if live == 0:
+            assert torch.count_nonzero(got).item() == 0
+        else:
+            ref = test.ref_program(q, k, v, table, lengths)
+            compare_outputs(got, ref, test.verification(q))
