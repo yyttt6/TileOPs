@@ -765,6 +765,8 @@ def prefill_query_major(call, num_cores, packed=False):
     DIRECT_SCORE = packed_d128 or (
         call.has_sinks and window_left < 0 and D == 64 and scale == 0.125
     )
+    early_scores = packed_d128 or (call.has_sinks and window_left < 0)
+    persistent = packed_d128 and num_heads >= num_cores and batch_size > 1
     VECTOR_UPDATE = packed_d128 or (DIRECT_SCORE and not packed and q_len == kv_len)
 
     # Consecutive Q tasks on core cid visit head (task * num_cores + cid) % num_heads.
@@ -1001,6 +1003,66 @@ def prefill_query_major(call, num_cores, packed=False):
                 S.vsts(denominator[ts, 0], updated, full, "NORM_B32")
 
     @T.macro
+    def diagonal_softmax(
+        score, prob, maximum, denominator, alpha, old_max, row_sum,
+        task, sequence, sid, first, masked, qk_offset,
+    ):
+        # On the last aligned causal block the diagonal starts at column zero.
+        # DINTLV splits the visible prefix into ceil(n / 2) even and floor(n / 2)
+        # odd lanes. Keep both halves in registers through masking and reduction.
+        with T.SimdVF():
+            full = S.pset(32, "PAT_ALL")
+            one = S.pset(32, "PAT_VL1")
+            b16 = S.pset(16, "PAT_VL128")
+            neg = S.vdup(T.float32(float("-inf")), "float32", full)
+            ss = sequence % 3
+            ts = task % 3
+            dst = S.make_ubuf_ptr(
+                T.access_ptr(prob[sequence % 2, 0, 0], "w", ROWS + 1, BC), out_dtype
+            )
+            if not first:
+                saved = S.vld(maximum[ts, 0], "NORM")
+            for pair_idx in range(0, ROWS, 2):
+                for lane in T.unroll(2, explicit=True):
+                    r = pair_idx + lane
+                    visible = sid * ROWS + r + 1
+                    even, odd = S.vld2(score[ss, r, 0], "DINTLV_B32")
+                    even = S.vmuls(even, T.float32(scale), full)
+                    odd = S.vmuls(odd, T.float32(scale), full)
+                    even = S.vsel(even, neg, S.update_mask((visible + 1) // 2, 32))
+                    odd = S.vsel(odd, neg, S.update_mask(visible // 2, 32))
+                    peak = S.vcmax(S.vmax(even, odd, full), full)
+                    if not first:
+                        peak = S.vmax(peak, S.vld(maximum[ts, r], "BRC_B32"), full)
+                    S.vsts(maximum[ts, r], peak, one, "ONEPT_B32")
+                    m = S.vdupv(peak, full)
+                    even = S.vexpdif(even, m, full)
+                    odd = S.vexpdif(odd, m, full)
+                    total = S.vcadd(S.vadd(even, odd, full), full)
+                    S.vsts(row_sum[r], total, one, "ONEPT_B32")
+                    lo = S.vcvt(even, out_dtype, full, sat=False, part=0)
+                    hi = S.vcvt(odd, out_dtype, full, sat=False, part=1)
+                    bits = S.vor(  # codespell:ignore vor
+                        T.reinterpret(lo, "uint16x128"), T.reinterpret(hi, "uint16x128"), b16
+                    )
+                    dst = S.vsstb(
+                        T.reinterpret(bits, f"{out_dtype}x128"),
+                        dst,
+                        T.int32(((ROWS + 1) << 16) | 1),
+                        b16,
+                        update=True,
+                    )
+            S.mem_bar("VST_VLD")
+            sums = S.vld(row_sum[0], "NORM")
+            if not first:
+                a = S.vexpdif(saved, S.vld(maximum[ts, 0], "NORM"), full)
+                S.vsts(alpha[ss, 0], a, full, "NORM_B32")
+                sums = S.vadd(S.vmul(S.vld(denominator[ts, 0], "NORM"), a, full), sums, full)
+            S.vsts(denominator[ts, 0], sums, full, "NORM_B32")
+
+    last_softmax = diagonal_softmax if packed_d128 else softmax
+
+    @T.macro
     def update_output(
         pv,
         accum,
@@ -1036,12 +1098,15 @@ def prefill_query_major(call, num_cores, packed=False):
                 S.vsts(normalizer[0], S.vdiv(weight, divisor, full), full, "NORM_B32")
                 S.mem_bar("VST_VLD")
             for r in range(ROWS):
-                for c in range(0, D0, VL):
+                if not first:
+                    a = S.vld(alpha[sequence % 3, r], "BRC_B32")
+                # Reuse the row scaling factor across both D128 vectors.
+                for chunk in T.unroll(D0 // VL, explicit=packed_d128):
+                    c = chunk * VL
                     current = S.vld(pv[sequence % 2, r, c], "NORM")
                     if first:
                         updated = current
                     else:
-                        a = S.vld(alpha[sequence % 3, r], "BRC_B32")
                         prev = S.vld(accum[r, c], "NORM")
                         if VECTOR_UPDATE and last:
                             result = S.alloc_local((1,), "float32")
@@ -1139,13 +1204,15 @@ def prefill_query_major(call, num_cores, packed=False):
                         tile = tv * num_cores + cid
                         T.assume(0 <= tile < TASKS)
                         T.assume(0 <= kv < kv_len // BC)
-                        batch = tile // (num_heads * M_TILES)
+                        request = tile // (num_heads * M_TILES)
+                        batch = 0 if persistent else request
+                        kv_base = kv_origin + request * kv_len if persistent else kv_origin
                         head = tile // HEAD_STRIDE % num_heads
                         T.ascend_wait_flag("MTE1_MTE2", g % 3)
                         T.copy(
                             V[
                                 batch,
-                                kv_origin + ((
+                                kv_base + ((
                                     kv
                                     + (
                                         T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1153,7 +1220,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                         else 0
                                     )
                                 )
-                                * BC) : kv_origin + ((
+                                * BC) : kv_base + ((
                                     kv
                                     + (
                                         T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1190,18 +1257,21 @@ def prefill_query_major(call, num_cores, packed=False):
                     # bounds so OOB lowering need not add dynamic padding.
                     T.assume(0 <= tile < TASKS)
                     T.assume(0 <= kk < kv_len // BC)
-                    batch = tile // (num_heads * M_TILES)
+                    request = tile // (num_heads * M_TILES)
+                    batch = 0 if persistent else request
+                    q_base = q_origin + request * q_len if persistent else q_origin
+                    kv_base = kv_origin + request * kv_len if persistent else kv_origin
                     head = tile // HEAD_STRIDE % num_heads
                     mt = tile // TILE_STRIDE % M_TILES
                     if kk == 0:
                         T.ascend_wait_flag("MTE1_MTE2", 6 + tk % 2)
-                        T.copy(Q[batch, q_origin + (mt * BR) : q_origin + ((mt + 1) * BR), head, :], q_l1[tk % 2, :, :])
+                        T.copy(Q[batch, q_base + (mt * BR) : q_base + ((mt + 1) * BR), head, :], q_l1[tk % 2, :, :])
                         T.ascend_set_flag("MTE2_MTE1", 6 + tk % 2)
                     T.ascend_wait_flag("MTE1_MTE2", 3 + step % 3)
                     T.copy(
                         K[
                             batch,
-                            kv_origin + ((
+                            kv_base + ((
                                 kk
                                 + (
                                     T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1209,7 +1279,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                     else 0
                                 )
                             )
-                            * BC) : kv_origin + ((
+                            * BC) : kv_base + ((
                                 kk
                                 + (
                                     T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1284,13 +1354,15 @@ def prefill_query_major(call, num_cores, packed=False):
                         tile = tv * num_cores + cid
                         T.assume(0 <= tile < TASKS)
                         T.assume(0 <= kv < kv_len // BC)
-                        batch = tile // (num_heads * M_TILES)
+                        request = tile // (num_heads * M_TILES)
+                        batch = 0 if persistent else request
+                        kv_base = kv_origin + request * kv_len if persistent else kv_origin
                         head = tile // HEAD_STRIDE % num_heads
                         T.ascend_wait_flag("MTE1_MTE2", g % 3)
                         T.copy(
                             V[
                                 batch,
-                                kv_origin + ((
+                                kv_base + ((
                                     kv
                                     + (
                                         T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1298,7 +1370,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                         else 0
                                     )
                                 )
-                                * BC) : kv_origin + ((
+                                * BC) : kv_base + ((
                                     kv
                                     + (
                                         T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
@@ -1329,7 +1401,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             tv += 1
 
                 # Publish ready QK scores before waiting on older PV work.
-                if call.has_sinks and window_left < 0:  # noqa: SIM102 - Static specialization guard.
+                if early_scores:  # noqa: SIM102 - Static specialization guard.
                     if step >= 2 and step < total + 2:
                         g = step - 2
                         T.ascend_cross_core_wait_flag(4, "PIPE_FIX", g % 3)
@@ -1379,7 +1451,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_cross_core_set_flag(4, "PIPE_FIX", 25 + g % 2)
                     T.ascend_set_flag("FIX_M", g % 2)
 
-                if not call.has_sinks or window_left >= 0:  # noqa: SIM102 - Static specialization guard.
+                if not early_scores:  # noqa: SIM102 - Static specialization guard.
                     if step >= 2 and step < total + 2:
                         g = step - 2
                         T.ascend_cross_core_wait_flag(4, "PIPE_FIX", g % 3)
@@ -1510,7 +1582,9 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + g % 2)
                     if last:
                         T.assume(0 <= tile < TASKS)
-                        batch = tile // (num_heads * M_TILES)
+                        request = tile // (num_heads * M_TILES)
+                        batch = 0 if persistent else request
+                        q_base = q_origin + request * q_len if persistent else q_origin
                         head = tile // HEAD_STRIDE % num_heads
                         mt = tile // TILE_STRIDE % M_TILES
                         if call.return_lse:
@@ -1525,14 +1599,14 @@ def prefill_query_major(call, num_cores, packed=False):
                             output,
                             O[
                                 batch,
-                                q_origin + (mt * BR + sid * ROWS) : q_origin + (mt * BR + (sid + 1) * ROWS),
+                                q_base + (mt * BR + sid * ROWS) : q_base + (mt * BR + (sid + 1) * ROWS),
                                 head,
                                 :,
                             ],
                             l2_cache_ctrl=0,
                         )
                         if call.return_lse:
-                            T.copy(row_lse, LSE[batch, head, q_origin + (mt*BR+sid*ROWS):q_origin + (mt*BR+(sid+1)*ROWS)])
+                            T.copy(row_lse, LSE[batch, head, q_base + (mt*BR+sid*ROWS):q_base + (mt*BR+(sid+1)*ROWS)])
                         T.ascend_set_flag("MTE3_V", 2)
                         okv = 0
                         output_task += 1
@@ -1558,7 +1632,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 6 + step % 3)
                     if skv == 0:
                         if last:
-                            softmax(
+                            last_softmax(
                                 score,
                                 prob,
                                 maximum,
@@ -1612,7 +1686,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 * BC,
                             )
                     elif last:
-                        softmax(
+                        last_softmax(
                             score,
                             prob,
                             maximum,
@@ -1701,18 +1775,28 @@ def prefill_query_major(call, num_cores, packed=False):
             Cq: T.Tensor((call.batch + 1,), "int32"),
             Ck: T.Tensor((call.batch + 1,), "int32"),
         ):
-            with T.Kernel(num_cores * call.batch) as block:
-                req = block // num_cores
+            # Keep the same cores across requests if a single row of heads
+            # fills the grid. Equal lengths also share the pipeline prologue
+            # and drain. Check both prefix arrays on device before coalescing.
+            with T.Kernel(num_cores if persistent else num_cores * call.batch) as block:
                 cid = block % num_cores
-                qstart = Cq[req]
-                kstart = Ck[req]
-                sq = Cq[req + 1] - qstart
-                sk = Ck[req + 1] - kstart
-                mt = sq // BR
-                jobs = num_heads * mt
-                if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
-                    execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
-                            mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1)
+                if persistent:
+                    runs = T.alloc_var("int32", init=1)
+                    for b in T.serial(1, call.batch):
+                        if Cq[b + 1] - Cq[b] != Cq[1] - Cq[0] or Ck[b + 1] - Ck[b] != Ck[1] - Ck[0]:
+                            runs = call.batch
+                for idx in T.serial(runs if persistent else 1):
+                    req = idx if persistent else block // num_cores
+                    qstart = Cq[req]
+                    kstart = Ck[req]
+                    sq = Cq[req + 1] - qstart
+                    sk = Ck[req + 1] - kstart
+                    mt = sq // BR
+                    count = T.if_then_else(runs == 1, call.batch, 1) if persistent else 1
+                    jobs = num_heads * mt * count
+                    if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
+                        execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
+                                mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1)
         return ragged
 
     @T.prim_func
