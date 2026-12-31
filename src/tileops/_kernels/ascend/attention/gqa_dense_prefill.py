@@ -738,7 +738,7 @@ def prefill_preprocess(call, num_cores, query_block=32, l0_k=64):
 
 
 @functools.lru_cache(maxsize=128)
-def prefill_query_major(call, num_cores, packed=False):
+def prefill_query_major(call, num_cores, packed=False, partial=False):
     q_len, kv_len = call.max_seqlen_q, call.seqlen_kv
     batch_size, num_heads, num_kv_heads = call.batch, call.heads, call.heads_kv
     group = num_heads // num_kv_heads
@@ -782,6 +782,7 @@ def prefill_query_major(call, num_cores, packed=False):
     )
     early_scores = packed_d128 or (call.has_sinks and window_left < 0)
     persistent = packed_d128 and num_heads >= num_cores and batch_size > 1
+    assert not partial or (persistent and not call.has_sinks)
     VECTOR_UPDATE = packed_d128 or (DIRECT_SCORE and not packed and q_len == kv_len)
 
     # A third probability tile decouples softmax from PV on D128.
@@ -1038,7 +1039,8 @@ def prefill_query_major(call, num_cores, packed=False):
         masked,
         qk_offset,
     ):
-        # On the last aligned causal block the diagonal starts at column zero.
+        # The diagonal starts at column zero on an aligned request.
+        # A partial request shifts the visible prefix by qk_offset.
         # DINTLV splits the visible prefix into ceil(n / 2) even and floor(n / 2)
         # odd lanes. Keep both halves in registers through masking and reduction.
         with T.SimdVF():
@@ -1057,6 +1059,8 @@ def prefill_query_major(call, num_cores, packed=False):
                 for lane in T.unroll(2, explicit=True):
                     r = pair_idx + lane
                     visible = sid * ROWS + r + 1
+                    if partial:
+                        visible = T.min(BC, T.max(0, qk_offset + visible))
                     even, odd = S.vld2(score[ss, r, 0], "DINTLV_B32")
                     even = S.vmuls(even, T.float32(scale), full)
                     odd = S.vmuls(odd, T.float32(scale), full)
@@ -1172,13 +1176,23 @@ def prefill_query_major(call, num_cores, packed=False):
     # first. Equal Q lengths suffice, even when the prefix lengths differ.
     paired = persistent and batch_size == 2
 
-    def visible_tiles(tile, tiles, prefix, delta):
+    def visible_tiles(tile, tiles, prefix, delta, kv_len):
         count = query_row(tile, tiles) + prefix
+        if partial:
+            count = T.min(count, T.ceildiv(kv_len, BC))
         if paired:
             count += T.if_then_else(tile >= num_heads * tiles, delta, 0)
         if window_left >= 0:
             return count - T.max(0, count - window_blocks)
         return count
+
+    # Bound the DMA by this request. TileLang zero-fills the unused L1 region.
+    def key_extent(kv_len, request, delta, col):
+        if not partial:
+            return BC
+        if paired:
+            kv_len += T.if_then_else(request > 0, delta * BC, 0)
+        return T.min(BC, kv_len - col * BC)
 
     @T.macro
     def execute(
@@ -1203,8 +1217,9 @@ def prefill_query_major(call, num_cores, packed=False):
         T.assume(kv_len > 0)
         T.assume(batch_size > 0)
         T.assume(num_heads > 0)
-        T.assume(q_len % 128 == 0)
-        T.assume(kv_len % 128 == 0)
+        if not partial:
+            T.assume(q_len % 128 == 0)
+            T.assume(kv_len % 128 == 0)
         T.assume(kv_len >= q_len)
         q_l1 = T.alloc_l1((2, BR, D), out_dtype)
         k_l1 = T.alloc_l1((3, BC, D), out_dtype)
@@ -1230,11 +1245,11 @@ def prefill_query_major(call, num_cores, packed=False):
             row_lse = T.alloc_shared((ROWS,), "float32")
         sink_ub = T.alloc_shared((8 * sink_heads_per_core if cache_sinks else 8,), "float32")
 
-        max_k_tiles = kv_len // BC + (T.max(0, delta) if paired else 0)
+        max_k_tiles = T.ceildiv(kv_len, BC) + (T.max(0, delta) if paired else 0)
         tasks = T.ceildiv(TASKS - cid, num_cores)
         total = T.alloc_var("int32", init=0)
         for task in T.serial(tasks):
-            total += visible_tiles(task * num_cores + cid, M_TILES, PREFIX, delta)
+            total += visible_tiles(task * num_cores + cid, M_TILES, PREFIX, delta, kv_len)
         T.assume(total >= 0)
         T.assume(total <= T.ceildiv(TASKS, num_cores) * max_k_tiles)
 
@@ -1272,46 +1287,27 @@ def prefill_query_major(call, num_cores, packed=False):
                         kv_base = kv_origin + request * kv_len if persistent else kv_origin
                         head = tile // HEAD_STRIDE % num_heads
                         T.ascend_wait_flag("MTE1_MTE2", g % 3)
+                        start = (
+                            kv_base
+                            + (
+                                kv
+                                + (
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
+                                    if window_left >= 0
+                                    else 0
+                                )
+                            )
+                            * BC
+                        )
+                        extent = key_extent(kv_len, request, delta, kv)
                         T.copy(
-                            V[
-                                batch,
-                                kv_base
-                                + (
-                                    (
-                                        kv
-                                        + (
-                                            T.max(
-                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
-                                            )
-                                            if window_left >= 0
-                                            else 0
-                                        )
-                                    )
-                                    * BC
-                                ) : kv_base
-                                + (
-                                    (
-                                        kv
-                                        + (
-                                            T.max(
-                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
-                                            )
-                                            if window_left >= 0
-                                            else 0
-                                        )
-                                        + 1
-                                    )
-                                    * BC
-                                ),
-                                head // group,
-                                :,
-                            ],
+                            V[batch, start : start + extent, head // group, :],
                             v_l1[g % 3, :, :],
                             transpose=True,
                         )
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
-                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta):
+                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
                             kv = 0
                             tv += 1
 
@@ -1332,47 +1328,35 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.ascend_wait_flag("MTE1_MTE2", 6 + tk % 2)
                         # Q is consumed once. Leave L2 capacity for the shared KV heads.
                         T.copy(
-                            Q[batch, q_base + mt * BR : q_base + (mt + 1) * BR, head, :],
+                            Q[
+                                batch,
+                                q_base + mt * BR : q_base
+                                + (T.min(q_len, (mt + 1) * BR) if partial else (mt + 1) * BR),
+                                head,
+                                :,
+                            ],
                             q_l1[tk % 2, :, :],
                             l2_cache_ctrl="NOTALLOC_KEEP" if packed_d128 else 0,
                         )
                         T.ascend_set_flag("MTE2_MTE1", 6 + tk % 2)
                     T.ascend_wait_flag("MTE1_MTE2", 3 + step % 3)
-                    T.copy(
-                        K[
-                            batch,
-                            kv_base
+                    start = (
+                        kv_base
+                        + (
+                            kk
                             + (
-                                (
-                                    kk
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
-                                    )
-                                )
-                                * BC
-                            ) : kv_base
-                            + (
-                                (
-                                    kk
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
-                                    )
-                                    + 1
-                                )
-                                * BC
-                            ),
-                            head // group,
-                            :,
-                        ],
-                        k_l1[step % 3, :, :],
+                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
+                                if window_left >= 0
+                                else 0
+                            )
+                        )
+                        * BC
                     )
+                    extent = key_extent(kv_len, request, delta, kk)
+                    T.copy(K[batch, start : start + extent, head // group, :], k_l1[step % 3, :, :])
                     T.ascend_set_flag("MTE2_MTE1", 3 + step % 3)
                     kk += 1
-                    if kk == visible_tiles(tile, M_TILES, PREFIX, delta):
+                    if kk == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
                         kk = 0
                         tk += 1
 
@@ -1403,7 +1387,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_set_flag("M_FIX", 2 + g % 2)
                     T.ascend_set_flag("MTE1_MTE2", 3 + g % 3)
                     kq += 1
-                    if kq == visible_tiles(tile, M_TILES, PREFIX, delta):
+                    if kq == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
                         T.ascend_set_flag("MTE1_MTE2", 6 + tq % 2)
                         kq = 0
                         tq += 1
@@ -1419,46 +1403,27 @@ def prefill_query_major(call, num_cores, packed=False):
                         kv_base = kv_origin + request * kv_len if persistent else kv_origin
                         head = tile // HEAD_STRIDE % num_heads
                         T.ascend_wait_flag("MTE1_MTE2", g % 3)
+                        start = (
+                            kv_base
+                            + (
+                                kv
+                                + (
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
+                                    if window_left >= 0
+                                    else 0
+                                )
+                            )
+                            * BC
+                        )
+                        extent = key_extent(kv_len, request, delta, kv)
                         T.copy(
-                            V[
-                                batch,
-                                kv_base
-                                + (
-                                    (
-                                        kv
-                                        + (
-                                            T.max(
-                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
-                                            )
-                                            if window_left >= 0
-                                            else 0
-                                        )
-                                    )
-                                    * BC
-                                ) : kv_base
-                                + (
-                                    (
-                                        kv
-                                        + (
-                                            T.max(
-                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
-                                            )
-                                            if window_left >= 0
-                                            else 0
-                                        )
-                                        + 1
-                                    )
-                                    * BC
-                                ),
-                                head // group,
-                                :,
-                            ],
+                            V[batch, start : start + extent, head // group, :],
                             v_l1[g % 3, :, :],
                             transpose=True,
                         )
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
-                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta):
+                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
                             kv = 0
                             tv += 1
 
@@ -1559,7 +1524,7 @@ def prefill_query_major(call, num_cores, packed=False):
                 if step >= pv_lag:
                     g = step - pv_lag
                     tile = output_task * num_cores + cid
-                    last = okv == visible_tiles(tile, M_TILES, PREFIX, delta) - 1
+                    last = okv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len) - 1
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 9 + g % 2)
                     if last:
                         T.ascend_wait_flag("MTE3_V", 2)
@@ -1648,17 +1613,13 @@ def prefill_query_major(call, num_cores, packed=False):
                                 )
                         T.ascend_set_flag("V_MTE3", 2)
                         T.ascend_wait_flag("V_MTE3", 2)
-                        T.copy(
-                            output,
-                            O[
-                                batch,
-                                q_base + (mt * BR + sid * ROWS) : q_base
-                                + (mt * BR + (sid + 1) * ROWS),
-                                head,
-                                :,
-                            ],
-                            l2_cache_ctrl=0,
-                        )
+                        begin = mt * BR + sid * ROWS
+                        nr = T.min(ROWS, q_len - begin) if partial else ROWS
+                        if nr > 0:
+                            T.copy(
+                                output[:nr, :],
+                                O[batch, q_base + begin : q_base + begin + nr, head, :],
+                            )
                         if call.return_lse:
                             T.copy(
                                 row_lse,
@@ -1677,11 +1638,22 @@ def prefill_query_major(call, num_cores, packed=False):
 
                 if step < total:
                     tile = st * num_cores + cid
-                    last = skv == visible_tiles(tile, M_TILES, PREFIX, delta) - 1
+                    last = skv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len) - 1
+                    if partial:
+                        # A non-aligned prefix can put the causal diagonal in two tiles.
+                        request = tile // (num_heads * M_TILES)
+                        qk = (
+                            kv_len
+                            - q_len
+                            + (query_row(tile, M_TILES) - skv) * BC
+                            + (T.if_then_else(request > 0, delta * BC, 0) if paired else 0)
+                        )
+                    else:
+                        qk = (visible_tiles(tile, M_TILES, PREFIX, delta, kv_len) - 1 - skv) * BC
                     T.ascend_wait_flag("MTE3_V", step % 2)
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 6 + step % 3)
                     if skv == 0:
-                        if last:
+                        if qk < BC:
                             last_softmax(
                                 score,
                                 prob,
@@ -1695,7 +1667,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 sid,
                                 True,
                                 True,
-                                (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
+                                qk,
                             )
                         else:
                             softmax(
@@ -1711,9 +1683,9 @@ def prefill_query_major(call, num_cores, packed=False):
                                 sid,
                                 True,
                                 False,
-                                (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
+                                qk,
                             )
-                    elif last:
+                    elif qk < BC:
                         last_softmax(
                             score,
                             prob,
@@ -1727,7 +1699,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             sid,
                             False,
                             True,
-                            (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
+                            qk,
                         )
                     else:
                         softmax(
@@ -1743,7 +1715,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             sid,
                             False,
                             False,
-                            (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
+                            qk,
                         )
                     T.ascend_set_flag("V_MTE3", step % 2)
                     T.ascend_cross_core_set_flag(4, "PIPE_V", step % 3)
@@ -1795,6 +1767,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         k1 = Ck[2] - Ck[1]
                         if (
                             Cq[2] - Cq[1] != q0
+                            or q0 % BR != 0
                             or k0 < q0
                             or k1 < q0
                             or k0 % BC != 0
@@ -1805,6 +1778,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         for b in T.serial(1, call.batch):
                             if (
                                 Cq[b + 1] - Cq[b] != Cq[1] - Cq[0]
+                                or Ck[1] - Ck[0] < Cq[1] - Cq[0]
                                 or Ck[b + 1] - Ck[b] != Ck[1] - Ck[0]
                             ):
                                 runs = call.batch
@@ -1814,11 +1788,37 @@ def prefill_query_major(call, num_cores, packed=False):
                     kstart = Ck[req]
                     sq = Cq[req + 1] - qstart
                     sk = Ck[req + 1] - kstart
-                    mt = sq // BR
+                    if partial:
+                        # Bottom-right causality leaves the first sq - sk queries fully masked.
+                        missing = T.max(0, sq - sk)
+                        if missing > 0:
+                            with T.Vector() as sid:
+                                zeros = T.alloc_shared((D0,), out_dtype)
+                                with T.SimdVF():
+                                    T.fill(zeros, 0)
+                                T.ascend_set_flag("V_MTE3", 2)
+                                T.ascend_wait_flag("V_MTE3", 2)
+                                for job in T.serial(
+                                    cid * 2 + sid, missing * num_heads, 2 * num_cores
+                                ):
+                                    T.copy(
+                                        zeros, O[0, qstart + job // num_heads, job % num_heads, :]
+                                    )
+                                T.ascend_set_flag("MTE3_V", 2)
+                                T.ascend_wait_flag("MTE3_V", 2)
+                        length = T.min(sq, sk)
+                    else:
+                        missing = 0
+                        length = sq
+                    mt = T.ceildiv(length, BR)
                     count = T.if_then_else(runs == 1, call.batch, 1) if persistent else 1
                     jobs = num_heads * mt * count
                     delta = T.if_then_else(runs == 1, (k1 - k0) // BC, 0) if paired else 0
-                    if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
+                    if (
+                        length > 0
+                        and cid < jobs
+                        and (partial or (sk >= sq and sq % BR == 0 and sk % BC == 0))
+                    ):
                         execute(
                             Q,
                             K,
@@ -1827,14 +1827,14 @@ def prefill_query_major(call, num_cores, packed=False):
                             O,
                             None,
                             cid,
-                            qstart,
+                            qstart + missing,
                             kstart,
-                            sq,
+                            length,
                             sk,
                             mt,
                             1 if interleave_heads else mt,
                             jobs,
-                            (sk - sq) // BC + 1,
+                            T.ceildiv(sk - length, BC) + 1,
                             delta,
                         )
 

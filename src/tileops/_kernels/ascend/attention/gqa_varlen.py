@@ -10,6 +10,8 @@ let the grid share one pipeline drain. A pair of aligned chunks with the
 same Q length can also share a drain when the KV lengths differ.
 The device reads prefix sums at launch, so aligned requests (positive Q,
 KV >= Q, both multiples of 128) can share a batch with arbitrary tails.
+For D128 without sinks, the persistent pipeline also clips partial tiles
+in the same launch. Very short grouped requests use a separate schedule.
 """
 
 import functools
@@ -1485,6 +1487,16 @@ def _wide_query_rows(dim, heads, kv_heads, tokens, batch, dtype, causal, *, pack
     return 64 if dim <= 512 and dim % 128 == 0 else 32
 
 
+@functools.lru_cache(maxsize=64)
+def _prefill(call, num_cores, partial):
+    return tilelang.compile(
+        prefill_query_major(call, num_cores, packed=True, partial=partial),
+        target="ascend",
+        out_idx=[],
+        pass_configs=pass_configs(),
+    )
+
+
 class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
     devices = frozenset({"npu"})
 
@@ -1498,21 +1510,23 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         self.call = call
         self.num_cores = device_cube_cores(call) if num_cores is None else num_cores
         self.dtype = call.dtype
-        self.aligned = None
-        if (
+        self.prefill = (
             not call.is_fp8
             and not call.fuse_rope
             and call.is_causal
             and not call.softcap
             and call.window_size_right == -1
             and call.dim in (64, 128)
-        ):
-            self.aligned = tilelang.compile(
-                prefill_query_major(call, self.num_cores, packed=True),
-                target="ascend",
-                out_idx=[],
-                pass_configs=pass_configs(),
-            )
+        )
+        self.partial = (
+            self.prefill
+            and call.dim == 128
+            and call.batch > 1
+            and call.heads >= self.num_cores
+            and not call.has_sinks
+            and call.window_size_left < 0
+            and (call.sm_scale is None or call.sm_scale > 0)
+        )
 
     def forward(
         self,
@@ -1613,7 +1627,22 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         if not c.is_fp8 and not c.fuse_rope and dim % 16 == 0:
             # Short requests often leave almost every row of a query
             # tile unused. Keep full aligned requests on their existing kernel.
-            grouped = self.aligned is not None and group in (4, 8) and tq < 64 * c.batch
+            grouped = self.prefill and group in (4, 8) and tq < 64 * c.batch
+            out = q.new_empty((tq, h, dim), dtype=c.dtype)
+            if self.prefill:
+                partial = self.partial and not grouped
+                den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
+                _prefill(c, self.num_cores, partial)(
+                    q.unsqueeze(0),
+                    k.unsqueeze(0),
+                    v.unsqueeze(0),
+                    den,
+                    out.unsqueeze(0),
+                    cu_seqlens_q,
+                    cu_seqlens_kv,
+                )
+                if partial:
+                    return out
             bm = 32 if grouped else 64
             core = _attention(
                 c.batch,
@@ -1630,7 +1659,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 bm,
                 bn,
                 raw_kh=g,
-                omit_aligned=self.aligned is not None,
+                omit_aligned=self.prefill,
                 num_cores=self.num_cores,
             )
             args = (q, k, v, cu_seqlens_q, cu_seqlens_kv)
@@ -1639,18 +1668,6 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 args = (*args, off)
             if sinks is not None:
                 args = (*args, sinks)
-            out = q.new_empty((tq, h, dim), dtype=c.dtype)
-            if self.aligned is not None:
-                den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                self.aligned(
-                    q.unsqueeze(0),
-                    k.unsqueeze(0),
-                    v.unsqueeze(0),
-                    den,
-                    out.unsqueeze(0),
-                    cu_seqlens_q,
-                    cu_seqlens_kv,
-                )
             core(*args, out)
             return out
         grouped_rope = (
