@@ -4,8 +4,10 @@ Target: Ascend 950DT causal prefill and chunked prefill, FP16/BF16, D=128,
 32 query heads sharing 8 KV heads. Representative Q/KV lengths are four
 512-token requests, [512, 512] against [1024, 2048], and four 2048-token
 requests. The launch uses the available Cube count (tested on 32 and 28).
-When the query heads fill the grid, cores persist across requests. Equal
-Q lengths and equal KV lengths let the grid share one pipeline drain.
+For positive scales without a left window, cores persist across requests
+when the query heads fill the grid. Equal Q lengths and equal KV lengths
+let the grid share one pipeline drain. A pair of aligned chunks with the
+same Q length can also share a drain when the KV lengths differ.
 The device reads prefix sums at launch, so aligned requests (positive Q,
 KV >= Q, both multiples of 128) can share a batch with arbitrary tails.
 """

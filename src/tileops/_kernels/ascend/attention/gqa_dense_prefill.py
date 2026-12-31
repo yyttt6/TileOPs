@@ -1142,9 +1142,21 @@ def prefill_query_major(call, num_cores, packed=False):
             return T.if_then_else(request % 2 == 0, row, tiles - 1 - row)
         return row
 
+    # For two requests the second KV base is exactly the end of the
+    # first. Equal Q lengths suffice, even when the prefix lengths differ.
+    paired = persistent and batch_size == 2
+
+    def visible_tiles(tile, tiles, prefix, delta):
+        count = query_row(tile, tiles) + prefix
+        if paired:
+            count += T.if_then_else(tile >= num_heads * tiles, delta, 0)
+        if window_left >= 0:
+            return count - T.max(0, count - window_blocks)
+        return count
+
     @T.macro
     def execute(Q, K, V, Sinks, O, LSE, cid, q_origin, kv_origin,
-                q_len, kv_len, M_TILES, HEAD_STRIDE, TASKS, PREFIX):
+                q_len, kv_len, M_TILES, HEAD_STRIDE, TASKS, PREFIX, delta):
         T.assume(q_len > 0)
         T.assume(kv_len > 0)
         T.assume(batch_size > 0)
@@ -1176,20 +1188,13 @@ def prefill_query_major(call, num_cores, packed=False):
             row_lse = T.alloc_shared((ROWS,), "float32")
         sink_ub = T.alloc_shared((8 * sink_heads_per_core if cache_sinks else 8,), "float32")
 
+        max_k_tiles = kv_len // BC + (T.max(0, delta) if paired else 0)
         tasks = T.ceildiv(TASKS - cid, num_cores)
         total = T.alloc_var("int32", init=0)
         for task in T.serial(tasks):
-            total += (
-                query_row(task * num_cores + cid, M_TILES)
-                + PREFIX
-                - (
-                    T.max(0, query_row(task * num_cores + cid, M_TILES) + PREFIX - window_blocks)
-                    if window_left >= 0
-                    else 0
-                )
-            )
+            total += visible_tiles(task * num_cores + cid, M_TILES, PREFIX, delta)
         T.assume(total >= 0)
-        T.assume(total <= T.ceildiv(TASKS, num_cores) * (kv_len // BC))
+        T.assume(total <= T.ceildiv(TASKS, num_cores) * max_k_tiles)
 
         with T.Cube():
             for e in T.serial(8):
@@ -1219,7 +1224,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         g = step - prob_slots
                         tile = tv * num_cores + cid
                         T.assume(0 <= tile < TASKS)
-                        T.assume(0 <= kv < kv_len // BC)
+                        T.assume(0 <= kv < max_k_tiles)
                         request = tile // (num_heads * M_TILES)
                         batch = 0 if persistent else request
                         kv_base = kv_origin + request * kv_len if persistent else kv_origin
@@ -1254,15 +1259,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         )
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
-                        if kv == (
-                            query_row(tile, M_TILES)
-                            + PREFIX
-                            - (
-                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                if window_left >= 0
-                                else 0
-                            )
-                        ):
+                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta):
                             kv = 0
                             tv += 1
 
@@ -1272,7 +1269,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     # valid Q tasks and their visible KV tiles. Expose the
                     # bounds so OOB lowering need not add dynamic padding.
                     T.assume(0 <= tile < TASKS)
-                    T.assume(0 <= kk < kv_len // BC)
+                    T.assume(0 <= kk < max_k_tiles)
                     request = tile // (num_heads * M_TILES)
                     batch = 0 if persistent else request
                     q_base = q_origin + request * q_len if persistent else q_origin
@@ -1317,15 +1314,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     )
                     T.ascend_set_flag("MTE2_MTE1", 3 + step % 3)
                     kk += 1
-                    if kk == (
-                        query_row(tile, M_TILES)
-                        + PREFIX
-                        - (
-                            T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                            if window_left >= 0
-                            else 0
-                        )
-                    ):
+                    if kk == visible_tiles(tile, M_TILES, PREFIX, delta):
                         kk = 0
                         tk += 1
 
@@ -1356,15 +1345,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_set_flag("M_FIX", 2 + g % 2)
                     T.ascend_set_flag("MTE1_MTE2", 3 + g % 3)
                     kq += 1
-                    if kq == (
-                        query_row(tile, M_TILES)
-                        + PREFIX
-                        - (
-                            T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                            if window_left >= 0
-                            else 0
-                        )
-                    ):
+                    if kq == visible_tiles(tile, M_TILES, PREFIX, delta):
                         T.ascend_set_flag("MTE1_MTE2", 6 + tq % 2)
                         kq = 0
                         tq += 1
@@ -1374,7 +1355,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         g = step - prob_slots
                         tile = tv * num_cores + cid
                         T.assume(0 <= tile < TASKS)
-                        T.assume(0 <= kv < kv_len // BC)
+                        T.assume(0 <= kv < max_k_tiles)
                         request = tile // (num_heads * M_TILES)
                         batch = 0 if persistent else request
                         kv_base = kv_origin + request * kv_len if persistent else kv_origin
@@ -1409,15 +1390,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         )
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
-                        if kv == (
-                            query_row(tile, M_TILES)
-                            + PREFIX
-                            - (
-                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                if window_left >= 0
-                                else 0
-                            )
-                        ):
+                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta):
                             kv = 0
                             tv += 1
 
@@ -1518,19 +1491,7 @@ def prefill_query_major(call, num_cores, packed=False):
                 if step >= pv_lag:
                     g = step - pv_lag
                     tile = output_task * num_cores + cid
-                    last = (
-                        okv
-                        == (
-                            query_row(tile, M_TILES)
-                            + PREFIX
-                            - (
-                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                if window_left >= 0
-                                else 0
-                            )
-                        )
-                        - 1
-                    )
+                    last = okv == visible_tiles(tile, M_TILES, PREFIX, delta) - 1
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 9 + g % 2)
                     if last:
                         T.ascend_wait_flag("MTE3_V", 2)
@@ -1637,19 +1598,7 @@ def prefill_query_major(call, num_cores, packed=False):
 
                 if step < total:
                     tile = st * num_cores + cid
-                    last = (
-                        skv
-                        == (
-                            query_row(tile, M_TILES)
-                            + PREFIX
-                            - (
-                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                if window_left >= 0
-                                else 0
-                            )
-                        )
-                        - 1
-                    )
+                    last = skv == visible_tiles(tile, M_TILES, PREFIX, delta) - 1
                     T.ascend_wait_flag("MTE3_V", step % 2)
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 6 + step % 3)
                     if skv == 0:
@@ -1667,18 +1616,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 sid,
                                 True,
                                 True,
-                                (
-                                    query_row(tile, M_TILES)
-                                    + PREFIX
-                                    - 1
-                                    - skv
-                                    - (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
-                                    )
-                                )
-                                * BC,
+                                (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
                             )
                         else:
                             softmax(
@@ -1694,18 +1632,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 sid,
                                 True,
                                 False,
-                                (
-                                    query_row(tile, M_TILES)
-                                    + PREFIX
-                                    - 1
-                                    - skv
-                                    - (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
-                                    )
-                                )
-                                * BC,
+                                (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
                             )
                     elif last:
                         last_softmax(
@@ -1721,18 +1648,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             sid,
                             False,
                             True,
-                            (
-                                query_row(tile, M_TILES)
-                                + PREFIX
-                                - 1
-                                - skv
-                                - (
-                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
-                                )
-                            )
-                            * BC,
+                            (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
                         )
                     else:
                         softmax(
@@ -1748,18 +1664,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             sid,
                             False,
                             False,
-                            (
-                                query_row(tile, M_TILES)
-                                + PREFIX
-                                - 1
-                                - skv
-                                - (
-                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
-                                )
-                            )
-                            * BC,
+                            (visible_tiles(tile, M_TILES, PREFIX, delta) - 1 - skv) * BC,
                         )
                     T.ascend_set_flag("V_MTE3", step % 2)
                     T.ascend_cross_core_set_flag(4, "PIPE_V", step % 3)
@@ -1799,15 +1704,31 @@ def prefill_query_major(call, num_cores, packed=False):
             Ck: T.Tensor((call.batch + 1,), "int32"),
         ):
             # Keep the same cores across requests if a single row of heads
-            # fills the grid. Equal lengths also share the pipeline prologue
-            # and drain. Check both prefix arrays on device before coalescing.
+            # fills the grid. Check both prefix arrays on device before
+            # combining requests into a single pipeline.
             with T.Kernel(num_cores if persistent else num_cores * call.batch) as block:
                 cid = block % num_cores
                 if persistent:
                     runs = T.alloc_var("int32", init=1)
-                    for b in T.serial(1, call.batch):
-                        if Cq[b + 1] - Cq[b] != Cq[1] - Cq[0] or Ck[b + 1] - Ck[b] != Ck[1] - Ck[0]:
+                    if paired:
+                        q0 = Cq[1] - Cq[0]
+                        k0 = Ck[1] - Ck[0]
+                        k1 = Ck[2] - Ck[1]
+                        if (
+                            Cq[2] - Cq[1] != q0
+                            or k0 < q0
+                            or k1 < q0
+                            or k0 % BC != 0
+                            or k1 % BC != 0
+                        ):
                             runs = call.batch
+                    else:
+                        for b in T.serial(1, call.batch):
+                            if (
+                                Cq[b + 1] - Cq[b] != Cq[1] - Cq[0]
+                                or Ck[b + 1] - Ck[b] != Ck[1] - Ck[0]
+                            ):
+                                runs = call.batch
                 for idx in T.serial(runs if persistent else 1):
                     req = idx if persistent else block // num_cores
                     qstart = Cq[req]
@@ -1817,9 +1738,10 @@ def prefill_query_major(call, num_cores, packed=False):
                     mt = sq // BR
                     count = T.if_then_else(runs == 1, call.batch, 1) if persistent else 1
                     jobs = num_heads * mt * count
+                    delta = T.if_then_else(runs == 1, (k1 - k0) // BC, 0) if paired else 0
                     if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
                         execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
-                                mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1)
+                                mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1, delta)
         return ragged
 
     @T.prim_func
@@ -1833,7 +1755,7 @@ def prefill_query_major(call, num_cores, packed=False):
     ):
         with T.Kernel(num_cores) as cid:
             execute(Q, K, V, Sinks, O, LSE, cid, 0, 0, q_len, kv_len, M_TILES,
-                    HEAD_STRIDE, TASKS, PREFIX)
+                    HEAD_STRIDE, TASKS, PREFIX, 0)
 
     return main
 
