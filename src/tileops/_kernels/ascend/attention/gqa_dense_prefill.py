@@ -1133,6 +1133,15 @@ def prefill_query_major(call, num_cores, packed=False):
 
     window_blocks = (1 + (window_left + BC - 1) // BC) if packed and window_left >= 0 else 2
 
+    def query_row(tile, tiles):
+        row = tile // TILE_STRIDE % tiles
+        # When a row spills onto the next wave, reverse alternate requests
+        # to pair short and long causal rows on the busiest cores.
+        if persistent and num_heads % num_cores:
+            request = tile // (num_heads * tiles)
+            return T.if_then_else(request % 2 == 0, row, tiles - 1 - row)
+        return row
+
     @T.macro
     def execute(Q, K, V, Sinks, O, LSE, cid, q_origin, kv_origin,
                 q_len, kv_len, M_TILES, HEAD_STRIDE, TASKS, PREFIX):
@@ -1171,10 +1180,10 @@ def prefill_query_major(call, num_cores, packed=False):
         total = T.alloc_var("int32", init=0)
         for task in T.serial(tasks):
             total += (
-                (task * num_cores + cid) // TILE_STRIDE % M_TILES
+                query_row(task * num_cores + cid, M_TILES)
                 + PREFIX
                 - (
-                    T.max(0, (task * num_cores + cid) // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                    T.max(0, query_row(task * num_cores + cid, M_TILES) + PREFIX - window_blocks)
                     if window_left >= 0
                     else 0
                 )
@@ -1222,7 +1231,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 kv_base + ((
                                     kv
                                     + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1230,7 +1239,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 * BC) : kv_base + ((
                                     kv
                                     + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1246,10 +1255,10 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
                         if kv == (
-                            tile // TILE_STRIDE % M_TILES
+                            query_row(tile, M_TILES)
                             + PREFIX
                             - (
-                                T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                 if window_left >= 0
                                 else 0
                             )
@@ -1269,7 +1278,7 @@ def prefill_query_major(call, num_cores, packed=False):
                     q_base = q_origin + request * q_len if persistent else q_origin
                     kv_base = kv_origin + request * kv_len if persistent else kv_origin
                     head = tile // HEAD_STRIDE % num_heads
-                    mt = tile // TILE_STRIDE % M_TILES
+                    mt = query_row(tile, M_TILES)
                     if kk == 0:
                         T.ascend_wait_flag("MTE1_MTE2", 6 + tk % 2)
                         # Q is consumed once. Leave L2 capacity for the shared KV heads.
@@ -1286,7 +1295,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             kv_base + ((
                                 kk
                                 + (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                     if window_left >= 0
                                     else 0
                                 )
@@ -1294,7 +1303,7 @@ def prefill_query_major(call, num_cores, packed=False):
                             * BC) : kv_base + ((
                                 kk
                                 + (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                     if window_left >= 0
                                     else 0
                                 )
@@ -1309,10 +1318,10 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_set_flag("MTE2_MTE1", 3 + step % 3)
                     kk += 1
                     if kk == (
-                        tile // TILE_STRIDE % M_TILES
+                        query_row(tile, M_TILES)
                         + PREFIX
                         - (
-                            T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                            T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                             if window_left >= 0
                             else 0
                         )
@@ -1348,10 +1357,10 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.ascend_set_flag("MTE1_MTE2", 3 + g % 3)
                     kq += 1
                     if kq == (
-                        tile // TILE_STRIDE % M_TILES
+                        query_row(tile, M_TILES)
                         + PREFIX
                         - (
-                            T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                            T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                             if window_left >= 0
                             else 0
                         )
@@ -1377,7 +1386,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 kv_base + ((
                                     kv
                                     + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1385,7 +1394,7 @@ def prefill_query_major(call, num_cores, packed=False):
                                 * BC) : kv_base + ((
                                     kv
                                     + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1401,10 +1410,10 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
                         if kv == (
-                            tile // TILE_STRIDE % M_TILES
+                            query_row(tile, M_TILES)
                             + PREFIX
                             - (
-                                T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                 if window_left >= 0
                                 else 0
                             )
@@ -1512,10 +1521,10 @@ def prefill_query_major(call, num_cores, packed=False):
                     last = (
                         okv
                         == (
-                            tile // TILE_STRIDE % M_TILES
+                            query_row(tile, M_TILES)
                             + PREFIX
                             - (
-                                T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                 if window_left >= 0
                                 else 0
                             )
@@ -1599,7 +1608,7 @@ def prefill_query_major(call, num_cores, packed=False):
                         batch = 0 if persistent else request
                         q_base = q_origin + request * q_len if persistent else q_origin
                         head = tile // HEAD_STRIDE % num_heads
-                        mt = tile // TILE_STRIDE % M_TILES
+                        mt = query_row(tile, M_TILES)
                         if call.return_lse:
                             with T.SimdVF():
                                 full = S.pset(32)
@@ -1631,10 +1640,10 @@ def prefill_query_major(call, num_cores, packed=False):
                     last = (
                         skv
                         == (
-                            tile // TILE_STRIDE % M_TILES
+                            query_row(tile, M_TILES)
                             + PREFIX
                             - (
-                                T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                 if window_left >= 0
                                 else 0
                             )
@@ -1659,12 +1668,12 @@ def prefill_query_major(call, num_cores, packed=False):
                                 True,
                                 True,
                                 (
-                                    tile // TILE_STRIDE % M_TILES
+                                    query_row(tile, M_TILES)
                                     + PREFIX
                                     - 1
                                     - skv
                                     - (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1686,12 +1695,12 @@ def prefill_query_major(call, num_cores, packed=False):
                                 True,
                                 False,
                                 (
-                                    tile // TILE_STRIDE % M_TILES
+                                    query_row(tile, M_TILES)
                                     + PREFIX
                                     - 1
                                     - skv
                                     - (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1713,12 +1722,12 @@ def prefill_query_major(call, num_cores, packed=False):
                             False,
                             True,
                             (
-                                tile // TILE_STRIDE % M_TILES
+                                query_row(tile, M_TILES)
                                 + PREFIX
                                 - 1
                                 - skv
                                 - (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                     if window_left >= 0
                                     else 0
                                 )
@@ -1740,12 +1749,12 @@ def prefill_query_major(call, num_cores, packed=False):
                             False,
                             False,
                             (
-                                tile // TILE_STRIDE % M_TILES
+                                query_row(tile, M_TILES)
                                 + PREFIX
                                 - 1
                                 - skv
                                 - (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
                                     if window_left >= 0
                                     else 0
                                 )
