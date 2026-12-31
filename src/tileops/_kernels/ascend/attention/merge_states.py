@@ -18,6 +18,13 @@ from tileops.backend._registry import register_kernel_type
 __all__ = ["AscendMergeAttentionStatesKernel", "merge_states_program"]
 
 
+def _row_tile(dim: int) -> int:
+    # Wider heads amortize the per-job DMA and VF setup over a larger row tile.
+    # Keep the smaller tile for narrow heads where the extra UB footprint does
+    # not improve throughput.
+    return 128 if dim >= 128 else 64
+
+
 def vector_aligned(t: torch.Tensor) -> torch.Tensor:
     """Keep the original read-only 16-byte alignment repair local to this backend."""
     return t.clone() if t.data_ptr() % VECTOR_ACCESS_BYTES else t
@@ -26,21 +33,23 @@ def vector_aligned(t: torch.Tensor) -> torch.Tensor:
 def merge_states_program(
     dim: int,
     dtype: str,
-    row_tile: int = 64,
+    row_tile: int | None = None,
     col_tile: int = 128,
     stages: int = 2,
     lse_base: str = "e",
 ):
     """Return the dynamic-row SIMD program, without compilation or device access.
 
-    Each group of 64 rows computes one vector of partition weights. Its 128-column
+    A 64-row tile computes one vector of partition weights. Its 128-column
     value tiles reuse those weights, keeping the head width out of the UB
     capacity calculation. The first value tile shares its VF with statistics.
     """
     if lse_base not in ("e", "2"):
         raise ValueError("lse_base must be e or 2")
-    # A 128-wide head needs two 64-lane vectors per row. Double buffering
-    # three value tiles takes 96 KiB at 64 rows or 192 KiB at 128 rows.
+    if row_tile is None:
+        row_tile = _row_tile(dim)
+    # One FP32 vector covers all statistics. Two 64-lane vectors cover the
+    # common 128-wide head; two versions of three value tiles use 96 KiB UB.
     if row_tile not in (32, 64, 128) or col_tile <= 0 or col_tile % 64 or stages not in (1, 2):
         raise ValueError(
             "merge tiling requires 32/64/128 rows, whole SIMD column vectors and 1/2 stages"
@@ -213,14 +222,14 @@ def merge_states_program(
 
 
 @functools.lru_cache(maxsize=64)
-def _merge_states_kernel(dim: int, dtype: str, lse_base: str, row_tile: int = 64):
+def _merge_states_kernel(dim: int, dtype: str, lse_base: str):
     @tilelang.jit(
         out_idx=[],
         target="ascend",
         pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False},
     )
     def build():
-        return merge_states_program(dim, dtype, row_tile=row_tile, lse_base=lse_base)
+        return merge_states_program(dim, dtype, lse_base=lse_base)
 
     return build
 
@@ -241,20 +250,8 @@ class AscendMergeAttentionStatesKernel(Kernel, MergeAttentionStatesFwdInterface)
         super().__init__(device_index=device_index)
         self.dim = dim
         self.dtype = dtype
-        self.config = {"row_tile": 64, "col_tile": 128, "stages": 2, "max_blocks": 64}
+        self.config = {"row_tile": _row_tile(dim), "col_tile": 128, "stages": 2, "max_blocks": 64}
         self.kernel = _merge_states_kernel(dim, self.dtype_str, lse_base)
-        self._large = (
-            _merge_states_kernel(dim, self.dtype_str, lse_base, row_tile=128)
-            if dim == 128
-            else None
-        )
-
-    def _select_kernel(self, rows: int):
-        # The same cached entry serves multiple token counts. Use larger DMA
-        # transfers once each of the 64 vector cores has at least four tiles.
-        if self._large is not None and rows >= 64 * 4 * 128:
-            return self._large
-        return self.kernel
 
     def forward(self, v_a, s_a, v_b, s_b):
         self._require_devices(v_a=v_a, s_a=s_a, v_b=v_b, s_b=s_b)
@@ -269,7 +266,7 @@ class AscendMergeAttentionStatesKernel(Kernel, MergeAttentionStatesFwdInterface)
         if dim == 0:
             self.kernel()(a, b, s.view(rows))
         else:
-            self._select_kernel(rows)()(
+            self.kernel()(
                 vector_aligned(v_a.contiguous()).view(rows, dim),
                 a,
                 vector_aligned(v_b.contiguous()).view(rows, dim),
