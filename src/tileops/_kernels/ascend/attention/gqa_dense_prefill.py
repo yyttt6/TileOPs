@@ -789,6 +789,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
     # Each extra in-flight tile also needs its own row statistics.
     prob_slots = 3 if packed_d128 else 2
     pv_lag = prob_slots + 1
+    # When every core keeps the same Q head across rows, its leading K
+    # tiles are identical until the request changes. Leave the three
+    # streaming slots independent of the pinned prefix.
+    pinned_keys = 4 if partial and num_heads == num_cores else 0
 
     # Consecutive Q tasks on core cid visit head (task * num_cores + cid) % num_heads.
     # Cache that short cycle in aligned UB slots for the lifetime of the kernel.
@@ -1222,7 +1226,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
             T.assume(kv_len % 128 == 0)
         T.assume(kv_len >= q_len)
         q_l1 = T.alloc_l1((2, BR, D), out_dtype)
-        k_l1 = T.alloc_l1((3, BC, D), out_dtype)
+        k_l1 = T.alloc_l1((3 + pinned_keys, BC, D), out_dtype)
         v_l1 = T.alloc_l1((3, D0, BC), out_dtype)
         p_l1 = T.alloc_l1((prob_slots, BR, BC), out_dtype)
         # Shared L0 rings have fixed 32 KiB slots for BOTH GEMMs.
@@ -1264,6 +1268,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                 T.ascend_cross_core_set_flag(4, "PIPE_MTE1", 12 + e * 16)
                 if prob_slots == 3:
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE1", 14 + e * 16)
+            load_slot = T.alloc_var("int32", init=0)
+            read_slot = T.alloc_var("int32", init=0)
+            next_col = T.alloc_var("int32", init=0)
             tk = T.alloc_var("int32", init=0)
             kk = T.alloc_var("int32", init=0)
             tq = T.alloc_var("int32", init=0)
@@ -1311,6 +1318,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             kv = 0
                             tv += 1
 
+                # QK consumes the preceding DMA. Capture its slot and row boundary
+                # before advancing the producer, even when the DMA loop drains.
+                read_slot = load_slot
+                next_col = kk
                 if step < total:
                     tile = tk * num_cores + cid
                     # Cursor invariants: the stream contains exactly the
@@ -1353,16 +1364,26 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         * BC
                     )
                     extent = key_extent(kv_len, request, delta, kk)
-                    T.copy(K[batch, start : start + extent, head // group, :], k_l1[step % 3, :, :])
+                    count = visible_tiles(tile, M_TILES, PREFIX, delta, kv_len)
+                    if pinned_keys:
+                        # At least three columns separate the last use of a pinned
+                        # tile from the next request's overwrite under the ring flags.
+                        load_slot = T.if_then_else(
+                            M_TILES >= 3 and kk < pinned_keys, 3 + kk, step % 3
+                        )
+                    if not pinned_keys or load_slot < 3 or mt == 0 or kk + 1 == count:
+                        T.copy(
+                            K[batch, start : start + extent, head // group, :],
+                            k_l1[load_slot if pinned_keys else step % 3, :, :],
+                        )
                     T.ascend_set_flag("MTE2_MTE1", 3 + step % 3)
                     kk += 1
-                    if kk == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
+                    if kk == count:
                         kk = 0
                         tk += 1
 
                 if step >= 1 and step < total + 1:
                     g = step - 1
-                    tile = tq * num_cores + cid
                     T.ascend_wait_flag("FIX_M", 2 + g % 2)
                     if kq == 0:
                         T.ascend_wait_flag("MTE2_MTE1", 6 + tq % 2)
@@ -1372,7 +1393,11 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         T.assume(0 <= ls < 2)
                         T.ascend_wait_flag("M_MTE1", ls)
                         T.copy(q_l1[tq % 2, :, sk * D : (sk + 1) * D], a_l0[ls, :, :D])
-                        T.copy(k_l1[g % 3, :, sk * D : (sk + 1) * D], b_l0[ls, :, :D])
+                        T.assume(0 <= read_slot < 3 + pinned_keys)
+                        T.copy(
+                            k_l1[read_slot if pinned_keys else g % 3, :, sk * D : (sk + 1) * D],
+                            b_l0[ls, :, :D],
+                        )
                         T.ascend_set_flag("MTE1_M", ls)
                         T.ascend_wait_flag("MTE1_M", ls)
                         T.gemm(
@@ -1386,10 +1411,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     l0_sequence += 1
                     T.ascend_set_flag("M_FIX", 2 + g % 2)
                     T.ascend_set_flag("MTE1_MTE2", 3 + g % 3)
-                    kq += 1
-                    if kq == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
+                    kq = next_col
+                    if next_col == 0:
                         T.ascend_set_flag("MTE1_MTE2", 6 + tq % 2)
-                        kq = 0
                         tq += 1
 
                 if not call.has_sinks or window_left >= 0:  # noqa: SIM102 - Static specialization guard.
