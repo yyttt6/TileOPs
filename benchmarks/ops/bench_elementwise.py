@@ -33,6 +33,7 @@ from tileops.elementwise import (
     Expm1FwdOp,
     FloorDivideFwdOp,
     FloorFwdOp,
+    GcdFwdOp,
     GeFwdOp,
     GELUFwdOp,
     GtFwdOp,
@@ -120,6 +121,11 @@ def test_mul_bench(case) -> None:
 @pytest.mark.parametrize("case", bench.cases(DivFwdOp), ids=lambda case: case.id)
 def test_div_bench(case) -> None:
     _bench(DivFwdOp, case)
+
+
+@pytest.mark.parametrize("case", bench.cases(GcdFwdOp), ids=lambda case: case.id)
+def test_gcd_bench(case) -> None:
+    _bench(GcdFwdOp, case)
 
 
 @pytest.mark.parametrize("case", bench.cases(RemainderFwdOp), ids=lambda case: case.id)

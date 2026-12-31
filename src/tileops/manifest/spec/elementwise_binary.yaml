@@ -149,6 +149,25 @@ DivFwdOp:
     # A rounding mode adds the trunc or floor.
     flops: "(2 if present(rounding_mode) else 1) * prod(broadcast(A, B))"
 
+GcdFwdOp:
+  ref_api: torch.gcd
+  family: elementwise
+  status: implemented
+  signature:
+    forall: {A: Shape, B: Shape, T: "DType[int16 | int32 | int64]"}
+    inputs:
+      input: {dtype: T, shape: "[*A]"}
+      other: {dtype: T, shape: "[*B]"}
+    outputs:
+      output: {dtype: T, shape: "[*broadcast(A, B)]"}
+  workloads:
+  - {A: [2048, 2048], B: [2048, 2048], dtype_cases: [{T: int16}, {T: int32}, {T: int64}], label: dense}
+  - {A: [1023, 1025], B: [1025], dtype_cases: [{T: int32}], label: row-vector}
+  - {A: [4096, 1024], B: [], dtype_cases: [{T: int16}], label: scalar}
+  - {A: [65, 1, 127], B: [1, 63, 1], dtype_cases: [{T: int64}], label: cross-broadcast}
+  roofline:
+    flops: "0"
+
 RemainderFwdOp:
   ref_api: "torch.remainder"
   family: elementwise

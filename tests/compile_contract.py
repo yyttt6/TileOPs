@@ -21,7 +21,9 @@ import torch
 # gains contract-backing compile tests.
 _EVIDENCE_MODULES = (
     "tests.ops.test_compile_boundary",
+    "tests.ops.test_categorical_embedding_bag",
     "tests.ops.test_concat",
+    "tests.ops.test_gcd",
     "tests.ops.test_ngram_hash",
     "tests.ops.test_kda_ascend",
     "tests.ops.test_convolution",

@@ -56,6 +56,25 @@ class EmbeddingWorkload(CallWorkload):
         return Exact(rtol=0, atol=0)
 
 
+class CategoricalEmbeddingBagWorkload(CallWorkload):
+    """Reference pooling of fixed-length bags from a shared table."""
+
+    def ref_program(self, indices, embedding_table, bias=None):
+        """Exclude padding from both the numerator and the denominator."""
+        params = self.arguments()
+        valid = indices != params["padding_idx"]
+        rows = embedding_table[indices.masked_fill(~valid, 0).long()].float()
+        pooled = rows.masked_fill(~valid.unsqueeze(-1), 0).sum(dim=2)
+        if params["mean_pool"]:
+            pooled = pooled / valid.sum(dim=2, keepdim=True).clamp_min(1)
+        if bias is not None:
+            pooled = pooled + bias.float()
+        return pooled.to(embedding_table.dtype)
+
+    def verification(self, *inputs):
+        return Exact()
+
+
 class MaskedScatterWorkload(CallWorkload):
     """A ``MaskedScatterFwdOp`` call: the input, mask and source its manifest call states."""
 

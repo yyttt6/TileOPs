@@ -28,6 +28,7 @@ ENTRIES = {
             "Expm1FwdOp",
             "FloorDivideFwdOp",
             "FloorFwdOp",
+            "GcdFwdOp",
             "GeFwdOp",
             "GELUAndMulFwdOp",
             "GELUFwdOp",

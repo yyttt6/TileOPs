@@ -133,6 +133,15 @@ class DivFwdOp(BinaryOp):
         )
 
 
+class GcdFwdOp(BinaryOp):
+    """Greatest common divisor of two broadcastable signed integer tensors.
+
+    Both operands have the same dtype (int16, int32 or int64). The result of
+    gcd(0, 0) is zero. A magnitude one above the signed maximum is represented
+    by the minimum value of the input dtype.
+    """
+
+
 class RemainderFwdOp(BinaryOp):
     """Element-wise remainder with broadcast: y = a % b."""
 

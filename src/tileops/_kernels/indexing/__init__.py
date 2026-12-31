@@ -1,3 +1,7 @@
+from tileops._kernels.indexing.categorical_embedding_bag import (
+    CategoricalEmbeddingBagCall,
+    CategoricalEmbeddingBagFwdInterface,
+)
 from tileops._kernels.indexing.concat import ConcatCall, ConcatFwdInterface, ConcatKernel
 from tileops._kernels.indexing.embedding import (
     EmbeddingCall,
@@ -12,6 +16,8 @@ from tileops._kernels.indexing.masked_scatter import (
 )
 
 __all__ = [
+    "CategoricalEmbeddingBagCall",
+    "CategoricalEmbeddingBagFwdInterface",
     "ConcatCall",
     "ConcatFwdInterface",
     "ConcatKernel",

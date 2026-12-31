@@ -38,6 +38,7 @@ from tileops._kernels.ascend.elementwise.erf import AscendErfKernel
 from tileops._kernels.ascend.elementwise.exp import AscendExpKernel
 from tileops._kernels.ascend.elementwise.expm1 import AscendExpm1Kernel
 from tileops._kernels.ascend.elementwise.floor import AscendFloorKernel
+from tileops._kernels.ascend.elementwise.gcd import AscendGcdKernel
 from tileops._kernels.ascend.elementwise.gelu import AscendGELUKernel
 from tileops._kernels.ascend.elementwise.gelu_and_mul import AscendGELUAndMulKernel
 from tileops._kernels.ascend.elementwise.gelu_tanh_and_mul import AscendGELUTanhAndMulKernel
@@ -102,6 +103,7 @@ __all__ = [
     "AscendGELUAndMulKernel",
     "AscendGELUKernel",
     "AscendGELUTanhAndMulKernel",
+    "AscendGcdKernel",
     "AscendGeKernel",
     "AscendGtKernel",
     "AscendHardsigmoidKernel",
