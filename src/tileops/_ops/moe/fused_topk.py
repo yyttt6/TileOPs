@@ -6,7 +6,7 @@ import torch
 
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._kernels.moe import FusedTopKCall, FusedTopKFwdInterface, FusedTopKKernel
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["FusedTopKFwdOp"]
@@ -93,11 +93,14 @@ class FusedTopKFwdOp(Op):
         self,
         gating_output: torch.Tensor,
         correction_bias: Optional[torch.Tensor] = None,
+        *,
+        expert_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run top-k routing.
 
         Args:
             gating_output: [T, E] router logits (bf16, fp16, or float32).
+            expert_ids: Optional caller-selected experts in routing order, shape [T,K].
             correction_bias: [E] float32 per-expert bias, or None. Passing it
                 requires scoring_func="sigmoid".
 
@@ -114,6 +117,7 @@ class FusedTopKFwdOp(Op):
                 top_k=self.top_k,
                 scoring_func=self.scoring_func,
                 renormalize=self.renormalize,
+                given_ids=expert_ids is not None,
                 with_correction_bias=correction_bias is not None,
                 num_expert_group=self.num_expert_group,
                 topk_group=self.topk_group,
@@ -122,4 +126,6 @@ class FusedTopKFwdOp(Op):
                 device=gating_output.device,
             ),
         )
-        return kernel(gating_output, correction_bias)
+        if expert_ids is None:
+            return kernel(gating_output, correction_bias)
+        return kernel(gating_output, correction_bias, expert_ids)

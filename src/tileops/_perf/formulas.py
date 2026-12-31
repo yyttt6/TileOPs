@@ -1374,3 +1374,40 @@ def moe_grouped_gate_up_fp8_roofline(call: CallView) -> tuple[int, int]:
     epilogue = _swiglu_fp8_quant_flops(n // 2, indices["swiglu_limit"])
     flops = rows * (2 * n * indices["K"] + epilogue)
     return flops, _moe_layout_bytes(call, rows=(), weights=("b", "b_scale"))
+
+
+def rope_positions_roofline(call: "CallView") -> tuple[int, int]:
+    """3 per rotated value of query and key. Both are read and written whole, in place only
+    their rotary columns; positions (and offsets) are read, and the cache rows they name read
+    once, cos and sin in the query's dtype."""
+    indices = call.indices
+    index = call.metadata_values("positions")
+    if call.present("offsets"):
+        offsets = call.metadata_values("offsets")
+        index = [p + o for p, o in zip(index, offsets, strict=True)]
+    flat_index = flat(index)
+    rows, tokens = set(flat_index), len(flat_index)
+    rotated, moved = 0, 0
+    written = rope_positions_writes(call)
+    for name in ("query", "key"):
+        if call.present(name):
+            heads = prod(call.tensors[name][0]) // max(tokens * indices["head_size"], 1)
+            rotated += tokens * heads * indices["rotary_dim"]
+            moved += 2 * written.get(name, call.bytes(name))
+    for name in ("positions", "offsets"):
+        if call.present(name):
+            moved += call.bytes(name)
+    moved += len(rows) * indices["rotary_dim"] * _elem_bytes(call, "query")
+    return 3 * rotated, moved
+
+
+def rope_positions_writes(call: "CallView") -> dict[str, int]:
+    """In place, the rotary columns of query and key; out of place, nothing in part."""
+    indices = call.indices
+    if not indices.get("inplace", False):
+        return {}
+    return {
+        name: call.bytes(name) // indices["head_size"] * indices["rotary_dim"]
+        for name in ("query", "key")
+        if call.present(name)
+    }

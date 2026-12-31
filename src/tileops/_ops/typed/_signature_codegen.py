@@ -2246,7 +2246,12 @@ def op_entry(cls: type) -> dict | None:
         ValueError: ``spec`` fails a check the manifest validator applies to an entry.
     """
     if in_tree(cls):
-        return _try_load_entry(cls.__name__)
+        entry = _try_load_entry(cls.__name__)
+        if entry and "overload" in entry:
+            from tileops.manifest._dialect import split_overload
+
+            return split_overload(entry)[2]
+        return entry
     spec = cls.__dict__.get("spec")
     if spec is None:
         return None

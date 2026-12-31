@@ -5,8 +5,24 @@ from benchmarks.api import Implementation
 from benchmarks.baselines import private_inputs
 from workloads.rope import RoPECall, RoPECosSinCall
 
+
+def _rope_case(call):
+    if "positions" in call.signature.inputs:
+        from workloads.positioned_rope import RoPECall as Positioned
+
+        return Positioned(call)
+    return RoPECall(call)
+
+
+def _rotation(op, case):
+    bound = default_binder(op, case)
+    if not case.arguments.get("inplace"):
+        return bound
+    return private_inputs(bound.run, case.inputs, 1, 2)
+
+
 ENTRIES = {
-    name: Entry(RoPECall)
+    name: Entry(_rope_case, binder=_rotation)
     for name in (
         "RoPEFwdOp",
         "RoPELlama31FwdOp",

@@ -50,9 +50,9 @@ def make_fused_topk(
     routed_scaling_factor: float = 1.0,
 ):
     """Build ``main(logits_gm, bias_gm, weights_gm, ids_gm)`` for one routing call."""
-    if scoring_func not in ("softmax", "sigmoid"):
+    if scoring_func not in ("softmax", "sigmoid", "scores"):
         raise ValueError(f"unknown scoring_func: {scoring_func!r}")
-    if with_bias and scoring_func != "sigmoid":
+    if with_bias and scoring_func == "softmax":
         raise ValueError("with_bias requires scoring_func='sigmoid'")
     if dtype not in ("float16", "bfloat16", "float32"):
         raise TypeError(f"FusedTopK supports float16/bfloat16/float32, got {dtype}")
@@ -153,6 +153,10 @@ def make_fused_topk(
                             else:
                                 inv_row_sum = T.alloc_var(T.float32)
                                 inv_row_sum = T.float32(1) / l_sum
+                    elif scoring_func == "scores":
+                        if not renormalize:
+                            inv_row_sum = T.alloc_var(T.float32)
+                            inv_row_sum = T.float32(routed_scaling_factor if scaled else 1.0)
                     else:  # sigmoid, element-wise, no row reduction
                         for j in T.serial(elems_per_thread):
                             my_scores[j] = T.float32(1) / (T.float32(1) + T.exp(-my_scores[j]))
@@ -279,6 +283,8 @@ def make_fused_topk(
                             logit = T.cast(x_ub[warp_id, idx_vals[lane_id]], "float32")
                             if scoring_func == "softmax":
                                 orig = T.exp(logit - l_max)
+                            elif scoring_func == "scores":
+                                orig = logit
                             else:
                                 orig = T.float32(1) / (T.float32(1) + T.exp(-logit))
                         if renormalize:
@@ -298,6 +304,8 @@ def make_fused_topk(
                                 logit = T.cast(x_ub[warp_id, idx_vals[k]], "float32")
                                 if scoring_func == "softmax":
                                     orig = T.exp(logit - l_max)
+                                elif scoring_func == "scores":
+                                    orig = logit
                                 else:
                                     orig = T.float32(1) / (T.float32(1) + T.exp(-logit))
                                 if renormalize:
@@ -367,8 +375,8 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
             return "requires positive token, expert and top-k counts"
         if call.top_k > call.num_experts:
             return f"needs top_k <= num_experts, got {call.top_k} > {call.num_experts}"
-        if call.with_correction_bias and call.scoring_func != "sigmoid":
-            return "a correction bias requires sigmoid scoring"
+        if call.given_ids:
+            return super().refusal(call)
         if call.num_expert_group < 1 or call.num_experts % call.num_expert_group:
             return (
                 f"needs num_expert_group >= 1 dividing num_experts, got "
@@ -395,12 +403,25 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
         self.dtype = call.dtype
         # The kernel takes a bias tensor, which it ignores without a correction bias.
         self._zero_bias: Optional[torch.Tensor] = None
+        self._scores = call.scoring_func == "sqrtsoftplus" or (
+            call.with_correction_bias and call.scoring_func == "softmax"
+        )
+        if call.given_ids:
+            self._kernel = _given(
+                call.num_tokens,
+                call.num_experts,
+                call.top_k,
+                call.renormalize,
+                call.routed_scaling_factor,
+                _given_width(call.num_tokens),
+            )
+            return
         self._kernel = _compile(
             call.num_tokens,
             call.num_experts,
             call.top_k,
-            self.dtype_str,
-            call.scoring_func,
+            "float32" if self._scores else self.dtype_str,
+            "scores" if self._scores else call.scoring_func,
             call.renormalize,
             call.with_correction_bias,
             call.num_expert_group,
@@ -412,6 +433,7 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
         self,
         gating_output: torch.Tensor,
         correction_bias: Optional[torch.Tensor] = None,
+        expert_ids: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         c = self.call
         self._require_devices(gating_output=gating_output, correction_bias=correction_bias)
@@ -422,6 +444,17 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
                 raise ValueError("correction_bias must be one float32 value per expert")
         elif correction_bias is not None:
             raise ValueError("this specialization was built without a correction bias")
+        if c.given_ids or self._scores:
+            x = gating_output.float()
+            if c.scoring_func == "sqrtsoftplus":
+                gating_output = torch.nn.functional.softplus(x).sqrt()
+            elif c.scoring_func == "sigmoid":
+                gating_output = x.sigmoid()
+            else:
+                gating_output = x.softmax(-1)
+        if c.given_ids:
+            self._require_devices(expert_ids=expert_ids)
+            return self._kernel(gating_output, expert_ids), expert_ids.clone()
         bias = correction_bias
         if bias is None:
             if self._zero_bias is None:
@@ -434,3 +467,41 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
 
 
 register_kernel_type("FusedTopKFwdOp", "ascend", AscendFusedTopKKernel)
+
+
+def _given_width(rows):
+    return 128
+
+
+@functools.lru_cache(maxsize=32)
+def _given(rows, experts, k, renormalize, scale, width):
+    """Preserve hash routing order and repeated experts, skipping selection entirely."""
+    grid = min(64, (rows + width - 1) // width)
+
+    @T.prim_func
+    def main(
+        scores: T.Tensor((rows, experts), "float32"),
+        ids: T.Tensor((rows, k), "int32"),
+        y: T.Tensor((rows, k), "float32"),
+    ):
+        with T.Kernel(grid) as bx:
+            for step in T.serial(T.ceildiv(rows, grid * width)):
+                with T.SimtVF(threads=width):
+                    for j in T.Parallel(width):
+                        row = (step * grid + bx) * width + j
+                        if row < rows:
+                            denom = T.alloc_local((1,), "float32")
+                            denom[0] = 0
+                            if renormalize:
+                                for rank in T.serial(k):
+                                    expert = ids[row, rank]
+                                    if expert >= 0 and expert < experts:
+                                        denom[0] += scores[row, expert]
+                            else:
+                                denom[0] = 1
+                            for rank in T.serial(k):
+                                expert = ids[row, rank]
+                                if expert >= 0 and expert < experts:
+                                    y[row, rank] = scores[row, expert] / denom[0] * scale
+
+    return tilelang.compile(main, target="ascend", out_idx=[2])

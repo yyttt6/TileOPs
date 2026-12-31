@@ -29,6 +29,7 @@ TYPED_OPS = frozenset(
         "MoEPostPermuteFwdOp",
         "FP8QuantPerTokenGroupFwdOp",
         "TopKTopPMaskFwdOp",
+        "FusedTopKFwdOp",
         "ClampFwdOp",
         "ConcatFwdOp",
         "LerpFwdOp",
@@ -46,3 +47,23 @@ TYPED_OPS = frozenset(
         "RoPECosSinFwdOp",
     }
 )
+
+
+def split_overload(entry):
+    """Separate the two signatures while keeping one ordered public workload list.
+
+    A required row field unique to the additional constructor identifies its
+    rows. The existing entry and call parser keep their original behavior.
+    """
+    original = dict(entry)
+    extra = original.pop("overload")
+    key = extra["on"]
+    rows = entry.get("workloads", [])
+    original["workloads"] = [r for r in rows if key not in r]
+    typed = {
+        **original,
+        "signature": extra["signature"],
+        "roofline": extra["roofline"],
+        "workloads": [r for r in rows if key in r],
+    }
+    return key, original, typed

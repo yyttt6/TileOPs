@@ -143,6 +143,8 @@ class EntryPlan:
     # `{"func": callable}` or `{"flops": tree, "bytes": tree or None}`; None without one.
     roofline: dict | None = None
 
+    overload: tuple[str, object] | None = None
+
     def branch(self, point: dict, complete: bool = True) -> PlanBranch:
         """Every per-call quantity at `point`, folded there."""
         sig = self.sig
@@ -190,6 +192,14 @@ def entry_plan(name: str, entry: dict, adts: dict, resolve: bool = True) -> Entr
     diagnostics leaves the plan without one."""
     from tileops.manifest._dialect import TYPED_OPS
 
+    if "overload" in entry:
+        from tileops.manifest._dialect import split_overload
+        from tileops.manifest.typed._plan import entry_plan as typed_plan
+
+        key, original, extra = split_overload(entry)
+        plan = entry_plan(name, original, adts, resolve)
+        plan.overload = (key, typed_plan(name, extra, adts, resolve))
+        return plan
     if name in TYPED_OPS:
         from tileops.manifest.typed._plan import entry_plan as typed_plan
 
@@ -652,6 +662,14 @@ def check_entry(name: str, entry: dict, adts: dict) -> tuple[list[str], list[str
     """
     from tileops.manifest._dialect import TYPED_OPS
 
+    if "overload" in entry:
+        from tileops.manifest._dialect import split_overload
+        from tileops.manifest.typed._plan import check_entry as typed_check
+
+        _, original, extra = split_overload(entry)
+        errors, warnings = check_entry(name, original, adts)
+        more, notes = typed_check(name, extra, adts)
+        return errors + more, warnings + notes
     if name in TYPED_OPS:
         from tileops.manifest.typed._plan import check_entry as typed_check
 

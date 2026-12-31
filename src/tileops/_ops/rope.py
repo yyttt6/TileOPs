@@ -136,6 +136,15 @@ class _RoPEOpBase(Op):
     the input tensor, avoiding device-mismatch issues in multi-GPU settings.
     """
 
+    def __new__(cls, *args, **kwargs):
+        # Original constructors start with the string layout, while token-indexed
+        # constructors require an integer head_size and a cache extent.
+        if "head_size" in kwargs or (args and isinstance(args[0], int)):
+            from tileops._ops import positioned_rope
+
+            return getattr(positioned_rope, cls.__name__)(*args, **kwargs)
+        return super().__new__(cls)
+
     # The rotation convention keys the interface; the scheme variants serve NeoX only.
     rope_layout: str = "neox"
 

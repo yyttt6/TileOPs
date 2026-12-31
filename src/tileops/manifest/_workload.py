@@ -413,6 +413,10 @@ def instantiate(plan: EntryPlan, row: dict, dtype_case: dict, *, metadata: bool 
     """
     from tileops.manifest._dialect import TYPED_OPS
 
+    if getattr(plan, "overload", None) and plan.overload[0] in row:
+        from tileops.manifest.typed._workload import instantiate as typed_call
+
+        return typed_call(plan.overload[1], row, dtype_case, metadata=metadata)
     if plan.sig.name in TYPED_OPS:
         from tileops.manifest.typed._workload import instantiate as typed_call
 
@@ -780,6 +784,12 @@ def check_workloads(name: str, entry: dict, adts: dict) -> list[str]:
     """Row diagnostics for one entry, each prefixed with its op name."""
     from tileops.manifest._dialect import TYPED_OPS
 
+    if "overload" in entry:
+        from tileops.manifest._dialect import split_overload
+        from tileops.manifest.typed._workload import check_workloads as typed_check
+
+        _, original, extra = split_overload(entry)
+        return check_workloads(name, original, adts) + typed_check(name, extra, adts)
     if name in TYPED_OPS:
         from tileops.manifest.typed._workload import check_workloads as typed_check
 

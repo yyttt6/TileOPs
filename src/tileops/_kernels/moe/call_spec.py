@@ -50,6 +50,7 @@ class FusedTopKCall(CallSpec):
     scoring_func: str = "softmax"
     renormalize: bool = False
     with_correction_bias: bool = False
+    given_ids: bool = False
     num_expert_group: int = 1
     topk_group: int = 1
     routed_scaling_factor: float = 1.0
