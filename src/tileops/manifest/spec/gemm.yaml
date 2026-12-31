@@ -17,11 +17,20 @@ GEMMFwdOp:
     params:
       trans_a: {type: bool, default: false}
       trans_b: {type: bool, default: true}
+      # nvmath's MatmulOptions.result_type: float32 keeps the float32 sum of 16-bit operands, as
+      # DeepSeek-V4-Flash Gate.forward computes router logits with F.linear(a.float(), b.float()).
+      out_dtype: {type: "float32 | None", default: null, kw_only: true}
+      # nvmath's Matmul has no gated SiLU-and-mul epilogue; activation follows SiLUAndMulFwdOp's
+      # entry (flashinfer.activation.silu_and_mul, vLLM SiluAndMul) over the product: b holds the
+      # N gate rows, then the N up rows, and d equals the product without it followed by
+      # SiLUAndMulFwdOp.
+      activation: {type: "'silu_and_mul' | None", default: null, kw_only: true}
     inputs:
       a: {dtype: T, shape: "Mat[trans_a, M, K]"}
-      b: {dtype: T, shape: "Mat[trans_b, K, N]"}
+      b: {dtype: T, shape: "Mat[trans_b, K, 2 * N if present(activation) else N]"}
+      bias: {dtype: T, shape: "[2 * N if present(activation) else N]", type: "Tensor | None", default: null}
     outputs:
-      d: {dtype: T, shape: "[M, N]"}
+      d: {dtype: "coalesce_dtype(out_dtype, T)", shape: "[M, N]"}
 
   workloads:
   # trans_a/trans_b pick the storage layout the kernel compiles for. The NT (N, K) shapes mirror
@@ -62,9 +71,27 @@ GEMMFwdOp:
   - {M: 128, N: 34816, K: 5120, trans_a: false, trans_b: true, label: qwen3.8-gate-up-pf128, dtype_cases: [{T: bfloat16}]}
   - {M: 512, N: 34816, K: 5120, trans_a: false, trans_b: true, label: qwen3.8-gate-up-pf512, dtype_cases: [{T: bfloat16}]}
   - {M: 4096, N: 4096, K: 4096, trans_a: true, trans_b: true, label: square-4k-tt, dtype_cases: [{T: bfloat16}]}
+  - {M: 6144, N: 1024, K: 4096, out_dtype: float32, label: ds-v4-flash-comp-1024-6k, dtype_cases: [{T: bfloat16}]}
+  - {M: 8192, N: 1024, K: 4096, out_dtype: float32, label: ds-v4-flash-comp-1024, dtype_cases: [{T: bfloat16}]}
+  - {M: 12288, N: 512, K: 4096, out_dtype: float32, label: ds-v4-flash-comp-512-12k, dtype_cases: [{T: bfloat16}]}
+  - {M: 8192, N: 512, K: 4096, out_dtype: float32, label: ds-v4-flash-comp-512, dtype_cases: [{T: bfloat16}]}
+  - {M: 64, N: 129280, K: 4096, out_dtype: float32, label: ds-v4-flash-lm-head-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 4096, N: 256, K: 4096, out_dtype: float32, label: ds-v4-flash-router-4k, dtype_cases: [{T: bfloat16}]}
+  - {M: 64, N: 256, K: 4096, out_dtype: float32, label: ds-v4-flash-router-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 8192, N: 256, K: 4096, out_dtype: float32, label: ds-v4-flash-router-pf, dtype_cases: [{T: bfloat16}]}
+  - {M: 2048, N: 288, K: 4096, out_dtype: float32, label: glm-5.3-flash-router-2k, dtype_cases: [{T: bfloat16}]}
+  - {M: 64, N: 288, K: 4096, out_dtype: float32, label: glm-5.3-flash-router-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 8192, N: 288, K: 4096, out_dtype: float32, label: glm-5.3-flash-router-pf, dtype_cases: [{T: bfloat16}]}
+  - {M: 4096, N: 4608, K: 3584, trans_a: false, trans_b: true, some: [bias], label: qwen2.5-7b-prefill-qkv, dtype_cases: [{T: bfloat16}]}
+  - {M: 1, N: 4608, K: 3584, trans_a: false, trans_b: true, some: [bias], label: qwen2.5-7b-qkv-b1, dtype_cases: [{T: bfloat16}]}
+  - {M: 64, N: 4608, K: 3584, trans_a: false, trans_b: true, some: [bias], label: qwen2.5-7b-qkv-b64, dtype_cases: [{T: bfloat16}]}
+  - {M: 1, N: 17408, K: 5120, trans_a: false, trans_b: true, activation: silu_and_mul, label: qwen3.8-gu-silu-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 4096, N: 17408, K: 5120, trans_a: false, trans_b: true, activation: silu_and_mul, label: qwen3.8-gu-silu-pf4096, dtype_cases: [{T: bfloat16}]}
+  - {M: 512, N: 17408, K: 5120, trans_a: false, trans_b: true, activation: silu_and_mul, label: qwen3.8-gu-silu-pf512, dtype_cases: [{T: bfloat16}]}
 
   roofline:
-    flops: "2 * M * N * K"
+    # Under activation, the 2N-column product plus SiLUAndMulFwdOp's 6 per output element.
+    flops: "(2 if present(activation) else 1) * (2 * M * N * K + (M * N if present(bias) else 0)) + (6 * M * N if present(activation) else 0)"
 
 GEMMFP8FwdOp:
   ref_api: deep_gemm.fp8_gemm_nt
@@ -282,15 +309,15 @@ GroupedGEMMFwdOp:
         cases:
         - {when: false, is: "[M, N]"}
         - {when: true, is: "[G, N, K]"}
-    forall: {M: Dim, G: Dim, N: Dim, K: Dim, T: "DType[float16 | bfloat16]"}
+    forall: {sizes: "Seq[Int]", M: Dim, G: Dim, N: Dim, K: Dim, T: "DType[float16 | bfloat16]"}
     params:
       trans_a: {type: bool, default: false}
       trans_b: {type: bool, default: true}
     inputs:
       a: {dtype: T, shape: "A[trans_a, M, N, K]"}
       b: {dtype: T, shape: "B[trans_a, trans_b, M, G, N, K]"}
-      batch_sizes: {dtype: int32, shape: "[G]", values: "as_tensor(balanced_sizes(M, G))", requires: ["in_range(0, M + 1)", "sums_to(M)"]}
-      batch_offsets: {dtype: int32, shape: "[G]", values: "exclusive_prefix_sum(balanced_sizes(M, G))", requires: ["exclusive_prefix_of(batch_sizes)"]}
+      batch_sizes: {dtype: int32, shape: "[G]", values: "as_tensor(sizes)", requires: ["in_range(0, M + 1)", "sums_to(M)"]}
+      batch_offsets: {dtype: int32, shape: "[G]", values: "exclusive_prefix_sum(sizes)", requires: ["exclusive_prefix_of(batch_sizes)"]}
     outputs:
       d: {dtype: T, shape: "Out[trans_a, M, G, N, K]"}
     shape_rules:
@@ -300,12 +327,15 @@ GroupedGEMMFwdOp:
     - "K > 0"
 
   workloads:
-  - {M: 4096, G: 16, N: 4096, K: 4096, trans_a: false, trans_b: true, dtype_cases: [{T: float16}, {T: bfloat16}], label: moe-fwd}
-  - {M: 4096, G: 16, N: 4096, K: 4096, trans_a: false, trans_b: false, dtype_cases: [{T: float16}], label: moe-dgrad}
-  - {M: 4096, G: 16, N: 4096, K: 4096, trans_a: true, trans_b: false, dtype_cases: [{T: float16}], label: moe-wgrad}
-  - {M: 8, G: 16, N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-empty}
-  - {M: 1024, G: 16, N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-routed1k}
-  - {M: 257, G: 16, N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-ragged}
+  - {M: 4096, sizes: "balanced_sizes(4096, 16)", N: 4096, K: 4096, trans_a: false, trans_b: true, dtype_cases: [{T: float16}, {T: bfloat16}], label: moe-fwd}
+  - {M: 4096, sizes: "balanced_sizes(4096, 16)", N: 4096, K: 4096, trans_a: false, trans_b: false, dtype_cases: [{T: float16}], label: moe-dgrad}
+  - {M: 4096, sizes: "balanced_sizes(4096, 16)", N: 4096, K: 4096, trans_a: true, trans_b: false, dtype_cases: [{T: float16}], label: moe-wgrad}
+  - {M: 8, sizes: "balanced_sizes(8, 16)", N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-empty}
+  - {M: 1024, sizes: "balanced_sizes(1024, 16)", N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-routed1k}
+  - {M: 257, sizes: "balanced_sizes(257, 16)", N: 1536, K: 2048, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: qwen3-30b-ep8-ragged}
+  - {M: 172, N: 1536, K: 2048, sizes: [11, 12, 3, 26, 1, 3, 28, 0, 8, 21, 1, 36, 4, 15, 1, 2], trans_a: false, trans_b: true, label: qwen3-30b-ep8-skew-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 6843, N: 2048, K: 768, sizes: [360, 34, 103, 889, 352, 155, 1993, 31, 363, 749, 160, 899, 142, 558, 0, 55], trans_a: false, trans_b: true, label: qwen3-30b-ep8-skew-down, dtype_cases: [{T: bfloat16}]}
+  - {M: 6843, N: 1536, K: 2048, sizes: [360, 34, 103, 889, 352, 155, 1993, 31, 363, 749, 160, 899, 142, 558, 0, 55], trans_a: false, trans_b: true, label: qwen3-30b-ep8-skew-up, dtype_cases: [{T: bfloat16}]}
 
   roofline:
     flops: "2 * M * N * K"

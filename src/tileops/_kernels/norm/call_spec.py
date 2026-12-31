@@ -78,6 +78,9 @@ class LayerNormCall(CallSpec):
     eps: float = 1e-5
     dtype: torch.dtype = torch.float16
     rows: int = 0
+    zero_centered: bool = False
+    group_size: int | None = None
+    round_before_norm: bool = True
 
 
 @dataclasses.dataclass(frozen=True)

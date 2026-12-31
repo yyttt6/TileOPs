@@ -3,16 +3,20 @@
 # of a single (M, 2*N) input tensor.
 
 SiLUAndMulFwdOp:
-  # Composite expression: F.silu(gate) * value where input = [gate, value]
-  # along the last dim, input.shape == (M, 2*N). No single torch.* symbol.
+  # A positive swiglu_limit first clamps gate to <= limit and value to [-limit, limit], as vLLM
+  # SiluAndMulWithClamp does; scale multiplies each row before the one rounding to T, as
+  # DeepSeek-V4-Flash Expert.forward applies its routing weights.
   family: elementwise
   status: implemented
   ref_api: flashinfer.activation.silu_and_mul
 
   signature:
     forall: {M: Dim, N: Dim, T: "DType[float16 | bfloat16 | float32]"}
+    params:
+      swiglu_limit: {type: float, default: 0.0}
     inputs:
       input: {dtype: T, shape: "[M, 2 * N]"}
+      scale: {dtype: float32, shape: "[M]", type: "Tensor | None", default: null, kw_only: true}
     outputs:
       output: {dtype: T, shape: "[M, N]"}
 
@@ -21,12 +25,14 @@ SiLUAndMulFwdOp:
   - {M: 2048, N: 14336, dtype_cases: [{T: float16}, {T: bfloat16}], label: "llama-8b-ffn-prefill"}
   - {M: 1, N: 14336, dtype_cases: [{T: bfloat16}], label: "llama-8b-ffn-decode"}
   - {M: 32, N: 12288, dtype_cases: [{T: bfloat16}], label: qwen3-8b-swiglu-b32}
+  - {M: 196608, N: 2048, swiglu_limit: 10.0, some: [scale], label: dsv4-flash-routed-32k, dtype_cases: [{T: bfloat16}]}
+  - {M: 24576, N: 2048, swiglu_limit: 10.0, some: [scale], label: dsv4-flash-routed-4k, dtype_cases: [{T: bfloat16}]}
+  - {M: 6, N: 2048, swiglu_limit: 10.0, some: [scale], label: dsv4-flash-routed-t1, dtype_cases: [{T: bfloat16}]}
+  - {M: 4096, N: 2048, swiglu_limit: 10.0, label: dsv4-flash-shared-4k, dtype_cases: [{T: bfloat16}]}
 
   roofline:
-    # FLOPs: silu(gate) = gate * sigmoid(gate); sigmoid = neg + exp + add +
-    # recip = 4. silu adds one mul (= 5). Final mul-by-value = 1. Total 6
-    # per output element. N output elements per row, M rows.
-    flops: "6 * M * N"
+    # Per element: sigmoid (4) and two muls (2), plus the two clamps under a limit and the row scale.
+    flops: "(6 + (2 if swiglu_limit > 0 else 0) + (1 if present(scale) else 0)) * M * N"
 
 GELUAndMulFwdOp:
   # Composite expression: F.gelu(gate, approximate=approximate) * value where

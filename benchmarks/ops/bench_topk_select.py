@@ -61,7 +61,9 @@ def test_topk_select_bench(case) -> None:
         "torch": case.reference,
         TORCH_COMPILE_TAG: compiled_reference(case.reference),
     }
-    flashinfer_fn = _flashinfer_topk(case.workload, inputs[1], inputs[2])
+    flashinfer_fn = (
+        _flashinfer_topk(case.workload, inputs[1], inputs[2]) if len(inputs) == 3 else None
+    )
     if flashinfer_fn is not None:
         implementations[FLASHINFER_TAG] = flashinfer_fn
 

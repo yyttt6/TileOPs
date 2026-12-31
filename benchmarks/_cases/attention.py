@@ -7,6 +7,7 @@ from benchmarks.api import Implementation
 from benchmarks.baselines import private_inputs
 from workloads.attention.block_index_prepare import BlockIndexPrepareCall
 from workloads.attention.dsa import DSADecodeCall, DSAPagedCall, DSASeparateKVWorkload
+from workloads.attention.expanded_topk import ExpandedTopKCall
 from workloads.attention.fp8_lightning_indexer import FP8LightningIndexerCall
 from workloads.attention.gated_pool_compress import (
     GatedPoolCompressFwdCall,
@@ -81,6 +82,20 @@ def _mla_cache_write_binder(op: Any, case: Any) -> Implementation:
     return private_inputs(lambda *args: mla_cache_write_result(op, *args), case.inputs, 2)
 
 
+def _topk_select_workload(call):
+    if (
+        call.params["fill_value"] is not None
+        or call.params["pool_size"] != 1
+        or call.params["tail_align"] is not None
+        or call.present("tail")
+        or "offset" in call.tensors
+        or call.scalars.get("offset", 0)
+        or call.indices["S_kv"] < call.indices["top_k"]
+    ):
+        return ExpandedTopKCall(call)
+    return TopKSelectCall(call)
+
+
 def _block_index_prepare(op, case):
     def run(*args):
         return (*op(*args), args[6], args[7])
@@ -115,7 +130,7 @@ ENTRIES = {
     "NSAVarlenFwdOp": Entry(NSAFwdCall),
     "ReLUIndexScoresFwdOp": Entry(ReLUIndexScoresCall),
     "BlockIndexPrepareFwdOp": Entry(BlockIndexPrepareCall, binder=_block_index_prepare),
-    "TopKSelectFwdOp": Entry(TopKSelectCall),
+    "TopKSelectFwdOp": Entry(_topk_select_workload),
     "FP8LightningIndexerFwdOp": Entry(FP8LightningIndexerCall, count_copies=True),
 }
 

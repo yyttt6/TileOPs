@@ -244,6 +244,19 @@ def _validate_on_host(policy):
     return Custom(validate, policy.reason, controls=policy.controls)
 
 
+def _bf16_fma(x, y, z):
+    # NPU addcmul can round the product first. Split the FP32 coefficient
+    # so each product with a promoted BF16 input fits in 24 bits. Recover
+    # the addition error before rounding the final sum.
+    hi = (y.contiguous().view(torch.int32) & -256).view(torch.float32)
+    leading = x * hi
+    trailing = x * (y - hi)
+    total = leading + z
+    used = total - leading
+    error = (leading - (total - used)) + (z - used)
+    return total + (error + trailing)
+
+
 def _rotate_torch(x, cos, sin, offset):
     start = x.shape[-1] - 2 * cos.shape[1]
     positions = torch.arange(x.shape[0], device=x.device, dtype=torch.int32) + offset
@@ -251,8 +264,8 @@ def _rotate_torch(x, cos, sin, offset):
     c = torch.index_select(cos, 0, idx)[:, None]
     s = torch.index_select(sin, 0, idx)[:, None]
     lo, hi = x[..., start:].float().unflatten(-1, (-1, 2)).unbind(-1)
-    even = torch.addcmul(-(hi * s), lo, c)
-    odd = torch.addcmul(hi * c, lo, s)
+    even = _bf16_fma(lo, c, -(hi * s))
+    odd = _bf16_fma(lo, s, hi * c)
     pairs = torch.stack((even, odd), dim=-1).flatten(-2)
     return torch.cat((x[..., :start], pairs.bfloat16()), dim=-1)
 

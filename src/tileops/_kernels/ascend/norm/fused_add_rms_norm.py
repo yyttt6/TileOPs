@@ -176,6 +176,10 @@ else:
                 raise ValueError("Invalid fused norm signature")
             if not input.numel():
                 return [torch.empty_like(input), torch.empty_like(input)]
+            if self.call.zero_centered or not self.call.round_before_norm:
+                from tileops._kernels.ascend.norm.group_rms import normalize
+
+                return normalize(self.call, input, weight, residual)
             xx = input.reshape(-1, n)
             self.compiled = build(
                 xx.shape[0], n, str(self.call.dtype).split(".")[-1], self.call.eps, True

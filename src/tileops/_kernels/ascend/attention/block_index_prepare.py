@@ -132,7 +132,7 @@ class AscendBlockIndexPrepareKernel(Kernel, BlockIndexPrepareFwdInterface):
             c.rotary_dim,
             self.dtype_to_str(c.table_dtype),
             c.eps,
-            64,
+            128,
         )
         return program(q, raw_key, q_weight, k_weight, positions, cos_sin, raw_ring, block_keys)
 

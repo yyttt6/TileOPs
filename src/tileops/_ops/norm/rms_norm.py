@@ -13,7 +13,7 @@ from tileops._kernels.norm import (
     RMSNormTwoPassKernel,
 )
 from tileops._kernels.norm.call_spec import LayerNormCall, RMSNormFwdInterface
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["RMSNormFwdOp"]
@@ -53,6 +53,8 @@ class RMSNormFwdOp(Op):
         normalized_shape: Sequence[int],
         eps: Optional[float] = None,
         *,
+        group_size: Optional[int] = None,
+        zero_centered: bool = False,
         target: Target = None,
     ) -> None:
         """Build the op. Shapes and dtype are taken from the first call.
@@ -61,10 +63,14 @@ class RMSNormFwdOp(Op):
             normalized_shape: Trailing-axis shape over which the reduction runs.
             eps: Epsilon for numerical stability; ``None`` takes the machine epsilon of
                 float32, the dtype the reduction accumulates in, as torch does.
+            group_size: Normalize each contiguous group within a row separately.
+            zero_centered: Add one to the affine weight in FP32.
             target: Which set of kernels serves this op — a target name, ``BUILTIN`` for the
                 in-tree kernels, or ``None`` to decide from the input device.
         """
         self.normalized_shape = normalized_shape
+        self.group_size = group_size
+        self.zero_centered = zero_centered
         self.eps = eps
         super().__init__(target=target)
 
@@ -89,5 +95,7 @@ class RMSNormFwdOp(Op):
                 eps=torch.finfo(torch.float32).eps if self.eps is None else float(self.eps),
                 dtype=x.dtype,
                 rows=x.numel() // n,
+                zero_centered=self.zero_centered,
+                group_size=self.group_size,
             ),
         )(x, weight)

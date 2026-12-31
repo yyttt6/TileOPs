@@ -7,7 +7,7 @@ import tilelang.ascend.language as T
 import torch
 import torch.nn.functional as F
 
-from tileops._kernels.ascend.attention.relu_index_scores import _contract
+from tileops._kernels.ascend.gemm.dense_product import contract as _contract
 from tileops._kernels.ascend.sequence_modeling.streams import _four_stream, _inject, _mean
 
 

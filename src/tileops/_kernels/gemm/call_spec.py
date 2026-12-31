@@ -46,6 +46,9 @@ class GEMMCall(CallSpec):
     dtype: Optional[torch.dtype] = None
     trans_a: bool = False
     trans_b: bool = False
+    out_dtype: torch.dtype | None = None
+    has_bias: bool = False
+    activation: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)

@@ -157,6 +157,8 @@ class MGroupedGEMMFP8Call(CallSpec):
     k: int = 0
     a_scale_shape: tuple[int, ...] = ()
     b_scale_shape: tuple[int, ...] = ()
+    alignment: int = 1
+    per_row: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

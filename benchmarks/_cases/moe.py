@@ -4,6 +4,11 @@ import torch
 
 from benchmarks._cases import Entry
 from benchmarks.api import Implementation
+from workloads.fp8_experts import (
+    IndexedExpertDownFP8Workload,
+    IndexedExpertGateUpFP8Workload,
+    MoEGroupedGateUpFP8Workload,
+)
 from workloads.moe import (
     FusedMoESharedExpertWorkload,
     FusedMoEWorkload,
@@ -41,6 +46,9 @@ def _topk_inputs(workload) -> tuple:
 ENTRIES = {
     "FusedTopKFwdOp": Entry(FusedTopKWorkload, inputs=_topk_inputs),
     "MoEPermuteAlignFwdOp": Entry(MoEPermuteAlignWorkload),
+    "IndexedExpertGateUpFP8FwdOp": Entry(IndexedExpertGateUpFP8Workload),
+    "IndexedExpertDownFP8FwdOp": Entry(IndexedExpertDownFP8Workload),
+    "MoEGroupedGateUpFP8FwdOp": Entry(MoEGroupedGateUpFP8Workload),
     "MoEPrePermuteWithScalesFwdOp": Entry(MoEPrePermuteWithScalesWorkload),
     "MoEPrePermuteFwdOp": Entry(MoEPrePermuteWorkload),
     "MoEPostPermuteFwdOp": Entry(MoEPostPermuteWorkload),

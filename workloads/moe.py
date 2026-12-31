@@ -305,6 +305,12 @@ class MoEGroupedGEMMFP8Workload(CallWorkload):
         layout_metadata: torch.Tensor,
     ) -> torch.Tensor:
         """Each operand dequantized in fp32 under its block scales, then the masked GEMM."""
+        if self.call.params["layout"].kind == "contiguous":
+            from workloads.fp8_experts import _ref_moe_grouped_gemm_fp8
+
+            return _ref_moe_grouped_gemm_fp8(
+                a, a_scale, b, b_scale, layout_metadata, self.call.params["layout"]
+            )
         a_f = a.float() * a_scale.repeat_interleave(128, dim=-1)
         b_f = b.float() * b_scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
         return ref_moe_grouped_gemm(
@@ -386,11 +392,16 @@ class MoEExpertMLPWorkload(CallWorkload):
 class MoEPostPermuteWorkload(CallWorkload):
     """Expert outputs, routing weights and inverse indices of one ``MoEPostPermuteFwdOp`` call."""
 
+    def gen_inputs(self):
+        inputs = super().gen_inputs()
+        return inputs if inputs[-1] is not None else inputs[:3]
+
     def ref_program(
         self,
         expert_output: torch.Tensor,
         topk_weights: torch.Tensor,
         inverse_indices: torch.Tensor,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``out[t] = scale * sum_k w[t, k] * rows[inverse[t * K + k]]`` in fp32, then cast."""
         p = self.call.params
@@ -401,6 +412,8 @@ class MoEPostPermuteWorkload(CallWorkload):
         if p["epilogue"] is not None:
             out = out * p["epilogue"].routed_scaling_factor
         dtype = expert_output.dtype if p["out_dtype"] is None else getattr(torch, p["out_dtype"])
+        if residual is not None:
+            out = out + residual.float()
         return out.to(dtype)
 
     def verification(self, *inputs):
@@ -1179,10 +1192,11 @@ class MoEPrePermuteWithScalesWorkload(CallWorkload):
 
     def torch_program(self, hidden_states, local_expert_ids, hidden_scales=None, topk_weights=None):
         ids = local_expert_ids.flatten()
-        order = torch.argsort(ids)
-        inverse = torch.argsort(order).int()
-        tokens = order // local_expert_ids.shape[1]
         groups = self.call.params["num_local_experts"]
+        order = torch.argsort(ids.float() if groups <= 2**24 else ids)
+        flat = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
+        inverse = torch.empty_like(ids).scatter_(0, order, flat)
+        tokens = order // local_expert_ids.shape[1]
         counts = ids.new_zeros((groups,)).scatter_add_(0, ids.long(), torch.ones_like(ids))
         ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
 

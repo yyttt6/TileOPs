@@ -449,6 +449,7 @@ VectorNormFwdOp:
   - {ord: .inf, S: [2048, 4096], dim: -1, dtype: float32, dtype_cases: [{T: bfloat16}], label: inf-hidden-state-fp32}
   - {ord: 1, S: [2048, 4096], dim: -1, dtype: float32, label: l1-hidden-state, dtype_cases: [{T: bfloat16}]}
   - {ord: 2, S: [2048, 4096], dim: -1, dtype: float32, label: l2-hidden-state, dtype_cases: [{T: bfloat16}]}
+  - {ord: .inf, S: [2048, 4096], dim: -1, dtype: float32, label: inf-hidden-state, dtype_cases: [{T: bfloat16}]}
   roofline:
     # One fold per element; ord 2 adds a square root per output.
     flops: "2 * prod(S) + (prod(reduced(S, dim, keepdim, 'full')) if ord == 2 else 0)"

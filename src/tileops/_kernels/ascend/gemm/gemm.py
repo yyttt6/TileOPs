@@ -47,28 +47,57 @@ class AscendGEMMKernel(Kernel, GEMMFwdInterface):
     def refusal(cls, call: GEMMCall) -> Optional[str]:
         if call.dtype not in (torch.bfloat16, torch.float16):
             return "requires float16 or bfloat16 operands"
-        if call.trans_a:
-            return "requires trans_a=False"
-        dtype = _dtype_name(call.dtype)
-        schedule = SCHEDULES.get((call.m, call.n, call.k, dtype))
-        if schedule is None:
-            return f"no schedule for M={call.m}, N={call.n}, K={call.k}, dtype={dtype}"
-        if call.trans_b != schedule[1]:
-            return (
-                f"the M={call.m}, N={call.n}, K={call.k}, dtype={dtype} schedule "
-                f"requires trans_b={schedule[1]}"
-            )
+        if min(call.m, call.n, call.k) <= 0:
+            return "requires positive matrix dimensions"
         return super().refusal(call)
 
     def __init__(self, call: GEMMCall):
         device_index = call.device.index
         super().__init__(device_index=device_index)
-        self._compiled_fn = _make_gemm_kernel(
-            call.m, call.n, call.k, _dtype_name(call.dtype), device_index
-        )
+        self.call = call
+        schedule = SCHEDULES.get((call.m, call.n, call.k, _dtype_name(call.dtype)))
+        self._compiled_fn = None
+        if (
+            not call.trans_a
+            and schedule is not None
+            and call.trans_b == schedule[1]
+            and not call.has_bias
+            and call.activation is None
+            and call.out_dtype is None
+        ):
+            self._compiled_fn = _make_gemm_kernel(
+                call.m, call.n, call.k, _dtype_name(call.dtype), device_index
+            )
 
-    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        return self._compiled_fn(a, b)
+    def forward(self, a: torch.Tensor, b: torch.Tensor, bias=None) -> torch.Tensor:
+        if self._compiled_fn is not None:
+            return self._compiled_fn(a, b)
+        return _project(self.call, a, b, bias)
+
+
+def _geometry(m, n, k):
+    return (16 if m <= 16 else 64 if m <= 64 else 128), 128, 128
+
+
+def _project(call, a, b, bias):
+    from tileops._kernels.ascend.gemm.dense_product import contract
+
+    lhs = a.T.contiguous() if call.trans_a else a
+    rhs = b if call.trans_b else b.T.contiguous()
+    bm, bn, bk = _geometry(call.m, call.n, call.k)
+    padding = (-call.k) % bk
+    if padding:
+        lhs = torch.nn.functional.pad(lhs, (0, padding))
+        rhs = torch.nn.functional.pad(rhs, (0, padding))
+    program = contract(1, call.m, call.n, call.k + padding, bm, bn, bk, _dtype_name(call.dtype))
+    result = program(lhs.unsqueeze(0), rhs.unsqueeze(0))[0]
+    if bias is not None:
+        result = result + bias.float()
+    result = result.to(call.out_dtype or call.dtype)
+    if call.activation is None:
+        return result
+    gate, up = result.float().chunk(2, dim=-1)
+    return (torch.nn.functional.silu(gate) * up).to(result.dtype)
 
 
 tileops.backend._registry.register_kernel_type("GEMMFwdOp", "ascend", AscendGEMMKernel)

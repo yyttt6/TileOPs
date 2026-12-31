@@ -466,6 +466,10 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
 
     @classmethod
     def refusal(cls, call: MGroupedGEMMFP8Call) -> str | None:
+        if call.kind == "contiguous":
+            if call.k % 128 or call.n % 256:
+                return "requires whole 128-column scale blocks and paired output panels"
+            return super().refusal(call)
         if call.kind != "masked":
             return f"serves only the masked layout, got {call.kind}"
         if call.ab_dtype is not torch.float8_e4m3fn:
@@ -492,6 +496,8 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
             raise ValueError(reason)
         super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
+        if call.kind == "contiguous":
+            return
         props = torch.npu.get_device_properties(call.device.index if call.device else None)
         blocks = (
             props.cube_core_num
@@ -518,6 +524,11 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
             layout_metadata=layout_metadata,
             out=out,
         )
+        if c.kind == "contiguous":
+            from tileops._kernels.ascend.moe.fp8_projections import grouped
+
+            result = grouped(a, a_scale, b, b_scale, layout_metadata, c)
+            return result if out is None else out.copy_(result)
         rows = (c.num_groups, c.max_m)
         if a.shape != (*rows, c.k) or a.dtype != c.ab_dtype:
             raise ValueError("a does not match the grouped GEMM specialization")

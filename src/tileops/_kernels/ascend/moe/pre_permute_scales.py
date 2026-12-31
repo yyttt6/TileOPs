@@ -74,7 +74,10 @@ def _gather(tokens, k, width, workers):
 
 def permute(call, hidden, ids, scales, weights):
     tokens, k = ids.shape
-    owners, order = torch.sort(ids.flatten())
+    # All IDs in the FP32 exact integer range can use the AI Core sort.
+    key = ids.float() if call.num_experts <= 2**24 else ids
+    owners, order = torch.sort(key.flatten())
+    owners = owners.int()
     args = (owners, order) if weights is None else (owners, order, weights.view(-1))
     ends, inverse, aligned = _route(tokens * k, call.num_experts, weights is not None)(*args)
 

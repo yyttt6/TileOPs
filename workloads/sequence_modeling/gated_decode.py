@@ -161,7 +161,10 @@ class FusedGatedDeltaNetDecodeWorkload(CallWorkload):
         q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6) * k**-0.5
         key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
         q, key = q.repeat_interleave(hv // hq, 1), key.repeat_interleave(hv // hq, 1)
-        decay = torch.exp(-torch.exp(a_log) * F.softplus(a.float() + dt_bias))
+        # Keep the first product operand batch-shaped. NPU graph storage reuse
+        # cannot write a broadcast result back to a one-dimensional rate.
+        dt = F.softplus(a.float() + dt_bias)
+        decay = torch.exp(dt * (-torch.exp(a_log).view(1, hv)))
         decayed = state * decay[..., None, None]
         old = (decayed * key[..., :, None]).sum(-2)
         delta = torch.sigmoid(beta.float())[..., None] * (v.view(b, hv, k).float() - old)
@@ -236,7 +239,11 @@ class IndexedAttentionDecodeWorkload(CallWorkload):
 
     def torch_program(self, q, k, v, gate, blocks, position, k_cache, v_cache):
         key, value, live = self._select(k, v, blocks, position, k_cache, v_cache)
-        attended = F.scaled_dot_product_attention(
-            q.unsqueeze(2), key, value, attn_mask=live, enable_gqa=True
-        )
+        repeats = q.shape[1] // k.shape[1]
+        tiled_keys = key.repeat_interleave(repeats, dim=1)
+        tiled_values = value.repeat_interleave(repeats, dim=1)
+        scores = torch.matmul(q.unsqueeze(2).float(), tiled_keys.float().transpose(2, 3))
+        scores = (scores * q.shape[-1] ** -0.5).masked_fill(~live, -torch.inf)
+        probs = torch.softmax(scores, dim=-1).masked_fill(~live, 0)
+        attended = torch.matmul(probs, tiled_values.float()).bfloat16()
         return attended.squeeze(2) * torch.sigmoid(gate), k_cache, v_cache

@@ -1,6 +1,10 @@
 # norm.yaml -- manifest entries for the norm family (docs/design/manifest.md).
 
 RMSNormFwdOp:
+  # Not torch's: group_size splits the flattened normalized_shape into runs of group_size
+  # elements, each divided by its own RMS, the weight spanning all of them (transformers
+  # Qwen4ExpTextRMSNorm); zero_centered scales by 1 + weight in float32, the result rounded
+  # once (vLLM GemmaRMSNorm).
   ref_api: torch.nn.functional.rms_norm
   family: norm
   status: implemented
@@ -9,13 +13,16 @@ RMSNormFwdOp:
     params:
       normalized_shape: {type: "list[int] | tuple[int, ...]"}
       eps: {type: "float | None", default: null}
+      group_size: {type: "int | None", default: null, kw_only: true}
+      zero_centered: {type: bool, default: false, kw_only: true}
     inputs:
       x: {dtype: T, shape: "[*B, *normalized_shape]"}
-      weight: {dtype: T, shape: "[*normalized_shape]", optional: true}
+      weight: {dtype: T, shape: "[*normalized_shape]", type: "Tensor | None", default: null}
     outputs:
       output: {dtype: T, shape: "[*B, *normalized_shape]"}
     shape_rules:
     - "len(normalized_shape) > 0"
+    - "not present(group_size) or (group_size > 0 and prod(normalized_shape) % group_size == 0)"
   workloads:
   - {B: [2048], normalized_shape: [4096], eps: 1.0e-6, some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-8b-prefill}
   - {B: [1], normalized_shape: [4096], eps: 1.0e-6, some: [weight], dtype_cases: [{T: bfloat16}], label: llama-8b-decode}
@@ -37,9 +44,19 @@ RMSNormFwdOp:
   - {B: [16384], normalized_shape: [131072], eps: 1.0e-6, some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}], label: quack-throughput-131072}
   - {B: [8192], normalized_shape: [262144], eps: 1.0e-6, some: [weight], dtype_cases: [{T: float16}, {T: bfloat16}], label: quack-throughput-262144}
   - {B: [1, 32], normalized_shape: [128], eps: 1.0e-06, some: [weight], dtype_cases: [{T: bfloat16}], label: qwen3-8b-qk-norm-decode}
+  - {B: [64], normalized_shape: [5120], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-27b-decode, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], normalized_shape: [5120], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-27b-prefill, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096, 24], normalized_shape: [256], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-27b-q-norm, dtype_cases: [{T: bfloat16}]}
+  - {B: [64], normalized_shape: [2048], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-35b-a3b-decode, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], normalized_shape: [2048], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-35b-a3b-prefill, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096, 16], normalized_shape: [256], eps: 1.0e-06, zero_centered: true, some: [weight], label: qwen3.6-35b-a3b-q-norm, dtype_cases: [{T: bfloat16}]}
+  - {B: [64], normalized_shape: [10240], eps: 1.0e-06, group_size: 2560, zero_centered: true, some: [weight], label: qwen3.8-flash-hc-decode, dtype_cases: [{T: bfloat16}]}
+  - {B: [32768], normalized_shape: [10240], eps: 1.0e-06, group_size: 2560, zero_centered: true, some: [weight], label: qwen3.8-flash-hc-pf32k, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], normalized_shape: [10240], eps: 1.0e-06, group_size: 2560, zero_centered: true, some: [weight], label: qwen3.8-flash-hc-pf4k, dtype_cases: [{T: bfloat16}]}
   roofline:
-    # Square and accumulate (2), normalize (1), and the weight (1) when present.
-    flops: "(4 if present(weight) else 3) * prod(B) * prod(normalized_shape)"
+    # Square and accumulate (2), normalize (1), and the weight (1) when present; once per
+    # weight element, the 1 + weight of a zero-centered weight.
+    flops: "(4 if present(weight) else 3) * prod(B) * prod(normalized_shape) + (prod(normalized_shape) if zero_centered and present(weight) else 0)"
 
 LayerNormFwdOp:
   ref_api: torch.nn.functional.layer_norm
@@ -151,6 +168,9 @@ FusedAddLayerNormFwdOp:
     flops: "8 * prod(B) * N"
 
 FusedAddRMSNormFwdOp:
+  # ref_api has neither flag and uses the float32 sum (round_before_norm: false).
+  # The default rounds first, as vLLM's torch.ops._C.fused_add_rms_norm does.
+  # zero_centered scales by 1 + weight as in flashinfer.norm.gemma_fused_add_rmsnorm.
   family: norm
   status: implemented
   ref_api: flashinfer.norm.fused_add_rmsnorm
@@ -158,6 +178,8 @@ FusedAddRMSNormFwdOp:
     forall: {B: Shape, N: Dim, T: "DType[float16 | bfloat16]"}
     params:
       eps: {type: float, default: 1.0e-6}
+      zero_centered: {type: bool, default: false, kw_only: true}
+      round_before_norm: {type: bool, default: true, kw_only: true}
     inputs:
       input: {dtype: T, shape: "[*B, N]"}
       residual: {dtype: T, shape: "[*B, N]"}
@@ -175,8 +197,13 @@ FusedAddRMSNormFwdOp:
   - {B: [2048], N: 5120, dtype_cases: [{T: bfloat16}], label: llama-13b-prefill}
   - {B: [2048], N: 1152, label: unaligned-hidden, dtype_cases: [{T: bfloat16}]}
   - {B: [2048], N: 1152, label: unaligned-hidden, dtype_cases: [{T: float16}]}
+  - {B: [64], N: 5120, zero_centered: true, label: qwen3.6-27b-decode, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], N: 5120, zero_centered: true, label: qwen3.6-27b-prefill, dtype_cases: [{T: bfloat16}]}
+  - {B: [64], N: 2048, zero_centered: true, label: qwen3.6-35b-a3b-decode, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], N: 2048, zero_centered: true, label: qwen3.6-35b-a3b-prefill, dtype_cases: [{T: bfloat16}]}
   roofline:
-    flops: "5 * prod(B) * N"
+    # Once per weight element, the 1 + weight of a zero-centered weight.
+    flops: "5 * prod(B) * N + (N if zero_centered else 0)"
 
 FusedAddRMSNormPerTokenQuantFwdOp:
   # Residual add, RMSNorm and dynamic per-token quantization in one kernel. `residual_out`

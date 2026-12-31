@@ -5,7 +5,7 @@ import torch
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._kernels.norm import FusedAddRMSNormKernel
 from tileops._kernels.norm.call_spec import FusedAddRMSNormFwdInterface, LayerNormCall
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["FusedAddRMSNormFwdOp"]
@@ -48,6 +48,8 @@ class FusedAddRMSNormFwdOp(Op):
         self,
         eps: float = 1e-6,
         *,
+        zero_centered: bool = False,
+        round_before_norm: bool = True,
         target: Target = None,
     ):
         """Build the op. Shapes and dtype are taken from the first call.
@@ -55,9 +57,13 @@ class FusedAddRMSNormFwdOp(Op):
         Args:
             eps: Epsilon for numerical stability. The default ``1e-6`` is that of
                 ``flashinfer.norm.fused_add_rmsnorm``.
+            round_before_norm: Round the residual sum before computing statistics.
+            zero_centered: Add one to the affine weight in FP32.
             target: Which set of kernels serves this op — a target name, ``BUILTIN`` for the
                 in-tree kernels, or ``None`` to decide from the input device.
         """
+        self.round_before_norm = round_before_norm
+        self.zero_centered = zero_centered
         self.eps = eps
         super().__init__(target=target)
 
@@ -85,7 +91,14 @@ class FusedAddRMSNormFwdOp(Op):
         weight = weight.contiguous()
         kernel = self.kernel_for(
             "fused_add_rms_norm",
-            lambda: LayerNormCall(device=input.device, n=n, eps=self.eps, dtype=input.dtype),
+            lambda: LayerNormCall(
+                device=input.device,
+                n=n,
+                eps=self.eps,
+                dtype=input.dtype,
+                zero_centered=self.zero_centered,
+                round_before_norm=self.round_before_norm,
+            ),
         )
         y, residual_out = kernel(input, residual, weight)
         return y, residual_out

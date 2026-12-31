@@ -42,6 +42,8 @@ __all__ = [
     "gqa_varlen_fwd_roofline",
     "hadamard_roofline",
     "indexed_attention_decode_roofline",
+    "indexed_expert_down_fp8_roofline",
+    "indexed_expert_gate_up_fp8_roofline",
     "lightning_indexer_scored_keys",
     "mla_dense_bwd_roofline",
     "mla_kv_cache_write_roofline",
@@ -49,6 +51,7 @@ __all__ = [
     "mla_varlen_bwd_roofline",
     "mla_varlen_fwd_roofline",
     "moe_expert_mlp_roofline",
+    "moe_grouped_gate_up_fp8_roofline",
     "moe_grouped_gemm_fp8_roofline",
     "moe_grouped_gemm_roofline",
     "moe_layout_rows",
@@ -1330,3 +1333,44 @@ def indexed_attention_decode_roofline(call: CallView) -> tuple[int, int]:
     moved += call.bytes("q") * rows // dims["B"]
     moved += (call.bytes("k") + call.bytes("v")) * (2 * dims["B"] + past) // dims["B"]
     return flops, moved
+
+
+def _indexed_expert_bytes(call, *weights: str) -> int:
+    """Each tensor moved once, of *weights* only the experts ``topk_ids`` selects."""
+    stored = sum(call.bytes(name) for name in weights)
+    return _call_bytes(call) - stored + stored // call.indices["E"] * routed_active_experts(call)
+
+
+def _swiglu_fp8_quant_flops(width: int, swiglu_limit: float) -> int:
+    """A row's SiLUAndMulFwdOp gated activation (two clamps more under a limit) and
+    FP8QuantPerTokenGroupFwdOp's 4 per element and 2 per 128-column group, over ``width``
+    output columns."""
+    per_element = _GATED_ACTIVATION["silu_and_mul"] + (2 if swiglu_limit > 0 else 0)
+    return (per_element + 4) * width + 2 * (width // 128)
+
+
+def indexed_expert_gate_up_fp8_roofline(call) -> tuple[int, int]:
+    """Per route: the gate/up GEMM, then ``_swiglu_fp8_quant_flops`` over its F columns."""
+    f, h = call.indices["F"], call.indices["H"]
+    flops = 4 * f * h + _swiglu_fp8_quant_flops(f, call.indices["swiglu_limit"])
+    routes = call.indices["T"] * call.indices["K"]
+    return routes * flops, _indexed_expert_bytes(call, "w_gate_up", "w_gate_up_scale")
+
+
+def indexed_expert_down_fp8_roofline(call) -> tuple[int, int]:
+    """Per route the down GEMM and a multiply-add per hidden element; per output element an add
+    with a residual."""
+    t, k, f, h = (call.indices[name] for name in "TKFH")
+    flops = t * k * (2 * f * h + 2 * h) + (t * h if call.present("residual") else 0)
+    return flops, _indexed_expert_bytes(call, "w_down", "w_down_scale")
+
+
+def moe_grouped_gate_up_fp8_roofline(call: CallView) -> tuple[int, int]:
+    """Grouped expert gate/up GEMM over the valid rows, then ``_swiglu_fp8_quant_flops`` over
+    each row's N / 2 output columns; an expert with no valid row reads neither its weight nor
+    that weight's scale."""
+    indices = call.indices
+    rows, n = moe_layout_rows(call), indices["N"]
+    epilogue = _swiglu_fp8_quant_flops(n // 2, indices["swiglu_limit"])
+    flops = rows * (2 * n * indices["K"] + epilogue)
+    return flops, _moe_layout_bytes(call, rows=(), weights=("b", "b_scale"))

@@ -9,6 +9,11 @@ from tileops._ops.moe.abc import (
     WeightedReduceNoOp,
 )
 from tileops._ops.moe.contracts import ContiguousLayoutSpec, MaskedLayoutSpec, RoutingEpilogueSpec
+from tileops._ops.moe.fp8_projections import (
+    IndexedExpertDownFP8FwdOp,
+    IndexedExpertGateUpFP8FwdOp,
+    MoEGroupedGateUpFP8FwdOp,
+)
 from tileops._ops.moe.fused_moe import FusedMoE, FusedMoEFwdOp
 from tileops._ops.moe.fused_moe_shared_expert import FusedMoESharedExpertFwdOp
 from tileops._ops.moe.fused_topk import FusedTopKFwdOp
@@ -36,11 +41,14 @@ __all__ = [
     "FusedMoEPrepareAndFinalize",
     "FusedMoESharedExpertFwdOp",
     "FusedTopKFwdOp",
+    "IndexedExpertDownFP8FwdOp",
+    "IndexedExpertGateUpFP8FwdOp",
     "IndexedExpertMLPFwdOp",
     "MaskedLayoutSpec",
     "MoEExpertMLPFwdOp",
     "MoEGroupedGEMMFP8FwdOp",
     "MoEGroupedGEMMFwdOp",
+    "MoEGroupedGateUpFP8FwdOp",
     "MoEPermuteAlignFwdOp",
     "MoEPostPermuteFwdOp",
     "MoEPrePermuteFwdOp",

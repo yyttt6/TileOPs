@@ -16,8 +16,8 @@ from tileops._kernels.moe import (
     MoEGroupedGEMMFP8Kernel,
     MoEGroupedGEMMFP8MMAKernel,
 )
-from tileops._ops.moe.contracts import MaskedLayoutSpec
-from tileops._ops.op_base import Op
+from tileops._ops.moe.contracts import ContiguousLayoutSpec, MaskedLayoutSpec
+from tileops._ops.typed.op_base import Op
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
@@ -63,20 +63,22 @@ class MoEGroupedGEMMFP8FwdOp(Op):
     def eval_roofline_read_bytes(self) -> int:
         """``bytes`` less the write of ``output``, which a masked slab makes on its valid rows
         only, where the base class would take the whole output off."""
+        if self.layout.kind == "contiguous":
+            return int(self.eval_roofline()[1]) - self.last_call.bytes("output")
         from tileops._perf.formulas import moe_slab_bytes
 
         return int(self.eval_roofline()[1]) - moe_slab_bytes(self.last_call, "output")
 
     def __init__(
         self,
-        layout: MaskedLayoutSpec,
+        layout: ContiguousLayoutSpec | MaskedLayoutSpec,
         *,
         target: Target = None,
     ) -> None:
-        """Fix the masked expert layout.
+        """Fix a contiguous or masked expert layout.
 
         Args:
-            layout: The masked slab capacity ``max_m`` each expert's rows are padded to.
+            layout: The packing of the rows or the masked slab capacity.
             target: Which backend serves this instance; detected from the tensors when
                 ``None``.
         """
@@ -120,7 +122,9 @@ class MoEGroupedGEMMFP8FwdOp(Op):
             lambda: MGroupedGEMMFP8Call(
                 device=a.device,
                 kind=self.layout.kind,
-                max_m=self.layout.max_m,
+                max_m=getattr(self.layout, "max_m", None),
+                alignment=getattr(self.layout, "alignment", 1),
+                per_row=getattr(self.layout, "metadata_kind", None) == "per_row",
                 ab_dtype=a.dtype,
                 num_groups=num_experts,
                 n=n,
