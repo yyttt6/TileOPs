@@ -149,7 +149,7 @@ def test_public_op_dynamic_n_and_compiled_cache():
         torch.testing.assert_close(ids, before, rtol=0, atol=0)
         retained.append(outputs)
     for entry in entries:
-        assert entry.grid == (1 if entry.call.num_routes <= 256 else 64)
+        assert entry.grid == {8: 2, 248: 1, 256: 2}.get(entry.call.num_routes, 64)
         assert all(other.kernels is entry.kernels for other in entries if other.grid == entry.grid)
     assert len({x.data_ptr() for result in retained for x in result}) == 3 * len(retained)
     # Later calls must not alter earlier output allocations.
@@ -187,7 +187,7 @@ def test_public_default_grid_limit_and_stream():
     op = MoEPermuteAlignFwdOp(128)
     small = (torch.arange(256, dtype=torch.int32, device=run_device()) % 128).reshape(-1, 8)
     _check(small, op(small), 128)
-    assert op.kernel_for("permute_align", lambda: _call(small, 128)).grid == 1
+    assert op.kernel_for("permute_align", lambda: _call(small, 128)).grid == 2
 
     stream = torch.npu.Stream()
     with torch.npu.stream(stream):
@@ -208,3 +208,16 @@ def test_public_default_grid_limit_and_stream():
     for x, y in zip(consumed, warm, strict=True):
         torch.testing.assert_close(x, y, rtol=0, atol=0)
     torch.testing.assert_close(ids, before, rtol=0, atol=0)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("experts", [128, 256, 384])
+@pytest.mark.parametrize("routes", [8, 256])
+def test_two_worker_permute_align_skewed_routes(experts, routes):
+    _require_npu()
+    op = MoEPermuteAlignFwdOp(experts)
+    ids = torch.full((routes // 8, 8), experts - 1, dtype=torch.int32, device=run_device())
+    for first in (experts - 1, 0):
+        ids[0, 0] = first
+        _check(ids, op(ids), experts)
+    assert op.kernel_for("permute_align", lambda: _call(ids, experts)).grid == 2

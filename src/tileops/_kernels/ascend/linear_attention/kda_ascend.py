@@ -186,9 +186,14 @@ class AscendKDAPrefillKernel(Kernel, KDAAscendFwdInterface):
         )
         if (heads, sequences) != (self.call.heads, self.call.sequences):
             raise ValueError("input heads and sequence count disagree with the call specification")
+        # A short two-head sequence has too few independent tiles for the full grid.
+        # The same entry can later receive more tokens, so choose at call time.
+        cores = self.cores
+        if cores == 32 and heads == 2 and sequences == 1 and q.shape[1] <= 129:
+            cores = 16
         # Alignment depends on offset values, which may change without changing tensor metadata.
         prepare_kernel, state_kernel, output_kernel = _compile_stages(
-            heads, sequences, aligned, self.cores
+            heads, sequences, aligned, cores
         )
         w, u, qg, kg, aqk, dec = prepare_kernel(q, k, v, raw_g, beta, cu_seqlens, a_log, dt_bias)
         h, vn, final_state = state_kernel(w, u, kg, dec, initial_state, cu_seqlens)

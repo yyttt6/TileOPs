@@ -264,7 +264,10 @@ class AscendMoEPermuteAlignKernel(Kernel, PermuteAlignFwdInterface):
         capacity = _vector_capacity(device)
         if grid is None:
             grid = 1 if call.num_routes <= 256 else capacity
-            if call.num_routes == 4096:
+            # Share the expert padding work even when the routes fit one input tile.
+            if call.num_routes in (8, 256) and call.num_experts in (128, 256, 384):
+                grid = min(capacity, 2)
+            elif call.num_routes == 4096:
                 grid = min(capacity, 16)
         if type(grid) is not int or not 1 <= grid <= capacity:
             raise ValueError(f"grid must be between 1 and effective vector_core_num ({capacity})")

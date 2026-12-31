@@ -31,7 +31,9 @@ def _kda_kernel(
     BK = (DK + 31) // 32 * 32
     RD = BK // 32
     if S == 1:
-        VPW = 8 if N * HV >= 64 else 4
+        # Two 64-column owners per head fill the vector grid for 32 live heads.
+        full_grid = N * HV == 32 and not packed and has_state and not raw_gate
+        VPW = 8 if N * HV >= 64 or full_grid else 4
     else:
         # Estimate the slowest block's work, including one shared token preparation.
         VPW = min(

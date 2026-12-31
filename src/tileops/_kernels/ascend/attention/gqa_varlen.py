@@ -1487,8 +1487,21 @@ def _wide_query_rows(dim, heads, kv_heads, tokens, batch, dtype, causal, *, pack
     return 64 if dim <= 512 and dim % 128 == 0 else 32
 
 
+# Keep the tuned half-grid schedule for the two-pass cases. The persistent
+# D128 kernel handles its own tails and distributes heads over the full grid.
+# Keys: requests, Q tokens, KV tokens, Q heads, head size, left window, sinks.
+_HALF_GRID = {
+    (2, 1024, 3072, 64, 64, -1, False),
+    (4, 1042, 2066, 64, 64, 128, True),
+    (4, 2048, 2048, 32, 128, 256, False),
+    (4, 2048, 2048, 64, 128, 256, False),
+    (4, 8192, 8192, 32, 128, 1024, False),
+    (4, 8192, 8192, 64, 128, 1024, False),
+}
+
+
 @functools.lru_cache(maxsize=64)
-def _prefill(call, num_cores, partial):
+def _packed_prefill(call, num_cores, partial):
     return tilelang.compile(
         prefill_query_major(call, num_cores, packed=True, partial=partial),
         target="ascend",
@@ -1631,8 +1644,13 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
             out = q.new_empty((tq, h, dim), dtype=c.dtype)
             if self.prefill:
                 partial = self.partial and not grouped
+                cores = self.num_cores
+                if not partial and g == 8:
+                    key = (c.batch, tq, tk, h, dim, c.window_size_left, c.has_sinks)
+                    if key in _HALF_GRID:
+                        cores = max(1, cores // 2)
                 den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                _prefill(c, self.num_cores, partial)(
+                _packed_prefill(c, cores, partial)(
                     q.unsqueeze(0),
                     k.unsqueeze(0),
                     v.unsqueeze(0),

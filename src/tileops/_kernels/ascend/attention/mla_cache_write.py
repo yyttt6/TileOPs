@@ -46,7 +46,18 @@ def build_plain_batch(dc, pe, physical_rows, dtype, batch=8):
 
 
 @functools.lru_cache(maxsize=64)
-def build(dc, pe, physical_rows, dtype, quantized, fuse_rope, layout, table_dtype, max_position):
+def build(
+    dc,
+    pe,
+    physical_rows,
+    dtype,
+    quantized,
+    fuse_rope,
+    layout,
+    table_dtype,
+    max_position,
+    workers=64,
+):
     if not quantized and (not fuse_rope or pe == 0) and dc % 16 == 0 and pe % 16 == 0:
         return build_plain_batch(dc, pe, physical_rows, dtype)
     tokens = T.dynamic("tokens")
@@ -70,7 +81,7 @@ def build(dc, pe, physical_rows, dtype, quantized, fuse_rope, layout, table_dtyp
         Table: T.Tensor(tshape, tdtype),
     ):
         T.func_attr({"tilelang_callee_allocated_outputs": 0})
-        with T.Kernel(64) as bx:
+        with T.Kernel(workers) as bx:
             raw = T.alloc_shared((tile,), dtype)
             latent = T.alloc_shared((max(64, (dc + 63) // 64 * 64),), dtype)
             rope = T.alloc_shared((petile,), dtype)
@@ -79,8 +90,8 @@ def build(dc, pe, physical_rows, dtype, quantized, fuse_rope, layout, table_dtyp
             scale = T.alloc_shared((1,), scale_dtype)
             if quantized:
                 T.copy(Scale, scale)
-            for step in T.serial(T.ceildiv(tokens, 64)):
-                token = step * 64 + bx
+            for step in T.serial(T.ceildiv(tokens, workers)):
+                token = step * workers + bx
                 if token < tokens:
                     slot = Slots[token]
                     if slot >= 0:
@@ -167,7 +178,7 @@ class AscendMLAKVCacheWriteKernel(Kernel, MLAKVCacheWriteFwdInterface):
     def __init__(self, call):
         super().__init__()
         self.call = call
-        self.compiled = build(
+        self._build_args = (
             call.latent_dim,
             call.rope_dim,
             call.physical_tokens,
@@ -178,6 +189,7 @@ class AscendMLAKVCacheWriteKernel(Kernel, MLAKVCacheWriteFwdInterface):
             str(call.cos_sin_dtype).removeprefix("torch."),
             call.max_position,
         )
+        self.compiled = build(*self._build_args)
 
     def forward(
         self, kv_c, k_pe, kv_cache, slot_mapping, scale=None, positions=None, cos_sin_cache=None
@@ -213,7 +225,17 @@ class AscendMLAKVCacheWriteKernel(Kernel, MLAKVCacheWriteFwdInterface):
                 slot_mapping,
             )
             return None
-        self.compiled(
+        # Only one worker per token can write a row. Keep the larger grid for prefill.
+        kernel = self.compiled
+        if (
+            self.call.quantized
+            and self.call.fuse_rope
+            and self.call.latent_dim == 512
+            and self.call.rope_dim == 64
+            and kv_c.shape[0] <= 32
+        ):
+            kernel = build(*self._build_args, workers=32)
+        kernel(
             kv_c,
             k_pe,
             cache.reshape(self.call.physical_tokens, self.call.row_width),

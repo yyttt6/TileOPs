@@ -818,3 +818,25 @@ def test_gla_decode_vs_fla(
     o_fla = o_fla.squeeze(1).to(dtype)
 
     compare_outputs((o_tile, s_tile), (o_fla, s_fla.to(dtype)), decode_verification(dtype))
+
+
+@pytest.mark.smoke
+def test_ascend_gla_uniform_packed_state_panels():
+    """Check all four packed states, including columns on either side of a panel boundary."""
+    dev = torch.device(run_device())
+    if dev.type != "npu":
+        pytest.skip("Ascend packed GLA regression")
+    gen = torch.Generator().manual_seed(3511)
+    shape = (4, 1024, 4, 64)
+    dtype = torch.bfloat16
+    q, k, v = ((0.1 * torch.randn(shape, generator=gen)).to(dtype) for _ in range(3))
+    g = (-0.1 * torch.rand(shape, generator=gen)).to(dtype)
+    expected, state = gla_fwd_recurrent_torch(q, k, v, g, scale=0.125)
+    packed = [x.flatten(0, 1).unsqueeze(0).to(dev) for x in (q, k, v, g)]
+    offsets = torch.arange(5, dtype=torch.int64) * 1024
+    out, final = GLAFwdOp()(*packed, cu_seqlens=offsets.to(dev), cu_seqlens_cpu=offsets)
+    compare_outputs(
+        (out.cpu().view(shape), final.cpu()),
+        (expected.to(dtype), state),
+        inference_verification(dtype),
+    )
