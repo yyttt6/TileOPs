@@ -747,10 +747,11 @@ def prefill_query_major(call, num_cores, packed=False):
     assert num_cores > 0
     BR, BC, ROWS, VL, D, D0 = 128, 128, 64, 64, call.dim, call.dim
     M_TILES = q_len // BR
-    # Interleave heads so causal Q positions are balanced across cores.
-    # Preserve the existing non-sink specializations exactly.
-    TILE_STRIDE = num_heads if call.has_sinks else 1
-    HEAD_STRIDE = 1 if call.has_sinks else M_TILES
+    # Head-first order lets each packed request spread long causal rows across
+    # cores even when the number of Q tiles divides the grid size.
+    interleave_heads = packed or call.has_sinks
+    TILE_STRIDE = num_heads if interleave_heads else 1
+    HEAD_STRIDE = 1 if interleave_heads else M_TILES
     TASKS = batch_size * num_heads * M_TILES
     # Every launched block must own a Q tile: the bounds assumptions below
     # allow lowering to remove the zero-task path for otherwise idle blocks.
@@ -758,8 +759,13 @@ def prefill_query_major(call, num_cores, packed=False):
     PREFIX = (kv_len - q_len) // BC + 1
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
 
-    DIRECT_SCORE = call.has_sinks and window_left < 0 and D == 64 and scale == 0.125
-    VECTOR_UPDATE = DIRECT_SCORE and not packed and q_len == kv_len
+    # With positive scaling the max can be reduced before scaling. On full
+    # tiles this avoids storing and reloading the scaled score matrix in UB.
+    packed_d128 = packed and D == 128 and window_left < 0 and scale > 0
+    DIRECT_SCORE = packed_d128 or (
+        call.has_sinks and window_left < 0 and D == 64 and scale == 0.125
+    )
+    VECTOR_UPDATE = packed_d128 or (DIRECT_SCORE and not packed and q_len == kv_len)
 
     # Consecutive Q tasks on core cid visit head (task * num_cores + cid) % num_heads.
     # Cache that short cycle in aligned UB slots for the lifetime of the kernel.
@@ -1706,7 +1712,7 @@ def prefill_query_major(call, num_cores, packed=False):
                 jobs = num_heads * mt
                 if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
                     execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
-                            mt, 1 if call.has_sinks else mt, jobs, (sk - sq) // BC + 1)
+                            mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1)
         return ragged
 
     @T.prim_func
