@@ -50,16 +50,54 @@ class _GLAChunkFwdAgainstFLA(GLAChunkwiseCall):
         return Partial(2, "h: FLA chunk_gla returns no chunk states", rtol=tol, atol=tol)
 
 
+def _delta_case(call):
+    if call.signature.name == "GDNFwdOp":
+        if "state_indices" in call.signature.inputs:
+            from workloads.linear_attention.pooled_gdn import GDNFwdCall as PooledGDN
+
+            return PooledGDN(call)
+        return GDNFwdCall(call)
+    if "state_indices" in call.signature.inputs:
+        from workloads.linear_attention.pooled_kda import KDAFwdCall as PooledKDA
+
+        return PooledKDA(call)
+    return KDAFwdCall(call)
+
+
+def private_pool(run, case):
+    from benchmarks.api import Implementation
+
+    source = case.inputs[5]
+    state = torch.empty_strided(
+        source.shape, source.stride(), dtype=source.dtype, device=source.device
+    )
+
+    def reset():
+        state.copy_(source)
+
+    reset()
+    return Implementation(run=run, args=(*case.inputs[:5], state, *case.inputs[6:]), reset=reset)
+
+
+def _bind_delta(op, case):
+    from benchmarks._cases import default_binder
+
+    bound = default_binder(op, case)
+    if "state_indices" in case._call.signature.inputs:
+        return private_pool(bound.run, case)
+    return bound
+
+
 ENTRIES = {
     "DeltaNetFwdOp": Entry(DeltaNetFwdCall),
     "DeltaNetChunkFwdOp": Entry(DeltaNetChunkwiseCall),
     "DeltaNetChunkBwdOp": Entry(DeltaNetChunkwiseCall, inputs=_deltanet_bwd_inputs),
     "DeltaNetRecurrentFwdOp": Entry(DeltaNetDecodeCall),
-    "GDNFwdOp": Entry(GDNFwdCall),
+    "GDNFwdOp": Entry(_delta_case, binder=_bind_delta),
     "GLAChunkFwdOp": Entry(_GLAChunkFwdAgainstFLA),
     "GLAChunkBwdOp": Entry(GLAChunkwiseCall, inputs=_gla_bwd_inputs),
     "GLAFwdOp": Entry(GLAFwdCall),
     "GLARecurrentFwdOp": Entry(GLADecodeCall),
     "KDAAscFwdOp": Entry(KDAAscendWorkload),
-    "KDAFwdOp": Entry(KDAFwdCall),
+    "KDAFwdOp": Entry(_delta_case, binder=_bind_delta),
 }

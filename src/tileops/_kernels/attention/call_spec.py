@@ -246,6 +246,7 @@ class DSAPagedCall(CallSpec):
     topk: int = 0
     page_size: int = 0
     sm_scale: Optional[float] = None
+    head_dim_v: int = 512
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,6 +280,7 @@ class NSACall(CallSpec):
     scale: float = 1.0
     is_causal: bool = True
     dtype: Optional[torch.dtype] = None
+    separate_keys: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

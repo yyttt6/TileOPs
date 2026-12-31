@@ -10,7 +10,7 @@ from tileops._kernels.linear_attention import (
     GDNDensePrefillFwdKernel,
     GDNFwdInterface,
 )
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
@@ -117,6 +117,9 @@ class GDNFwdOp(Op):
         cu_seqlens_cpu: Optional[torch.Tensor] = None,
         A_log: Optional[torch.Tensor] = None,
         dt_bias: Optional[torch.Tensor] = None,
+        *,
+        state_indices: torch.Tensor | None = None,
+        num_accepted_tokens: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run prefill or decode and return ``(o, final_state)``.
 
@@ -137,6 +140,8 @@ class GDNFwdOp(Op):
             cu_seqlens_cpu: The same offsets on the CPU, or ``None``. Requires ``cu_seqlens``.
             A_log: ``float32`` decay parameter, $[\\mathit{HV}]$. Required under
                 ``use_gate_in_kernel``.
+            state_indices: Slots in the FP32 state pool, one per sequence or draft.
+            num_accepted_tokens: One-based starting column of each sequence of drafts.
             dt_bias: ``float32`` gate bias, $[\\mathit{HV}]$. Required under
                 ``use_gate_in_kernel``.
 
@@ -146,6 +151,29 @@ class GDNFwdOp(Op):
             ``final_state`` is the ``float32`` state after the last token, in the layout
             ``initial_state`` takes. $N = B$ unless ``cu_seqlens`` is given.
         """
+        if state_indices is not None:
+            from tileops._ops.linear_attention.state_pool import run_pooled
+
+            return run_pooled(
+                self._dense,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state,
+                cu_seqlens,
+                cu_seqlens_cpu,
+                A_log,
+                dt_bias,
+                state_indices,
+                num_accepted_tokens,
+            )
+        return self._dense(
+            q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu, A_log, dt_bias
+        )
+
+    def _dense(self, q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu, A_log, dt_bias):
         inputs = tuple(
             tensor.contiguous() if tensor is not None else None
             for tensor in (

@@ -18,7 +18,6 @@ def test_gdn_fwd_bench(case) -> None:
     params = case.params
     inputs = case.inputs
     op = GDNFwdOp(**case.arguments)
-    prefill = flashinfer_op("gdn_prefill.chunk_gated_delta_rule")
 
     def fla_fn(q, k, v, g, beta, state, cu, cu_cpu, a_log, dt_bias):
         fla_rule = baseline_module("fla.ops.gated_delta_rule", "fla")
@@ -43,6 +42,17 @@ def test_gdn_fwd_bench(case) -> None:
         if q.shape[1] == 1:
             return fused_recurrent_gated_delta_rule(q, k, v, g=g, beta=beta, **arguments)
         return chunk_gated_delta_rule(q, k, v, g=g, beta=beta, cu_seqlens_cpu=cu_cpu, **arguments)
+
+    if "state_indices" in case._call.signature.inputs:
+        from benchmarks._cases.linear_attention import private_pool
+        from tileops._ops.linear_attention.state_pool import run_pooled
+
+        bench.Runner(op, case).compare(
+            {"fla": private_pool(lambda *args: run_pooled(fla_fn, *args), case)}
+        )
+        return
+
+    prefill = flashinfer_op("gdn_prefill.chunk_gated_delta_rule")
 
     def flashinfer_fn(q, k, v, g, beta, state, cu, cu_cpu, a_log, dt_bias):
         offsets = cu

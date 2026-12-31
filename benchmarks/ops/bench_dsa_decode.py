@@ -88,6 +88,9 @@ def _flashmla_sparse(workload: DSADecodeCall):
 def test_dsa_decode_bench(case) -> None:
     workload = case.workload
     op = DSADenseFwdOp(**case.arguments)
+    if "attn_sink" in case._call.signature.inputs:
+        bench.Runner(op, case).compare({"torch-gather": case.torch})
+        return
     if workload.dtype == torch.bfloat16:
         implementations = {"flashmla": _flashmla_sparse(workload)}
     else:

@@ -741,12 +741,15 @@ def _nsa_selection(call: "CallView") -> "tuple[int, int, int]":
     """
     counts, picks = call.metadata_values("block_counts"), call.metadata_values("block_indices")
     tokens, offsets = call.metadata_values("token_indices"), call.metadata_values("cu_seqlens")
+    keys = call.metadata_values("cu_seqlens_k") if "cu_seqlens_k" in call.tensors else offsets
     block_size, is_causal = call.indices["block_size"], call.indices["is_causal"]
     scored = rows = 0
     distinct: set = set()
     for (request, position), row_counts, row_picks in zip(tokens, counts, picks, strict=True):
-        bos = offsets[request]
-        end = position + 1 if is_causal else offsets[request + 1] - bos
+        bos = keys[request]
+        end = keys[request + 1] - bos
+        if is_causal:
+            end += position + 1 - (offsets[request + 1] - offsets[request])
         for head, (n, blocks) in enumerate(zip(row_counts, row_picks, strict=True)):
             before = scored
             for start in blocks[:n]:
@@ -779,6 +782,8 @@ def nsa_fwd_varlen_roofline(call: "CallView") -> tuple[int, int]:
     moved = call.bytes("q") + call.bytes("o") + 2 * distinct * indices["D"] * elem
     moved += call.bytes("block_indices") + call.bytes("block_counts")
     moved += call.bytes("cu_seqlens") + call.bytes("token_indices")
+    if "cu_seqlens_k" in call.tensors:
+        moved += call.bytes("cu_seqlens_k")
     return flops, moved
 
 
@@ -792,7 +797,16 @@ def _dsa_selections(call: "CallView") -> "list[tuple[int, int, set]]":
     indices = call.indices
     stride, first, extent = indices["stride_kv"], indices["q_start_index_s"], indices["S_kv"]
     return [
-        (b, g, {j for j in slots if 0 <= j < extent and (j + 1) * stride - 1 <= first + s})
+        (
+            b,
+            g,
+            {
+                j
+                for j in slots
+                if 0 <= j < extent
+                and (not indices.get("is_causal", True) or (j + 1) * stride - 1 <= first + s)
+            },
+        )
         for b, batch in enumerate(call.metadata_values("indices"))
         for s, heads in enumerate(batch)
         for g, slots in enumerate(heads)
@@ -824,6 +838,8 @@ def dsa_decode_roofline(call: "CallView") -> tuple[int, int]:
         indices["D"] + indices["dim_tail"],
         indices["D"],
     )
+    if "attn_sink" in call.tensors:
+        flops += 3 * rows * (indices["H"] // indices["H_kv"])
     kv_row = call.bytes("kv") // max(1, prod(call.tensors["kv"][0][:-1]))
     return flops, _derived_bytes(call) - call.bytes("kv") + dsa_distinct_kv_rows(call) * kv_row
 
@@ -970,12 +986,17 @@ def dsa_paged_fwd_roofline(call: "CallView") -> tuple[int, int]:
                 pages.add((b, j // page_size))
                 distinct.add((table[b][j // page_size], j % page_size))
     flops = attention_flops(indices["H"], scores, rows, qk_dim, v_dim)
-    flops += v_dim * len(distinct)
+    if call.tensors["kv_cache"][1] == "uint8":
+        flops += v_dim * len(distinct)
+    if "attn_sink" in call.tensors:
+        flops += 3 * indices["H"] * rows
     shape = call.tensors["kv_cache"][0]
     moved = _derived_bytes(call) - call.bytes("q") - call.bytes("kv_cache")
     moved -= call.bytes("block_table")
     moved += rows * indices["H"] * qk_dim * _elem_bytes(call, "q")
-    moved += len(distinct) * shape[2] + len(pages) * _elem_bytes(call, "block_table")
+    moved += len(distinct) * shape[2] * _elem_bytes(call, "kv_cache") + len(pages) * _elem_bytes(
+        call, "block_table"
+    )
     return flops, moved
 
 
@@ -1038,25 +1059,47 @@ def paged_kv_cache_gather_roofline(call: "CallView") -> tuple[int, int]:
     return flops, moved
 
 
+def _mrope_widths(sections: list, half: int, interleaved: bool) -> tuple[int, int, int]:
+    """The rotary frequencies the temporal, height and width positions each take: consecutive
+    sections, or interleaved, frequency ``i < half`` going to height where ``i % 3 == 1`` and
+    ``i < 3 * sections[1]``, to width where ``i % 3 == 2`` and ``i < 3 * sections[2]``, and
+    to temporal otherwise."""
+    if not interleaved:
+        return tuple(sections)
+    height = len(range(1, min(half, 3 * sections[1]), 3))
+    width = len(range(2, min(half, 3 * sections[2]), 3))
+    return half - height - width, height, width
+
+
+def fused_qk_norm_rope_writes(call: "CallView") -> dict[str, int]:
+    """The q and k columns of ``qkv``."""
+    indices = call.indices
+    values = indices["N"] * (indices["num_heads"] + indices["num_kv_heads"]) * indices["D"]
+    return {"qkv": values * _elem_bytes(call, "qkv")}
+
+
 def fused_qk_norm_rope_roofline(call: "CallView") -> tuple[int, int]:
     """Q/K RMSNorm and RoPE in place: per q and k value, RMSNorm with its weight (4), and 3
-    per rotated value. The q and k columns are read and written, the v columns untouched,
-    and the cos/sin rows the positions name read once."""
+    per rotated value; once per weight value, the 1 + weight of a zero-centered weight. The
+    q and k columns are read and written, the v columns untouched, and the cos/sin rows the
+    positions name read once. With MRoPE sections, each of the temporal, height and width
+    positions names rows of which only its section's cos and sin columns are read."""
     indices = call.indices
     heads = indices["num_heads"] + indices["num_kv_heads"]
-    values = indices["N"] * heads * indices["D"]
     flops = indices["N"] * heads * (4 * indices["D"] + 3 * indices["R"])
-    moved = 2 * values * _elem_bytes(call, "qkv")
+    if indices.get("zero_centered", False):
+        flops += 2 * indices["D"]
+    moved = 2 * fused_qk_norm_rope_writes(call)["qkv"]
     moved += sum(call.bytes(t) for t in ("q_weight", "k_weight", "positions"))
-    moved += (
-        len(set(call.metadata_values("positions")))
-        * indices["R"]
-        * _elem_bytes(call, "cos_sin_cache")
-    )
+    positions = call.metadata_values("positions")
+    sections = indices.get("mrope_section")
+    if sections is None:
+        columns = len(set(positions)) * indices["R"]
+    else:
+        widths = _mrope_widths(sections, indices["R"] // 2, indices["mrope_interleaved"])
+        columns = sum(len(set(p)) * 2 * w for p, w in zip(positions, widths, strict=True))
+    moved += columns * _elem_bytes(call, "cos_sin_cache")
     return flops, moved
-
-
-# ---------------------------------------------------------------- sampling
 
 
 def top_k_mask_roofline(call: "CallView") -> tuple[int, int]:
@@ -1458,3 +1501,72 @@ def causal_conv1d_update_roofline(call: "CallView") -> tuple[int, int]:
     moved = sum(call.bytes(t) for t in call.tensors if t != "conv_state")
     moved += read * _conv_state_token(call, "conv_state_indices")
     return flops, moved + causal_conv1d_update_writes(call)["conv_state"]
+
+
+def _delta_rule_bytes(call: "CallView") -> int:
+    """Each tensor moved once but the recurrent state. Batch-order states are read where
+    passed and written whole; on a pool, each sequence reads its one slot and writes one, or
+    one a token where it keeps the state after each of them."""
+    indices = call.indices
+    states = ("initial_state", "final_state")
+    moved = sum(call.bytes(t) for t in call.tensors if t not in states)
+    if not call.present("state_indices"):
+        return moved + sum(call.bytes(t) for t in states if call.present(t))
+    return moved + _delta_rule_slot(call) * indices["Ns"] + delta_rule_writes(call)["initial_state"]
+
+
+def _delta_rule_slot(call: "CallView") -> int:
+    """Bytes of one pool slot's state."""
+    indices = call.indices
+    return _elem_bytes(call, "initial_state") * indices["HV"] * indices["K"] * indices["V"]
+
+
+def delta_rule_writes(call: "CallView") -> dict[str, int]:
+    """On a pool, one slot a sequence, or one a token where it keeps the state after each of
+    them; batch-order states are written whole."""
+    if not call.present("state_indices"):
+        return {}
+    indices = call.indices
+    kept = indices["B"] * indices["S"] if call.present("num_accepted_tokens") else indices["Ns"]
+    return {"initial_state": _delta_rule_slot(call) * kept}
+
+
+def gdn_fwd_roofline(call: "CallView") -> tuple[int, int]:
+    """The gated delta rule: 7 per state value a token and value head. Each transform the op
+    may leave to the kernel: normalizing one head vector is its sum of squares, the epsilon,
+    the reciprocal square root and the scale; the gate is a bias, a softplus and a rate per
+    token plus the rate's own exponential and negation per head; the step size is a sigmoid,
+    and one multiply more where the eigenvalue may go negative. Bytes as
+    ``_delta_rule_bytes``."""
+    i = call.indices
+    steps = i["B"] * i["S"]
+    flops = steps * i["HV"] * 7 * i["K"] * i["V"]
+    if i["use_qk_l2norm_in_kernel"]:
+        flops += 2 * steps * i["H"] * (3 * i["K"] + 2)
+    if i["use_gate_in_kernel"]:
+        flops += steps * i["HV"] * 5 + 2 * i["HV"]
+    if i["use_beta_sigmoid_in_kernel"]:
+        flops += steps * i["HV"] * (5 if i["allow_neg_eigval"] else 4)
+    return flops, _delta_rule_bytes(call)
+
+
+def kda_fwd_roofline(call: "CallView") -> tuple[int, int]:
+    """The per-token recurrence (the signature carries no chunk size). Per token and value
+    head: exp(g), the decay, k^T S, v - k^T S and beta, the rank-1 update and the q^T S
+    readout; per query head the q scale, shared by its value heads. Flag terms: the q/k l2
+    norms; the in-kernel gate per channel (softplus form 3, sigmoid form 6, the bias add 1)
+    and its per-head factor (-exp(A_log) 2, exp(A_log) 1); the beta sigmoid and its
+    doubling. Bytes as ``_delta_rule_bytes``."""
+    i = call.indices
+    bounded = i["lower_bound"] is not None
+    per_step = i["HV"] * (7 * i["K"] * i["V"] + i["K"] + 2 * i["V"]) + i["H"] * i["K"]
+    if i["use_qk_l2norm_in_kernel"]:
+        per_step += i["H"] * (6 * i["K"] + 4)
+    if i["use_gate_in_kernel"]:
+        per_step += i["HV"] * i["K"] * ((6 if bounded else 3) + call.present("dt_bias"))
+    if i["use_beta_sigmoid_in_kernel"]:
+        per_step += i["HV"] * (4 + i["allow_neg_eigval"])
+    flops = i["B"] * i["S"] * per_step
+    if i["use_gate_in_kernel"]:
+        flops += (1 if bounded else 2) * i["HV"]
+    return flops, _delta_rule_bytes(call)

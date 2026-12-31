@@ -16,11 +16,28 @@ else:
     from tileops.backend._registry import register_kernel_type
 
     @functools.lru_cache(maxsize=128)
-    def build(tokens, heads, kv_heads, dim, cache_rows, rotary, dtype, cache_dtype, eps, layout):
+    def build(
+        tokens,
+        heads,
+        kv_heads,
+        dim,
+        cache_rows,
+        rotary,
+        dtype,
+        cache_dtype,
+        eps,
+        layout,
+        centered=False,
+        sections=None,
+        interleaved=False,
+        threads=256,
+    ):
         active = heads + kv_heads
         cache_pitch = max(16, (rotary + 15) // 16 * 16)
         if (
-            dim % 128 == 0
+            not centered
+            and sections is None
+            and dim % 128 == 0
             and dtype in ("float16", "bfloat16")
             and active * dim * 12 + dim * 4 + cache_pitch * 8 < 192 * 1024
         ):
@@ -37,6 +54,7 @@ else:
         jobs = tokens * active
         blocks = min(64, jobs)
         half = rotary // 2
+        temporal, height, spatial = sections or (0, 0, 0)
         assert (3 * pitch * 2 + pitch * 4 + cache_pitch * 4) < 208 * 1024
 
         @T.prim_func
@@ -45,7 +63,7 @@ else:
             QW: T.Tensor((dim,), dtype),
             KW: T.Tensor((dim,), dtype),
             Cache: T.Tensor((cache_rows, rotary), cache_dtype),
-            Positions: T.Tensor((tokens,), "int64"),
+            Positions: T.Tensor((tokens,) if sections is None else (3, tokens), "int64"),
         ):
             with T.Kernel(blocks) as bx:
                 x = T.alloc_shared((pitch,), dtype)
@@ -67,8 +85,26 @@ else:
                         with T.SimtVF(threads=32):
                             for i in T.Parallel(cache_pitch):
                                 if i < rotary:
-                                    cache[i] = Cache[Positions[token], i]
-                        with T.SimtVF(threads=min(256, width)):
+                                    if sections is None:
+                                        cache[i] = Cache[Positions[token], i]
+                                    else:
+                                        freq = i % half
+                                        if interleaved:
+                                            axis = T.if_then_else(
+                                                freq % 3 == 1 and freq < 3 * height,
+                                                1,
+                                                T.if_then_else(
+                                                    freq % 3 == 2 and freq < 3 * spatial, 2, 0
+                                                ),
+                                            )
+                                        else:
+                                            axis = T.if_then_else(
+                                                freq < temporal,
+                                                0,
+                                                T.if_then_else(freq < temporal + height, 1, 2),
+                                            )
+                                        cache[i] = Cache[Positions[axis, token], i]
+                        with T.SimtVF(threads=min(threads, width)):
                             total = T.alloc_reducer((1,), "float32", op="sum")
                             T.reducer_init(total)
                             for i in T.Parallel(width):
@@ -80,10 +116,17 @@ else:
                             result[0] = T.rsqrt(result[0] / dim + eps)
                             for i in T.Parallel(width):
                                 if i < dim:
-                                    normalized[i] = T.cast(x[i], "float32") * (
-                                        result[0] * T.cast(w[i], "float32")
-                                    )
-                        with T.SimtVF(threads=min(256, width)):
+                                    if centered:
+                                        normalized[i] = (
+                                            T.cast(x[i], "float32")
+                                            * result[0]
+                                            * (T.float32(1) + T.cast(w[i], "float32"))
+                                        )
+                                    else:
+                                        normalized[i] = T.cast(x[i], "float32") * (
+                                            result[0] * T.cast(w[i], "float32")
+                                        )
+                        with T.SimtVF(threads=min(threads, width)):
                             for i in T.Parallel(width):
                                 if i < dim:
                                     if i < rotary:
@@ -136,6 +179,9 @@ else:
                 str(c.cache_dtype).split(".")[-1],
                 c.eps,
                 c.layout,
+                c.centered,
+                c.sections,
+                c.interleaved,
             )
             self.compiled(qkv, q_weight, k_weight, cos_sin_cache, positions)
 

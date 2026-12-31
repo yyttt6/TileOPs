@@ -103,6 +103,30 @@ def _block_index_prepare(op, case):
     return private_inputs(run, case.inputs, 6, 7)
 
 
+def _nsa_case(call):
+    if "cu_seqlens_k" in call.signature.inputs:
+        from workloads.attention.nsa import NSASelectedCall
+
+        return NSASelectedCall(call)
+    return NSAFwdCall(call)
+
+
+def _dense_case(call):
+    if "attn_sink" in call.signature.inputs:
+        from workloads.attention.selected_rows import DSADecodeCall as Selected
+
+        return Selected(call)
+    return DSADecodeCall(call)
+
+
+def _paged_case(call):
+    if "attn_sink" in call.signature.inputs:
+        from workloads.attention.selected_rows import DSAPagedCall as Paged
+
+        return Paged(call)
+    return DSAPagedCall(call)
+
+
 ENTRIES = {
     "PagedKVCacheGatherFwdOp": Entry(
         PagedKVCacheGatherCall, binder=_paged_cache_gather_binder, count_copies=True
@@ -122,12 +146,12 @@ ENTRIES = {
     "MLAVarlenBwdOp": Entry(MLAVarlenBwdCall),
     "MLAKVCacheWriteFwdOp": Entry(MLAKVCacheWriteCall, binder=_mla_cache_write_binder),
     "MLAPagedFwdOp": Entry(MLAPagedCall),
-    "DSADenseFwdOp": Entry(DSADecodeCall),
-    "DSAPagedFwdOp": Entry(DSAPagedCall),
+    "DSADenseFwdOp": Entry(_dense_case),
+    "DSAPagedFwdOp": Entry(_paged_case),
     "DSASeparateKVFwdOp": Entry(DSASeparateKVWorkload),
     "NSACompressedVarlenFwdOp": Entry(NSACompressedFwdCall),
     "NSATopKVarlenFwdOp": Entry(NSATopKCall),
-    "NSAVarlenFwdOp": Entry(NSAFwdCall),
+    "NSAVarlenFwdOp": Entry(_nsa_case),
     "ReLUIndexScoresFwdOp": Entry(ReLUIndexScoresCall),
     "BlockIndexPrepareFwdOp": Entry(BlockIndexPrepareCall, binder=_block_index_prepare),
     "TopKSelectFwdOp": Entry(_topk_select_workload),

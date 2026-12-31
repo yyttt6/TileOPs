@@ -65,8 +65,11 @@ def _attend(
     with_lse=False,
     contiguous_slots=False,
     dense_membership=False,
+    head_tile=None,
+    sink=False,
+    separate_values=False,
 ):
-    bm = 32 if head_count <= 32 else 64
+    bm = head_tile or (32 if head_count <= 32 else 64)
     bn, vd = 64, 64
     hm = (head_count + bm - 1) // bm
     width = (latent + vd - 1) // vd * vd
@@ -87,6 +90,8 @@ def _attend(
         ),
         selected: T.Tensor((batch, seq, groups, slots), "int32"),
         counts: T.Tensor((batch, seq, groups, slots // bn), "int32") if dense_membership else None,
+        extra: T.Tensor((groups, hm * bm), "float32") if sink else None,
+        value_rows: T.Tensor((batch, sk + 1, groups, depth), dtype) if separate_values else None,
         output: T.Tensor((batch, seq, groups, hm * bm, width), dtype),
         lse: T.Tensor((batch, seq, groups, hm * bm), "float32") if with_lse else None,
     ):
@@ -123,8 +128,12 @@ def _attend(
                 for rr, j in T.Parallel(vr, width):
                     acc[rr, j] = 0
                 for rr in T.Parallel(vr):
-                    mx[rr] = -3.402823466e38
-                    den[rr] = 0
+                    if sink:
+                        mx[rr] = extra[g, head + sub * vr + rr]
+                        den[rr] = 1
+                    else:
+                        mx[rr] = -3.402823466e38
+                        den[rr] = 0
             for block in T.serial(slots // bn):
                 if not dense_membership or counts[b, row, g, block] > 0:
                     T.copy(selected[b, row, g, block * bn : (block + 1) * bn], ids)
@@ -203,6 +212,29 @@ def _attend(
                             )
                     T.dual_copy(pu, pl)
                     T.copy(pl, pa)
+                    if separate_values:
+                        # NSA scores the keys and accumulates independent values.
+                        # Both use the same sorted order of slots including repeats.
+                        for fragment in T.serial(bn // 8):
+                            local_row = fragment * 4
+                            j0 = sub * (bn // 2) + local_row
+                            first = ids[j0]
+                            if (
+                                first >= 0
+                                and ids[j0 + 1] == first + 1
+                                and ids[j0 + 2] == first + 2
+                                and ids[j0 + 3] == first + 3
+                            ):
+                                T.copy(
+                                    value_rows[b, first : first + 4, g, :],
+                                    ku[local_row : local_row + 4, :],
+                                )
+                            else:
+                                for r in T.unroll(4):
+                                    slot = ids[j0 + r]
+                                    addr = T.if_then_else(slot >= 0, slot, sk)
+                                    T.copy(value_rows[b, addr, g, :], ku[local_row + r, :])
+                        T.dual_copy(ku, kl)
                     for part in T.Pipelined(width // vd, num_stages=2):
                         col = part * vd
                         T.copy(kl[:, col : col + vd], bv, transpose=True)
@@ -330,7 +362,7 @@ class AscendDSADenseKernel(Kernel, SparseMLADecodeFwdInterface):
 
     @classmethod
     def refusal(cls, call):
-        return None if call.is_causal else "sparse MLA decode requires causal attention"
+        return None
 
     @classmethod
     def entry_for(cls, call):
@@ -341,8 +373,12 @@ class AscendDSADenseKernel(Kernel, SparseMLADecodeFwdInterface):
         self.call = call
         self.dtype = call.dtype
 
-    def forward(self, q, kv, indices):
+    def forward(self, q, kv, indices, attn_sink=None):
         c = self.call
+        if attn_sink is not None or not c.is_causal:
+            from tileops._kernels.ascend.attention.selected_rows import dense
+
+            return dense(q, kv, indices, attn_sink, c)
         b, seq, h, dim = q.shape
         g = c.kv_group
         hg = h // g
