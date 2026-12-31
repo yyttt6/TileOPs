@@ -7,6 +7,13 @@ turn each strided 128-byte K/V row into a 512-byte transfer. The host supplies
 the available vector core count. Keep single-head tiles when grouping would
 leave cores idle, exceed the double-buffer budget or cross head boundaries.
 
+With 16 requests of 2048 tokens in 128-token pages and H=32, D=64, the
+single-query FP16 path has 512 output rows and 32 splits per row. Both
+56 and 64 vector cores have at least eight waves to overlap merge reads.
+Packing four heads changes only the FP32 workspace, never the KV cache.
+For disjoint pages, count 268,567,616 useful bytes including queries,
+outputs, lengths and page indices. Measure bandwidth over both kernels.
+
 The one-query workload streams the cache at roughly one useful FLOP per byte.
 Page lookups, strided reads, FP32 partials and a second launch for the merge
 also cost time, particularly on short sequences. The page table and lengths
