@@ -7,6 +7,9 @@ The LM head follows vLLM's generation dtype (BF16 by default). To request
 FP32 logits as in the earlier adapter, add `"head_dtype": "float32"` to
 `hf_overrides` in both runs. The decoder reads its settings from the checkpoint.
 
+For another device, see [registering a decoder and a vLLM adapter](BACKENDS.md).
+The launch settings below apply to the built-in NVIDIA adapter.
+
 ## Run
 
 Use the [vLLM development image](../../docs/development.md#vllm-dev-image) with this

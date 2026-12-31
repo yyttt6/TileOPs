@@ -2,7 +2,9 @@
 
 from importlib.metadata import version
 
-__all__ = ["register"]
+from tileops_vllm.registry import create_model_adapter, register_model_adapter, resolve_adapter_cls
+
+__all__ = ["create_model_adapter", "register", "register_model_adapter", "resolve_adapter_cls"]
 
 
 def register() -> None:

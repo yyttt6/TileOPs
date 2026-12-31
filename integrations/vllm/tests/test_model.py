@@ -7,7 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tileops_vllm.models import qwen3_8
+from tileops_vllm import registry
+from tileops_vllm.models import nvidia
 from tileops_vllm.models.qwen3_8 import TileOpsQwen3_8ForCausalLM
 
 
@@ -48,9 +49,10 @@ def config(tmp_path, monkeypatch):
             _cos_sin=torch.empty(0),
         )
 
-    monkeypatch.setattr(qwen3_8, "Qwen3_8ForCausalLM", decoder)
-    monkeypatch.setattr(qwen3_8, "build_cache_layers", lambda cfg: {})
+    monkeypatch.setattr(registry, "resolve_model_cls", lambda *args, **kwargs: decoder)
+    monkeypatch.setattr(nvidia, "build_cache_layers", lambda cfg: {})
     return SimpleNamespace(
+        device_config=SimpleNamespace(device=torch.device("cuda")),
         model_config=SimpleNamespace(
             model=str(tmp_path),
             revision=None,
@@ -87,7 +89,7 @@ def test_unsupported_settings(config, part, field, value, match):
 def test_unsupported_graph_modes(config, mode, graph):
     config.model_config.enforce_eager = False
     config.compilation_config = SimpleNamespace(
-        mode=mode, cudagraph_mode=qwen3_8.CUDAGraphMode[graph]
+        mode=mode, cudagraph_mode=nvidia.CUDAGraphMode[graph]
     )
     with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
         TileOpsQwen3_8ForCausalLM(vllm_config=config)
@@ -136,23 +138,25 @@ def test_forward_requires_token_ids(model, name):
 def test_serving_uses_interleaved_writer_decoder_and_lm_head(config, monkeypatch, eager):
     config.model_config.enforce_eager = eager
     config.compilation_config = SimpleNamespace(
-        mode=qwen3_8.CompilationMode.NONE,
-        cudagraph_mode=qwen3_8.CUDAGraphMode.FULL_DECODE_ONLY,
+        mode=nvidia.CompilationMode.NONE,
+        cudagraph_mode=nvidia.CUDAGraphMode.FULL_DECODE_ONLY,
     )
     model = TileOpsQwen3_8ForCausalLM(vllm_config=config)
-    decoder = model._model
+    decoder = model.adapter._model
     assert callable(decoder._ops.kv_write)
     ctx = SimpleNamespace(attn_metadata={"attn": object()})
     step, states = object(), [object()]
     hybrid_step = Mock(return_value=(step, states))
-    monkeypatch.setattr(qwen3_8, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(qwen3_8, "hybrid_step", hybrid_step)
+    monkeypatch.setattr(nvidia, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(nvidia, "hybrid_step", hybrid_step)
     hidden = torch.ones(2, 4, dtype=torch.bfloat16)
     decoder._hidden_states = Mock(return_value=hidden)
     ids = torch.tensor([7, 9], dtype=torch.int32)
     positions, _ = model.get_mrope_input_positions(ids.tolist(), [])
     assert model(ids, positions) is hidden
-    hybrid_step.assert_called_once_with(ctx, positions, model._cache_layers, decoder._cos_sin)
+    hybrid_step.assert_called_once_with(
+        ctx, positions, model.adapter._cache_layers, decoder._cos_sin
+    )
     decoder._hidden_states.assert_called_once()
     tokens, actual_step, actual_states = decoder._hidden_states.call_args.args
     torch.testing.assert_close(tokens, ids.long())
@@ -169,7 +173,7 @@ def test_fp32_head_override(config):
     config.model_config.hf_overrides["head_dtype"] = "float32"
     config.model_config.head_dtype = torch.float32
     model = TileOpsQwen3_8ForCausalLM(vllm_config=config)
-    decoder = model._model
+    decoder = model.adapter._model
     decoder._lm_head = torch.empty(8, 4, dtype=torch.bfloat16)
     hidden = torch.ones(2, 4, dtype=torch.bfloat16)
     logits = torch.ones(2, 8, dtype=torch.float32)
@@ -186,8 +190,8 @@ def test_multimodal_features_are_refused(model):
 @pytest.mark.parametrize("metadata", [None, {"attn": object()}])
 def test_warmup_returns_zero_hidden_states(model, monkeypatch, metadata):
     ctx = SimpleNamespace(attn_metadata=metadata)
-    monkeypatch.setattr(qwen3_8, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(qwen3_8, "hybrid_step", lambda *args, **kwargs: None)
+    monkeypatch.setattr(nvidia, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(nvidia, "hybrid_step", lambda *args, **kwargs: None)
     positions, delta = model.get_mrope_input_positions([1, 2], [])
     assert delta == 0
     torch.testing.assert_close(positions, torch.arange(2).expand(3, -1))
