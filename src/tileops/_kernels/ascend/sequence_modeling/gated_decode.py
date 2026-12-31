@@ -1,0 +1,216 @@
+"""Ascend projections and in-place state updates for gated single-token decode."""
+
+from functools import lru_cache
+
+import tilelang
+import tilelang.ascend.language as T
+import torch
+import torch.nn.functional as F
+
+from tileops._kernels.ascend.attention.relu_index_scores import _contract
+from tileops._kernels.ascend.sequence_modeling.streams import _four_stream, _inject, _mean
+
+
+def _geometry(k):
+    return 128, 128 if k % 128 == 0 else 64
+
+
+def _project(x, weight):
+    b, m, k = x.shape
+    n = weight.shape[1]
+    bn, bk = _geometry(k)
+    pad = (-k) % bk
+    if pad:
+        x, weight = F.pad(x, (0, pad)), F.pad(weight, (0, pad))
+    return _contract(b, m, n, k + pad, 16, bn, bk)(x.contiguous(), weight.contiguous())
+
+
+def _linear(x, weight):
+    return _project(x[None], weight[None])[0].bfloat16()
+
+
+def _inject_gated(branch, residual, logits):
+    b, s = logits.shape
+    d = branch.shape[1]
+    weights = (2 * logits.float().sigmoid()).bfloat16().view(b, s, 1)
+    if s == 4 and d % 256 == 0:
+        kernel = _four_stream(b, d, min(d, 1024) if d % 1024 == 0 else 256, True)
+    else:
+        kernel = _inject(b, s, d, min(d, 256))
+    return kernel(residual.view(b, s, d), branch.contiguous(), weights).view_as(residual)
+
+
+def gated_residual_projection(call, branch, weight, residual, logits):
+    return _inject_gated(_linear(branch, weight), residual, logits)
+
+
+def gated_residual_mix(call, residual, norm_weight, joint_weight, up_weight):
+    b, s, d = call.batch, call.streams, call.hidden
+    x = residual.float().view(b, s, d)
+    inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + call.eps)
+    norm = (x * inv * (1 + norm_weight.float())).bfloat16()
+    joint = _linear(norm.flatten(1), joint_weight)
+    low = F.silu(joint[:, : call.rank].float()).bfloat16()
+    logits = _linear(low, up_weight)
+    if s == 4 and d % 256 == 0:
+        kernel = _four_stream(b, d, min(d, 1024) if d % 1024 == 0 else 256, False)
+    else:
+        kernel = _mean(b, s, d, min(d, 256))
+    return kernel(logits.view(b, s, d), norm), joint[:, call.rank :].contiguous()
+
+
+def moe_residual_merge(call, shared, routed, shared_logit, logits, residual):
+    gate = shared_logit.float().sigmoid().bfloat16()
+    branch = routed + (shared * gate)
+    return _inject_gated(branch, residual, logits)
+
+
+def indexed_moe_residual(call, x, gate_up, down, weights, ids, shared_logit, logits, residual):
+    b, k = ids.shape
+    routes = ids.flatten().long()
+    gu = gate_up.index_select(0, routes)
+    expanded = x.repeat_interleave(k, dim=0).unsqueeze(1)
+    gate, up = _project(expanded, gu).chunk(2, -1)
+    mid = (F.silu(gate) * up).bfloat16()
+    projected = _project(mid, down.index_select(0, routes)).view(b, k, -1).bfloat16()
+    routed = (weights.unsqueeze(-1) * projected.float()).sum(1).bfloat16()
+    gate, up = _linear(x, gate_up[-1]).chunk(2, -1)
+    shared = _linear((F.silu(gate.float()) * up.float()).bfloat16(), down[-1])
+    return moe_residual_merge(call, shared, routed, shared_logit, logits, residual)
+
+
+@lru_cache(maxsize=32)
+def _update(rows, width, cols):
+    parts = (width + cols - 1) // cols
+    tasks = rows * parts
+    grid = min(64, tasks)
+
+    @T.prim_func
+    def main(
+        state: T.Tensor((rows, width, width), "float32"),
+        q: T.Tensor((rows, width), "float32"),
+        k: T.Tensor((rows, width), "float32"),
+        v: T.Tensor((rows, width), "bfloat16"),
+        decay: T.Tensor((rows,), "float32"),
+        beta: T.Tensor((rows,), "float32"),
+        out: T.Tensor((rows, width), "bfloat16"),
+    ):
+        with T.Kernel(grid) as core:
+            for task in T.serial(core, tasks, grid):
+                h = task // parts
+                with T.SimtVF(threads=cols):
+                    for lane in T.Parallel(cols):
+                        col = task % parts * cols + lane
+                        if col < width:
+                            old = T.alloc_local((1,), "float32")
+                            total = T.alloc_local((1,), "float32")
+                            old[0] = 0
+                            total[0] = 0
+                            for j in T.serial(width):
+                                old[0] += state[h, j, col] * decay[h] * k[h, j]
+                            delta = beta[h] * (T.cast(v[h, col], "float32") - old[0])
+                            for j in T.serial(width):
+                                value = state[h, j, col] * decay[h] + k[h, j] * delta
+                                state[h, j, col] = value
+                                total[0] += q[h, j] * value
+                            out[h, col] = T.cast(total[0], "bfloat16")
+
+    return tilelang.compile(main, target="ascend", out_idx=[6])
+
+
+def fused_gated_delta_net_decode(
+    call, x, in_weight, conv_weight, conv_state, state, a_log, dt_bias, norm_weight
+):
+    b, heads, d, _ = state.shape
+    channels = conv_weight.shape[0]
+    keys = (channels - heads * d) // (2 * d)
+    raw, z, beta, gate = _linear(x, in_weight).split((channels, heads * d, heads, heads), dim=-1)
+    history = torch.cat((conv_state, raw.unsqueeze(-1)), dim=-1)
+    mixed = F.silu((history.float() * conv_weight.float()).sum(-1)).bfloat16()
+    conv_state.copy_(history[:, :, 1:])
+    q, k, v = mixed.split((keys * d, keys * d, heads * d), dim=1)
+
+    def normalized(matrix):
+        m = matrix.reshape(b, keys, d).float()
+        y = m * torch.rsqrt((m * m).sum(-1, keepdim=True) + 1e-6)
+        return y.repeat_interleave(heads // keys, dim=1).reshape(b * heads, d)
+
+    decay = torch.exp(-a_log.exp() * F.softplus(gate.float() + dt_bias))
+    program = _update(b * heads, d, 64)
+    out = program(
+        state.view(-1, d, d),
+        normalized(q) * d**-0.5,
+        normalized(k),
+        v.contiguous().view(-1, d),
+        decay.flatten(),
+        beta.float().sigmoid().flatten(),
+    ).float()
+    inv = torch.rsqrt(out.square().mean(-1, keepdim=True) + call.eps)
+    return (
+        (
+            out
+            * inv
+            * norm_weight.float().view(heads, d).repeat(b, 1)
+            * z.float().reshape(-1, d).sigmoid()
+        )
+        .bfloat16()
+        .view(b, heads * d)
+    )
+
+
+@lru_cache(maxsize=32)
+def _gather(batch, slots, capacity, heads, dim, tile):
+    groups = (heads * dim + tile - 1) // tile
+    jobs = batch * slots * 4 * groups
+    grid = min(64, jobs)
+
+    @T.prim_func
+    def main(
+        ids: T.Tensor((batch, slots), "int32"),
+        pos: T.Tensor((batch,), "int64"),
+        keys: T.Tensor((batch, capacity, heads * dim), "bfloat16"),
+        values: T.Tensor((batch, capacity, heads * dim), "bfloat16"),
+        ks: T.Tensor((batch, slots * 4, heads * dim), "bfloat16"),
+        vs: T.Tensor((batch, slots * 4, heads * dim), "bfloat16"),
+        mask: T.Tensor((batch, slots * 4), "int32"),
+    ):
+        with T.Kernel(grid) as bx:
+            for job in T.serial(bx, jobs, grid):
+                b = job // (slots * 4 * groups)
+                row = job // groups % (slots * 4)
+                start = job % groups * tile
+                with T.SimtVF(threads=128):
+                    for i in T.Parallel(tile):
+                        token = T.cast(ids[b, row // 4], "int64") * 4 + row % 4
+                        valid = token >= 0 and token <= pos[b] and token < capacity
+                        if start + i < heads * dim:
+                            if valid:
+                                ks[b, row, start + i] = keys[b, token, start + i]
+                                vs[b, row, start + i] = values[b, token, start + i]
+                            else:
+                                ks[b, row, start + i] = 0
+                                vs[b, row, start + i] = 0
+                        if start + i == 0:
+                            mask[b, row] = T.cast(valid, "int32")
+
+    return tilelang.compile(main, target="ascend", out_idx=[4, 5, 6])
+
+
+def indexed_attention_decode(call, q, k, v, gate, blocks, position, k_cache, v_cache):
+    b, h, d = q.shape
+    kv = k.shape[1]
+    slots = blocks.shape[1]
+    capacity = k_cache.shape[1]
+    index = position.view(b, 1, 1, 1).expand(b, 1, kv, d)
+    k_cache.scatter_(1, index, k[:, None])
+    v_cache.scatter_(1, index, v[:, None])
+    read = _gather(b, slots, capacity, kv, d, 256)
+    keys, values, live = read(blocks, position, k_cache.flatten(2), v_cache.flatten(2))
+    qs = q.view(b, kv, h // kv, d).float()
+    ks = keys.view(b, slots * 4, kv, d).permute(0, 2, 3, 1)
+    scores = (qs @ ks.float()) * d**-0.5
+    invalid = live.view(b, 1, 1, -1) == 0
+    weights = scores.masked_fill(invalid, -torch.inf).softmax(-1).masked_fill(invalid, 0)
+    vals = values.view(b, slots * 4, kv, d).transpose(1, 2)
+    attended = (weights @ vals.float()).reshape(b, h, d).bfloat16()
+    return attended * gate.float().sigmoid().bfloat16()

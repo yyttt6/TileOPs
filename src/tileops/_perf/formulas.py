@@ -21,22 +21,27 @@ if TYPE_CHECKING:
 
 __all__ = [
     "adaptive_pool2d_roofline",
+    "block_index_prepare_roofline",
+    "block_index_prepare_writes",
     "conv_roofline",
     "dsa_decode_roofline",
     "dsa_distinct_kv_rows",
     "dsa_paged_fwd_roofline",
     "dsa_selected_keys",
     "fft_c2c_roofline",
+    "fp8_lightning_index_query_roofline",
     "fp8_lightning_indexer_roofline",
     "fused_moe_active_experts",
     "fused_moe_fwd_roofline",
     "fused_moe_shared_expert_fwd_roofline",
     "fused_qk_norm_rope_roofline",
+    "fused_rms_norm_rope_roofline",
     "gqa_dense_fwd_roofline",
     "gqa_paged_cache_rows",
     "gqa_paged_fwd_roofline",
     "gqa_varlen_fwd_roofline",
     "hadamard_roofline",
+    "indexed_attention_decode_roofline",
     "lightning_indexer_scored_keys",
     "mla_dense_bwd_roofline",
     "mla_kv_cache_write_roofline",
@@ -60,6 +65,7 @@ __all__ = [
     "paged_kv_cache_gather_roofline",
     "paged_kv_cache_write_roofline",
     "pool_roofline",
+    "relu_index_scores_roofline",
     "routed_active_experts",
     "routed_expert_mlp_roofline",
     "top_k_mask_roofline",
@@ -1206,3 +1212,121 @@ def moe_grouped_gemm_block_scaled_roofline(call: CallView) -> tuple[int, int]:
     indices = call.indices
     flops = 2 * moe_layout_rows(call) * indices["N"] * indices["K"]
     return flops, _moe_layout_bytes(call, rows=("a", "a_scale", "output"), weights=("b", "b_scale"))
+
+
+def _covered_positions(spans: list) -> int:
+    """Distinct positions the inclusive ranges in *spans* cover."""
+    covered, reach = 0, -1
+    for lo, hi in sorted(s for s in spans if s is not None):
+        if hi > reach:
+            covered += hi - max(lo, reach + 1) + 1
+            reach = hi
+    return covered
+
+
+def relu_index_scores_roofline(call: CallView) -> tuple[int, int]:
+    """Windowed dot products, ReLU, head weights and head sum; distinct operands and all
+    output slots."""
+    c = call.indices
+    pairs, queries, keys = 0, 0, 0
+    for starts, ends in zip(
+        call.metadata_values("starts"), call.metadata_values("ends"), strict=True
+    ):
+        windows = [(s, e - 1) for s, e in zip(starts, ends, strict=True) if e > s]
+        pairs += sum(e - s + 1 for s, e in windows)
+        queries += len(windows)
+        keys += _covered_positions(windows)
+    weighted = int(call.present("head_weights"))
+    flops = pairs * (2 * c["D"] * c["H"] + (2 + weighted) * c["H"] - 1)
+    moved = call.bytes("starts") + call.bytes("ends") + call.bytes("scores")
+    moved += c["D"] * (queries * c["H"] * _elem_bytes(call, "q") + keys * _elem_bytes(call, "k"))
+    if weighted:
+        moved += queries * c["H"] * _elem_bytes(call, "head_weights")
+    return flops, moved
+
+
+def block_index_prepare_roofline(call: CallView) -> tuple[int, int]:
+    """Count active norm/rotary rows and only cache/table rows this token reaches.
+
+    Per normalized row: square, sum, reciprocal scale, epsilon, rsqrt, two multiplies,
+    and the zero-centered weight addition. RoPE costs three operations per rotated value.
+    Each closing block also sums and scales C raw keys. Metadata integer math is excluded.
+    """
+    i = call.indices
+    b, h, d, c, r = (i[k] for k in ("B", "H", "D", "C", "R"))
+    pos = call.metadata_values("positions")
+    closing = sum((p + 1) % c == 0 for p in pos)
+    rows = b * h + closing
+    flops = rows * (5 * d + 2 + 3 * r) + closing * c * d
+    table_rows = set(pos) | {p - c + 1 for p in pos if (p + 1) % c == 0}
+    read = ["q", "raw_key", "q_weight", "positions"] + ["k_weight"] * bool(closing)
+    moved = sum(call.bytes(t) for t in (*read, "query", "starts", "ends", "tail"))
+    moved += closing * (c - 1) * d * _elem_bytes(call, "raw_ring")
+    moved += _elem_bytes(call, "cos_sin") * len(table_rows) * r
+    return flops, moved + sum(block_index_prepare_writes(call).values())
+
+
+def block_index_prepare_writes(call: CallView) -> dict[str, int]:
+    """One raw-key ring slot a request and one key a completed block."""
+    row = call.indices["D"] * _elem_bytes(call, "raw_ring")
+    c = call.indices["C"]
+    closing = sum((p + 1) % c == 0 for p in call.metadata_values("positions"))
+    return {"raw_ring": call.indices["B"] * row, "block_keys": closing * row}
+
+
+def _call_bytes(call: CallView) -> int:
+    """Each tensor the call binds moved once; a derived input moves nothing."""
+    return sum(
+        call.bytes(t) for t in call.tensors if not getattr(call, "derived", lambda _: False)(t)
+    )
+
+
+def fp8_lightning_index_query_roofline(call: CallView) -> tuple[int, int]:
+    """Per head row: 3 per rotated value; the Hadamard transform's ``log2(D)`` adds or
+    subtracts and one scale per value; the FP4 fake quantization's 5 per value and 5 per
+    32-column block; the e4m3 quantization's 4 per value and 2 a row; and the weight's
+    multiply. cos and sin are read on the rows the tokens reach; every other tensor moves
+    once."""
+    indices = call.indices
+    d, rh = indices["D"], indices["Rh"]
+    rows = indices["S"] * indices["H"]
+    reached = indices["S"] if rows else 0
+    per_row = 6 * rh + d * d.bit_length() + 5 * d + 5 * (d // 32) + 4 * d + 3
+    unread = (indices["P"] - reached) * rh * (_elem_bytes(call, "cos") + _elem_bytes(call, "sin"))
+    return rows * per_row, _call_bytes(call) - unread
+
+
+def fused_rms_norm_rope_roofline(call: CallView) -> tuple[int, int]:
+    """Per row: RMSNorm's 3 per value, 4 with a weight; 3 per rotated value; and the e4m3 fake
+    quantization's 5 per quantized value and 2 a group. cos and sin are read on the rows the
+    tokens reach; every other tensor moves once."""
+    indices = call.indices
+    d, rh, group = indices["D"], indices["Rh"], indices["quant_group_size"]
+    rows = indices["S"] * indices["H"]
+    per_row = (4 if call.present("weight") else 3) * d + 6 * rh
+    if group is not None:
+        quantized = d - 2 * rh
+        per_row += 5 * quantized + 2 * (quantized // group)
+    reached = indices["S"] if rows else 0
+    unread = (indices["P"] - reached) * rh * (_elem_bytes(call, "cos") + _elem_bytes(call, "sin"))
+    return rows * per_row, _call_bytes(call) - unread
+
+
+def indexed_attention_decode_roofline(call: CallView) -> tuple[int, int]:
+    """Count repeated scores, distinct past cache rows and one KV update per request."""
+    dims = call.indices
+    scored = past = rows = 0
+    for ids, pos in zip(
+        call.metadata_values("blocks"), call.metadata_values("position"), strict=True
+    ):
+        lengths = [min(4, pos + 1 - 4 * idx) for idx in ids if 0 <= idx <= pos // 4]
+        scored += sum(lengths)
+        rows += bool(lengths)
+        past += sum(min(4, pos - 4 * idx) for idx in set(ids) if 0 <= idx <= pos // 4)
+    flops = attention_flops(dims["H"], scored, rows, dims["D"], dims["D"])
+    flops += 5 * dims["B"] * dims["H"] * dims["D"]
+    # The new row comes from k and v, so only earlier rows require cache reads.
+    moved = sum(call.bytes(t) for t in ("blocks", "position", "gate", "output"))
+    moved += call.bytes("q") * rows // dims["B"]
+    moved += (call.bytes("k") + call.bytes("v")) * (2 * dims["B"] + past) // dims["B"]
+    return flops, moved

@@ -1,4 +1,6 @@
+from tileops._ops.attention.block_index_prepare import BlockIndexPrepareFwdOp
 from tileops._ops.attention.dsa import DSADenseFwdOp, DSAPagedFwdOp, DSASeparateKVFwdOp
+from tileops._ops.attention.fp8_lightning_index_query import FP8LightningIndexQueryFwdOp
 from tileops._ops.attention.fp8_lightning_indexer import FP8LightningIndexerFwdOp
 from tileops._ops.attention.gated_pool_compress import GatedPoolCompressFwdOp
 from tileops._ops.attention.gqa.bwd import GQADenseBwdOp
@@ -23,13 +25,16 @@ from tileops._ops.attention.nsa import (
 )
 from tileops._ops.attention.paged_cache_gather import PagedKVCacheGatherFwdOp
 from tileops._ops.attention.paged_cache_write import PagedKVCacheWriteFwdOp
+from tileops._ops.attention.relu_index_scores import ReLUIndexScoresFwdOp
 from tileops._ops.attention.topk_select import TopKSelectFwdOp
 
 __all__ = [
+    "BlockIndexPrepareFwdOp",
     "DSADenseFwdOp",
     "DSAPagedFwdOp",
     "DSASeparateKVFwdOp",
     "DenseMHAFwdOp",
+    "FP8LightningIndexQueryFwdOp",
     "FP8LightningIndexerFwdOp",
     "GQADenseBwdOp",
     "GQADenseFwdOp",
@@ -49,5 +54,6 @@ __all__ = [
     "NSAVarlenFwdOp",
     "PagedKVCacheGatherFwdOp",
     "PagedKVCacheWriteFwdOp",
+    "ReLUIndexScoresFwdOp",
     "TopKSelectFwdOp",
 ]

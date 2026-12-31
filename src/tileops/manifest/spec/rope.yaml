@@ -257,6 +257,7 @@ RoPECosSinFwdOp:
   # Llama-3-8B decode: one new token per sequence, each at its own position.
   - {B: 64, S: 1, H: 32, D: 128, P: 8192, Rh: 64, some: [seqlen_offsets], dtype_cases: [{T: bfloat16, C: float32, Cs: float32, O: int32}, {T: bfloat16, C: float32, Cs: float32, O: int64}], label: llama3-8b-decode}
   - {Tt: 5120, H: 32, D: 128, P: 8192, Rh: 64, seq_lens: [1000, 3000, 1120], max_seqlen: 3000, some: [cu_seqlens, seqlen_offsets], dtype_cases: [{T: bfloat16, C: bfloat16, Cs: bfloat16, I: int32, O: int32}], label: varlen-offsets}
+  - {B: 1, S: 4096, H: 4, D: 128, P: 4096, Rh: 32, label: qwen3.8-atten-indexer, dtype_cases: [{C: float32, Cs: float32, T: bfloat16}]}
 
   roofline:
     # Only the cos/sin rows the sequences reach are read; in place, only the rotated columns.

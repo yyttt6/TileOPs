@@ -53,6 +53,15 @@ GEMMFwdOp:
   # ViT-L/16's ImageNet-21k classifier over a 256-image batch: 21843 classes, an N that is not a
   # multiple of 8.
   - {M: 256, N: 21843, K: 1024, trans_a: false, trans_b: true, dtype_cases: [{T: bfloat16}], label: vit-l16-in21k-head}
+  - {M: 4096, N: 7168, K: 4096, trans_a: true, trans_b: false, label: ds-v3-wgrad-mlp-up, dtype_cases: [{T: bfloat16}]}
+  - {M: 24576, N: 1536, K: 4096, trans_a: true, trans_b: false, label: ds-v3-wgrad-q-b, dtype_cases: [{T: bfloat16}]}
+  - {M: 2112, N: 7168, K: 4096, trans_a: true, trans_b: false, label: ds-v3-wgrad-qkv-a, dtype_cases: [{T: bfloat16}]}
+  - {M: 1, N: 8192, K: 128, trans_a: false, trans_b: true, label: glm-5.3-flash-kda-gb-dec, dtype_cases: [{T: bfloat16}]}
+  - {M: 1, N: 5120, K: 17408, trans_a: false, trans_b: true, label: qwen3.8-down-decode, dtype_cases: [{T: bfloat16}]}
+  - {M: 4, N: 34816, K: 5120, trans_a: false, trans_b: true, label: qwen3.8-gate-up-dec4, dtype_cases: [{T: bfloat16}]}
+  - {M: 128, N: 34816, K: 5120, trans_a: false, trans_b: true, label: qwen3.8-gate-up-pf128, dtype_cases: [{T: bfloat16}]}
+  - {M: 512, N: 34816, K: 5120, trans_a: false, trans_b: true, label: qwen3.8-gate-up-pf512, dtype_cases: [{T: bfloat16}]}
+  - {M: 4096, N: 4096, K: 4096, trans_a: true, trans_b: true, label: square-4k-tt, dtype_cases: [{T: bfloat16}]}
 
   roofline:
     flops: "2 * M * N * K"
@@ -121,6 +130,27 @@ GEMMFP8FwdOp:
   - {M: 4096, N: 576, K: 7168, SA: [4096, 56], SB: [5, 56], dtype_cases: [{T: float8_e4m3fn}], label: ds-v3-kv-a-m4096-s128}
   - {M: 4096, N: 32768, K: 512, SA: [4096, 4], SB: [32768, 4], dtype_cases: [{T: float8_e4m3fn}], label: ds-v3-kv-b-m4096-s1}
   - {M: 4096, N: 32768, K: 512, SA: [4096, 4], SB: [256, 4], dtype_cases: [{T: float8_e4m3fn}], label: ds-v3-kv-b-m4096-s128}
+  - {M: 16, N: 2112, K: 7168, SA: [16, 56], SB: [17, 56], label: ds-v3-qkv-a-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 8192, K: 1024, SA: [4096, 8], SB: [64, 8], label: dsv4-flash-index-q-b-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 512, K: 4096, SA: [4096, 32], SB: [4, 32], label: dsv4-flash-kv-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 512, N: 512, K: 4096, SA: [512, 32], SB: [4, 32], label: dsv4-flash-kv-512, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 4096, K: 8192, SA: [4096, 64], SB: [32, 64], label: dsv4-flash-o-b-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 1024, K: 4096, SA: [4096, 32], SB: [8, 32], label: dsv4-flash-q-a-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 512, N: 1024, K: 4096, SA: [512, 32], SB: [8, 32], label: dsv4-flash-q-a-512, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 32768, K: 1024, SA: [4096, 8], SB: [256, 8], label: dsv4-flash-q-b-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 4096, K: 4096, SA: [4096, 32], SB: [32, 32], label: dsv4-flash-shared-w13-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 4096, N: 4096, K: 2048, SA: [4096, 16], SB: [32, 16], label: dsv4-flash-shared-w2-4k, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 16, N: 10240, K: 8192, SA: [1, 1], SB: [1, 1], label: llama-70b-qkv-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 16, N: 1280, K: 8192, SA: [1, 1], SB: [1, 1], label: llama-70b-qkv-tp8-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 16, N: 6144, K: 4096, SA: [1, 1], SB: [1, 1], label: llama-8b-qkv-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 512, N: 6144, K: 4096, SA: [1, 1], SB: [1, 1], label: llama-8b-qkv-pf512, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 16, N: 10240, K: 5120, SA: [16, 40], SB: [80, 40], label: qwen3-32b-qkv-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 8, N: 10240, K: 5120, SA: [8, 40], SB: [80, 40], label: qwen3-32b-qkv-b8, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 8, N: 4096, K: 12288, SA: [8, 96], SB: [32, 96], label: qwen3-8b-down-b8, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 8, N: 24576, K: 4096, SA: [8, 32], SB: [192, 32], label: qwen3-8b-gate-up-b8, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 16, N: 4096, K: 4096, SA: [16, 32], SB: [32, 32], label: qwen3-8b-o-b16, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 8, N: 4096, K: 512, SA: [8, 4], SB: [32, 4], label: qwen3-8b-o-tp8-b8, dtype_cases: [{T: float8_e4m3fn}]}
+  - {M: 8, N: 6144, K: 4096, SA: [8, 32], SB: [48, 32], label: qwen3-8b-qkv-b8, dtype_cases: [{T: float8_e4m3fn}]}
 
   roofline:
     # The contraction; two scale multiplies per result, once per tensor or once per
@@ -174,6 +204,48 @@ GEMMW4A16FwdOp:
   # A tensor-parallel shard: N is a fraction of the layer's, so the grid is far smaller than the
   # machine and the per-CTA work dominates.
   - {M: 1, N: 1024, K: 8192, dtype_cases: [{T: float16}], label: decode-tp8-attn-out}
+  - {M: 64, N: 7168, K: 2304, label: ds-v3-down-tp8-b64, dtype_cases: [{T: float16}]}
+  - {M: 1, N: 24576, K: 1536, label: ds-v3-q-b-b1, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 3072, K: 1536, label: ds-v3-q-b-tp8-b32, dtype_cases: [{T: float16}]}
+  - {M: 33, N: 3072, K: 1536, label: ds-v3-q-b-tp8-b33, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 2112, K: 7168, label: ds-v3-qkv-a-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 2112, K: 7168, label: ds-v3-qkv-a-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 2112, K: 7168, label: ds-v3-qkv-a-b64, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 2112, K: 7168, label: ds-v3-qkv-a-b8, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 8192, K: 28672, label: llama-70b-down-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 8192, K: 8192, label: llama-70b-o-b64, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 8192, K: 1024, label: llama-70b-o-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 10240, K: 8192, label: llama-70b-qkv-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 10240, K: 8192, label: llama-70b-qkv-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 10240, K: 8192, label: llama-70b-qkv-b64, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 10240, K: 8192, label: llama-70b-qkv-b8, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 1280, K: 8192, label: llama-70b-qkv-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 1280, K: 8192, label: llama-70b-qkv-tp8-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 1280, K: 8192, label: llama-70b-qkv-tp8-b64, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 1280, K: 8192, label: llama-70b-qkv-tp8-b8, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 4096, K: 14336, label: llama-8b-down-b64, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 4096, K: 1792, label: llama-8b-down-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 4096, K: 1792, label: llama-8b-down-tp8-b8, dtype_cases: [{T: float16}]}
+  - {M: 1, N: 28672, K: 4096, label: llama-8b-gate-up-b1, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 28672, K: 4096, label: llama-8b-gate-up-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 28672, K: 4096, label: llama-8b-gate-up-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 28672, K: 4096, label: llama-8b-gate-up-b64, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 4096, K: 4096, label: llama-8b-o-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 4096, K: 4096, label: llama-8b-o-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 4096, K: 4096, label: llama-8b-o-b64, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 6144, K: 4096, label: llama-8b-qkv-b16, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 6144, K: 4096, label: llama-8b-qkv-b64, dtype_cases: [{T: float16}]}
+  - {M: 1, N: 768, K: 4096, label: llama-8b-qkv-tp8-b1, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 768, K: 4096, label: llama-8b-qkv-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 768, K: 4096, label: llama-8b-qkv-tp8-b32, dtype_cases: [{T: float16}]}
+  - {M: 40, N: 768, K: 4096, label: llama-8b-qkv-tp8-b40, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 5120, K: 25600, label: qwen3-32b-down-b8, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 1280, K: 5120, label: qwen3-32b-qkv-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 32, N: 1280, K: 5120, label: qwen3-32b-qkv-tp8-b32, dtype_cases: [{T: float16}]}
+  - {M: 64, N: 1280, K: 5120, label: qwen3-32b-qkv-tp8-b64, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 1280, K: 5120, label: qwen3-32b-qkv-tp8-b8, dtype_cases: [{T: float16}]}
+  - {M: 16, N: 4096, K: 1536, label: qwen3-8b-down-tp8-b16, dtype_cases: [{T: float16}]}
+  - {M: 8, N: 4096, K: 1536, label: qwen3-8b-down-tp8-b8, dtype_cases: [{T: float16}]}
 
   roofline:
     # The contraction, and one subtract and one multiply dequantizing each weight once.
@@ -306,6 +378,26 @@ GEMMINT8W8A8FwdOp:
     - {M: 64, N: 6144, K: 4096, SA: [1, 1], SB: [1, 6144], label: llama3-8b-qkv-static-a}
     - {M: 64, N: 6144, K: 4096, SA: [64, 1], SB: [1, 1], label: llama3-8b-qkv-tensor-w}
     - {M: 64, N: 4096, K: 14336, SA: [64, 1], SB: [1, 4096], out_dtype: float16, label: llama3-8b-down-b64}
+    - {M: 128, N: 10240, K: 8192, SA: [1, 1], SB: [1, 1], label: llama-70b-dec-qkv-tsr}
+    - {M: 1, N: 8192, K: 28672, SA: [1, 1], SB: [1, 8192], label: llama-70b-down-b1}
+    - {M: 64, N: 8192, K: 28672, SA: [64, 1], SB: [1, 8192], label: llama-70b-down-b64}
+    - {M: 4096, N: 8192, K: 28672, SA: [4096, 1], SB: [1, 8192], label: llama-70b-prefill-down}
+    - {M: 4096, N: 10240, K: 8192, SA: [4096, 1], SB: [1, 10240], label: llama-70b-prefill-qkv}
+    - {M: 1, N: 10240, K: 8192, SA: [1, 1], SB: [1, 10240], label: llama-70b-qkv-b1}
+    - {M: 64, N: 10240, K: 8192, SA: [64, 1], SB: [1, 10240], label: llama-70b-qkv-b64}
+    - {M: 128, N: 4096, K: 14336, SA: [128, 1], SB: [1, 4096], label: llama-8b-decode-down}
+    - {M: 128, N: 6144, K: 4096, SA: [128, 1], SB: [1, 6144], label: llama-8b-decode-qkv}
+    - {M: 1, N: 4096, K: 14336, SA: [1, 1], SB: [1, 4096], label: llama-8b-down-b1}
+    - {M: 64, N: 4096, K: 14336, SA: [64, 1], SB: [1, 4096], label: llama-8b-down-b64}
+    - {M: 64, N: 4096, K: 14336, SA: [64, 1], SB: [1, 4096], out_dtype: float16, label: llama-8b-down-b64}
+    - {M: 64, N: 28672, K: 4096, SA: [64, 1], SB: [1, 28672], label: llama-8b-gate-up-b64}
+    - {M: 4096, N: 4096, K: 14336, SA: [4096, 1], SB: [1, 4096], label: llama-8b-prefill-down}
+    - {M: 4096, N: 28672, K: 4096, SA: [4096, 1], SB: [1, 28672], label: llama-8b-prefill-gateup}
+    - {M: 4096, N: 6144, K: 4096, SA: [4096, 1], SB: [1, 6144], label: llama-8b-prefill-qkv}
+    - {M: 1, N: 6144, K: 4096, SA: [1, 1], SB: [1, 6144], label: llama-8b-qkv-b1}
+    - {M: 64, N: 6144, K: 4096, SA: [64, 1], SB: [1, 6144], label: llama-8b-qkv-b64}
+    - {M: 64, N: 6144, K: 4096, SA: [1, 1], SB: [1, 6144], label: llama-8b-qkv-static-a}
+    - {M: 64, N: 6144, K: 4096, SA: [64, 1], SB: [1, 1], label: llama-8b-qkv-tensor-w}
 
 GEMMW4A8FwdOp:
   # The weight (n, k) is q[n, k] * weight_group_scale[n, k // group_size], q its INT4 value,
@@ -447,6 +539,21 @@ GEMMW4A8FwdOp:
   - {M: 129, N: 18432, K: 7168, label: ds-r1-up-b129}
   - {M: 257, N: 18432, K: 7168, label: ds-r1-up-b257}
   - {M: 513, N: 18432, K: 7168, label: ds-r1-up-b513}
+  - {M: 16, N: 2112, K: 7168, label: ds-v3-qkv-a-b16}
+  - {M: 32, N: 2112, K: 7168, label: ds-v3-qkv-a-b32}
+  - {M: 48, N: 57344, K: 8192, label: llama-70b-gate-up-b48}
+  - {M: 64, N: 57344, K: 8192, label: llama-70b-gate-up-b64}
+  - {M: 1, N: 4096, K: 1792, label: llama-8b-down-tp8-b1}
+  - {M: 16, N: 4096, K: 1792, label: llama-8b-down-tp8-b16}
+  - {M: 32, N: 4096, K: 1792, label: llama-8b-down-tp8-b32}
+  - {M: 64, N: 4096, K: 1792, label: llama-8b-down-tp8-b64}
+  - {M: 16, N: 28672, K: 4096, label: llama-8b-gate-up-b16}
+  - {M: 16, N: 4096, K: 512, label: llama-8b-o-tp8-b16}
+  - {M: 32, N: 4096, K: 512, label: llama-8b-o-tp8-b32}
+  - {M: 128, N: 14336, K: 4096, label: llama-8b-up-b128}
+  - {M: 33, N: 14336, K: 4096, label: llama-8b-up-b33}
+  - {M: 1, N: 5120, K: 25600, label: qwen3-32b-down-b1}
+  - {M: 1, N: 10240, K: 5120, label: qwen3-32b-qkv-b1}
 
   roofline:
     # The contraction; one multiply per weight for the group scale; and the epilogue,

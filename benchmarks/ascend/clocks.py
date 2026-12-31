@@ -7,6 +7,7 @@ measurement. Policy changes happen only inside the host reservation.
 
 import ctypes
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -39,9 +40,10 @@ class ClockPolicy:
     def read(self):
         values = []
         # The 950 exposes the two components in the high 16 bits of the DSMI device ID.
+        logical_id = int(os.environ.get("NPU_GUARD_DEVICES", "0"))
         for device in (0, 1):
             info = _Frequency()
-            rc = self.driver.dsmi_get_aicore_info(device << 16, ctypes.byref(info))
+            rc = self.driver.dsmi_get_aicore_info((device << 16) | logical_id, ctypes.byref(info))
             if rc:
                 raise RuntimeError(f"Cannot query component {device} frequency: {rc}")
             values.append({"rated_mhz": info.rated_mhz, "mhz": info.current_mhz})

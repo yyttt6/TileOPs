@@ -144,6 +144,10 @@ DivFwdOp:
   - {A: [1024, 10240], B: [1024, 10240], dtype_cases: [{T: float16}], label: "phi-2-ffn"}
   - {A: [1024, 10240], B: [1, 10240], dtype_cases: [{T: float16}], label: "phi-2-ffn-bias"}
   - {A: [1024, 11008], B: [1, 11008], dtype_cases: [{T: float16}], label: "llama-7b-ffn-bias"}
+  - {A: [1000003], B: [1000003], label: flat-prime-length, dtype_cases: [{T: float16}]}
+  - {A: [32, 256, 35, 35], B: [256, 1, 1], label: ragged-chan-broadcast, dtype_cases: [{T: float16}]}
+  - {A: [2048, 4000], B: [1, 4000], label: unaligned-row-bias, dtype_cases: [{T: float16}]}
+  - {A: [4097, 1023], B: [4097, 1023], label: unaligned-same-shape, dtype_cases: [{T: float16}]}
 
   roofline:
     # A rounding mode adds the trunc or floor.

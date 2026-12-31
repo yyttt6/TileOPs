@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from workloads.device import run_device
+from workloads.numerics import Exact
 from workloads.workload_base import WorkloadBase
 
 W4A16_GROUP_SIZE = 128
@@ -454,9 +455,7 @@ class GEMMW4A16Workload(WorkloadBase):
         weight_scale: torch.Tensor,
         weight_zero: torch.Tensor,
     ) -> torch.Tensor:
-        weight = dequantize_row_major_w4a16_weight(
-            packed_weight, weight_scale, weight_zero
-        )
+        weight = dequantize_row_major_w4a16_weight(packed_weight, weight_scale, weight_zero)
         return torch.matmul(activation.float(), weight.T).to(activation.dtype)
 
     def verification(self, *inputs):
@@ -1039,3 +1038,104 @@ def w4a16_partition_verification():
     from workloads.numerics import Exact
 
     return Exact(atol=1e-5, rtol=2e-3)
+
+
+def _summation_order_verification(dtype: torch.dtype, length: int):
+    """Tolerances of a product rounded to *dtype* that sums *length* terms per output element.
+
+    A cancelled output keeps only the summation order's error, which grows with *length*. A
+    float32 output of 16-bit products keeps the tensor cores' truncating accumulation, whose
+    error on standard-normal operands grows as ``length ** 1.5``; the bound stays far below
+    the error of rounding to bfloat16.
+    """
+    if dtype == torch.float32:
+        return Exact(atol=max(1e-4, 2e-3 * (length / 2048) ** 1.5), rtol=1e-5)
+    tol = 1e-3 if dtype == torch.float16 else 1.6e-2
+    return Exact(atol=tol * max(1.0, length / 2048), rtol=tol)
+
+
+def dequantize_block_scaled(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """``[B, N, K]`` e4m3 codes, each times its 128x128 block's scale in ``weight_scale``
+    (``[B, ceil(N / 128), K / 128]``), in float32."""
+    n, k = weight.shape[1:]
+    scale = weight_scale.repeat_interleave(128, 1)[:, :n].repeat_interleave(128, 2)[..., :k]
+    return weight.float() * scale
+
+
+def bmm_w8a16_reference(
+    activation: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """The batched W8A16 product: each weight the code times its block's scale.
+
+    Args:
+        activation: ``[B, M, K]`` bfloat16.
+        weight: ``[B, N, K]`` e4m3 codes.
+        weight_scale: ``[B, ceil(N / 128), K / 128]`` float32, one per 128x128 block.
+
+    Returns:
+        ``activation`` times the transpose of :func:`dequantize_block_scaled`'s weight,
+        contracted in float32 and rounded to bfloat16, ``[B, M, N]``.
+    """
+    w = dequantize_block_scaled(weight, weight_scale)
+    return torch.bmm(activation.float(), w.transpose(1, 2)).to(torch.bfloat16)
+
+
+@dataclass(eq=False)
+class BMMW8A16Workload(WorkloadBase):
+    """Batched bfloat16 activations ``[B, M, K]`` against e4m3 weights ``[B, N, K]`` under
+    128x128 block scales ``[B, ceil(N / 128), K / 128]``.
+
+    Activations are standard normal; weights are standard normal samples rounded to e4m3,
+    under power-of-two scales from 2^-12 to 2^-9, the range DeepSeek-V4-Flash's ``wo_a``
+    scales span.
+    """
+
+    batch: int
+    m: int
+    n: int
+    k: int
+
+    @classmethod
+    def from_call(cls, call: Any) -> "BMMW8A16Workload":
+        """The workload of one manifest call of ``BMMW8A16FwdOp``."""
+        indices = call.indices
+        return cls(indices["B"], indices["M"], indices["N"], indices["K"])
+
+    def gen_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        device = run_device()
+        activation = torch.randn(
+            (self.batch, self.m, self.k),
+            generator=self.rng("activation", device=device),
+            device=device,
+            dtype=torch.float32,
+        ).bfloat16()
+        weight = torch.randn(
+            (self.batch, self.n, self.k),
+            generator=self.rng("weight", device=device),
+            device=device,
+            dtype=torch.float32,
+        ).to(torch.float8_e4m3fn)
+        blocks = (self.batch, -(-self.n // 128), self.k // 128)
+        exponent = torch.randint(
+            -12, -8, blocks, device=device, generator=self.rng("exponent", device=device)
+        )
+        return activation, weight, torch.exp2(exponent.float())
+
+    def ref_program(self, *inputs: torch.Tensor) -> torch.Tensor:
+        return bmm_w8a16_reference(*inputs)
+
+    def verification(self, *inputs):
+        """The unit-scale bounds of a bfloat16 product summing ``k`` terms, the absolute one
+        scaled by 2^-9, the largest block scale ``gen_inputs`` draws, so it follows the
+        outputs' magnitude."""
+        unit = _summation_order_verification(torch.bfloat16, self.k)
+        return Exact(atol=unit.atol * 2**-9, rtol=unit.rtol)
+
+    def torch_program(self, activation, weight, weight_scale):
+        # Dequantization is part of the timed call. Scale each weight block
+        # before contracting the activation with the expanded weights.
+        b, n, k = weight.shape
+        codes = weight.float().view(b, n, k // 128, 128)
+        scales = weight_scale.index_select(1, torch.arange(n, device=weight.device) // 128)
+        full = (codes * scales.unsqueeze(-1)).view(b, n, k)
+        return torch.bmm(activation.float(), full.transpose(1, 2)).bfloat16()

@@ -1,11 +1,13 @@
 """The attention ops, at the public path ``tileops.attention``."""
 
 from tileops._ops.attention import (
+    BlockIndexPrepareFwdOp,
     DenseMHAFwdOp,
     DSADenseFwdOp,
     DSAPagedFwdOp,
     DSASeparateKVFwdOp,
     FP8LightningIndexerFwdOp,
+    FP8LightningIndexQueryFwdOp,
     GatedPoolCompressFwdOp,
     GQADenseBwdOp,
     GQADenseFwdOp,
@@ -25,14 +27,17 @@ from tileops._ops.attention import (
     NSAVarlenFwdOp,
     PagedKVCacheGatherFwdOp,
     PagedKVCacheWriteFwdOp,
+    ReLUIndexScoresFwdOp,
     TopKSelectFwdOp,
 )
 
 __all__ = [
+    "BlockIndexPrepareFwdOp",
     "DSADenseFwdOp",
     "DSAPagedFwdOp",
     "DSASeparateKVFwdOp",
     "DenseMHAFwdOp",
+    "FP8LightningIndexQueryFwdOp",
     "FP8LightningIndexerFwdOp",
     "GQADenseBwdOp",
     "GQADenseFwdOp",
@@ -53,5 +58,6 @@ __all__ = [
     "NSAVarlenFwdOp",
     "PagedKVCacheGatherFwdOp",
     "PagedKVCacheWriteFwdOp",
+    "ReLUIndexScoresFwdOp",
     "TopKSelectFwdOp",
 ]

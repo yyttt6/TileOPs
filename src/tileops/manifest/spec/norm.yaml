@@ -90,6 +90,9 @@ AdaLayerNormFwdOp:
   - {B: [1024], N: 1152, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: dit-xl-2}
   - {B: [2048], N: 4096, dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-8b-prefill}
   - {B: [1], N: 4096, dtype_cases: [{T: bfloat16}], label: llama-8b-decode}
+  - {B: [4096], N: 3072, label: flux1-1024px, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], N: 3072, label: flux1-1024px, dtype_cases: [{T: float16}]}
+  - {B: [4096], N: 1536, label: sd3-medium-1024px, dtype_cases: [{T: bfloat16}]}
   roofline:
     # LayerNorm without affine (5), then scale and shift (2).
     flops: "7 * prod(B) * N"
@@ -113,6 +116,9 @@ AdaLayerNormZeroFwdOp:
   - {B: [1024], N: 1152, dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: dit-xl-2}
   - {B: [2048], N: 4096, dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-8b-prefill}
   - {B: [1], N: 4096, dtype_cases: [{T: bfloat16}], label: llama-8b-decode}
+  - {B: [4096], N: 3072, label: flux1-1024px, dtype_cases: [{T: bfloat16}]}
+  - {B: [4096], N: 3072, label: flux1-1024px, dtype_cases: [{T: float16}]}
+  - {B: [4096], N: 1536, label: sd3-medium-1024px, dtype_cases: [{T: bfloat16}]}
   roofline:
     # LayerNorm without affine (5), then scale, shift and gate (3).
     flops: "8 * prod(B) * N"
@@ -139,6 +145,7 @@ FusedAddLayerNormFwdOp:
   - {B: [2048], N: 8192, dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-70b-prefill}
   - {B: [1], N: 8192, dtype_cases: [{T: bfloat16}], label: llama-70b-decode}
   - {B: [2048], N: 5120, dtype_cases: [{T: float32}], label: llama-13b-prefill}
+  - {B: [264], N: 6531, label: fragment-tail, dtype_cases: [{T: float32}]}
   roofline:
     # The residual add (1), then an affine LayerNorm (7).
     flops: "8 * prod(B) * N"
@@ -166,6 +173,8 @@ FusedAddRMSNormFwdOp:
   - {B: [2048], N: 16384, dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-405b-prefill}
   - {B: [1], N: 16384, dtype_cases: [{T: bfloat16}], label: llama-405b-decode}
   - {B: [2048], N: 5120, dtype_cases: [{T: bfloat16}], label: llama-13b-prefill}
+  - {B: [2048], N: 1152, label: unaligned-hidden, dtype_cases: [{T: bfloat16}]}
+  - {B: [2048], N: 1152, label: unaligned-hidden, dtype_cases: [{T: float16}]}
   roofline:
     flops: "5 * prod(B) * N"
 
@@ -308,6 +317,9 @@ GroupNormFwdOp:
   - {B: 8, C: 128, L: [32, 32], num_groups: 32, some: [weight, bias], dtype_cases: [{T: float16}, {T: bfloat16}], label: image-affine}
   - {B: 4, C: 256, L: [28, 28], num_groups: 32, some: [weight, bias], dtype_cases: [{T: float16}, {T: float32}], label: wider-channel-affine}
   - {B: 4, C: 128, L: [30, 30], num_groups: 16, some: [weight, bias], dtype_cases: [{T: float16}], label: tail-spatial-affine}
+  - {B: 1, C: 512, L: [64, 64], num_groups: 32, some: [weight, bias], label: split-group-affine, dtype_cases: [{T: bfloat16}]}
+  - {B: 8, C: 320, L: [64, 64], num_groups: 32, some: [weight, bias], label: wide-group-affine, dtype_cases: [{T: bfloat16}]}
+  - {B: 8, C: 320, L: [64, 64], num_groups: 32, some: [weight, bias], label: wide-group-affine, dtype_cases: [{T: float16}]}
   roofline:
     # Mean (1), centered variance (3), normalize the centered value (1), and one per present
     # affine tensor.
@@ -431,3 +443,45 @@ RMSNormGatedFwdOp:
     # (silu 5, sigmoid 4) and its multiply (1). Per group: mean (1), eps (1), sqrt and
     # reciprocal (2).
     flops: "(4 + (1 if present(bias) else 0) + ((6 if activation == 'silu' else 5) if present(z) else 0)) * prod(B) * N + 4 * prod(B) * (N // group_size if present(group_size) else 1)"
+
+
+FusedRMSNormRoPEFwdOp:
+  # DeepSeek-V4-Flash's queries, KV rows and compressed entries (inference/model.py
+  # Attention.forward and Compressor.forward, then act_quant): each head row of D takes RMSNorm,
+  # rotates its trailing 2 * Rh columns by adjacent pairs at table row s + seqlen_offsets, and
+  # with quant_group_size has the columns before them fake-quantized to e4m3 per
+  # quant_group_size columns under power-of-two scales, their maximum floored at quant_eps
+  # (FP8QuantPerTokenGroupFwdOp, use_ue8m0). Each stage rounds to bfloat16.
+  family: norm
+  status: implemented
+  ref_api: workloads.norm.fused_rms_norm_rope
+  signature:
+    forall: {S: Dim, H: Dim, D: Dim, P: Dim, Rh: Dim}
+    params:
+      eps: {type: float, default: 1.0e-6}
+      quant_group_size: {type: "int | None", default: null}
+      quant_eps: {type: float, default: 1.0e-10}
+    inputs:
+      x: {dtype: bfloat16, shape: "[S, H, D]"}
+      weight: {dtype: bfloat16, shape: "[D]", type: "Tensor | None"}
+      cos: {dtype: float32, shape: "[P, Rh]"}
+      sin: {dtype: float32, shape: "[P, Rh]"}
+      seqlen_offsets: {dtype: int32, shape: "[1]", values: "random_ints((1,), 0, P - S + 1)", requires: ["in_range(0, P - S + 1)"]}
+    outputs:
+      y: {dtype: bfloat16, shape: "[S, H, D]"}
+    shape_rules:
+    - "Rh > 0 and 2 * Rh <= D"
+    - "S <= P"
+    - "not present(quant_group_size) or (quant_group_size > 0 and (D - 2 * Rh) % quant_group_size == 0)"
+  workloads:
+  # DeepSeek-V4-Flash: rows of 512, RoPE on the trailing 64 columns; 64 query heads without a
+  # weight, one KV row a token with one, fake-quantized per 64 columns.
+  - {S: 1, H: 64, D: 512, P: 32768, Rh: 32, weight: null, label: dsv4-flash-q-decode}
+  - {S: 512, H: 64, D: 512, P: 32768, Rh: 32, weight: null, label: dsv4-flash-q-512}
+  - {S: 4096, H: 64, D: 512, P: 32768, Rh: 32, weight: null, label: dsv4-flash-q-4k}
+  - {S: 1, H: 1, D: 512, P: 32768, Rh: 32, some: [weight], quant_group_size: 64, quant_eps: 1.0e-4, label: dsv4-flash-kv-decode}
+  - {S: 512, H: 1, D: 512, P: 32768, Rh: 32, some: [weight], quant_group_size: 64, quant_eps: 1.0e-4, label: dsv4-flash-kv-512}
+  - {S: 3001, H: 1, D: 512, P: 32768, Rh: 32, some: [weight], quant_group_size: 64, quant_eps: 1.0e-4, label: dsv4-flash-kv-3001}
+  - {S: 4096, H: 1, D: 512, P: 32768, Rh: 32, some: [weight], quant_group_size: 64, quant_eps: 1.0e-4, label: dsv4-flash-kv-4k}
+  roofline:
+    func: "tileops._perf.formulas.fused_rms_norm_rope_roofline"

@@ -241,6 +241,13 @@ Mamba2FwdOp:
   - {Bsz: 1, S: 8192, H: 64, P: 64, G: 1, N: 128, some: [initial_states], dtype_cases: [{T: float16}], label: mamba2-1p3b-init}
   - {Bsz: 1, S: 2048, H: 80, P: 64, G: 1, N: 128, some: [dt_bias, initial_states], dtype_cases: [{T: bfloat16}], label: mamba2-2p7b-dt-bias-init}
   - {Bsz: 1, S: 8192, H: 64, P: 64, G: 1, N: 128, some: [dt_bias, initial_states], dtype_cases: [{T: float16}], label: mamba2-1p3b-dt-bias-init}
+  - {Bsz: 2, S: 32768, H: 64, P: 64, G: 1, N: 128, some: [dt_bias], label: mamba2-1p3b-32k, dtype_cases: [{T: float16}]}
+  - {Bsz: 8, S: 2048, H: 64, P: 64, G: 1, N: 128, some: [dt_bias], label: mamba2-1p3b-b8, dtype_cases: [{T: bfloat16}]}
+  - {Bsz: 2, S: 32768, H: 80, P: 64, G: 1, N: 128, some: [dt_bias], label: mamba2-2p7b-32k, dtype_cases: [{T: float16}]}
+  - {Bsz: 4, S: 2048, H: 80, P: 64, G: 1, N: 128, label: mamba2-2p7b-b4, dtype_cases: [{T: bfloat16}]}
+  - {Bsz: 1, S: 4096, H: 48, P: 64, G: 1, N: 128, label: mamba2-780m, dtype_cases: [{T: bfloat16}]}
+  - {Bsz: 1, S: 4096, H: 48, P: 64, G: 1, N: 128, label: mamba2-780m, dtype_cases: [{T: float16}]}
+  - {Bsz: 3, S: 3072, H: 128, P: 64, G: 8, N: 128, label: mamba2-grouped-prefill, dtype_cases: [{T: float16}]}
   roofline:
     # The sum of the five stages' counts: SSDChunkCumsum, SSDChunkCoupling, SSDChunkState,
     # SSDStatePassing over the flattened P * N state, SSDChunkScan.

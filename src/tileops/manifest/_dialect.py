@@ -2,6 +2,21 @@
 
 TYPED_OPS = frozenset(
     {
+        "GatedStreamMeanFwdOp",
+        "ResidualStreamInjectFwdOp",
+        "ReLUIndexScoresFwdOp",
+        "BMMW8A16FwdOp",
+        "BlockIndexPrepareFwdOp",
+        "FusedRMSNormRoPEFwdOp",
+        "FP8LightningIndexQueryFwdOp",
+        "MoEPrePermuteWithScalesFwdOp",
+        "GatedResidualMixFwdOp",
+        "GatedResidualProjectionFwdOp",
+        "FusedGatedDeltaNetDecodeFwdOp",
+        "MoEResidualMergeFwdOp",
+        "IndexedMoEResidualFwdOp",
+        "IndexedAttentionDecodeFwdOp",
+        "HyperConnectionPostPreFwdOp",
         "ClampFwdOp",
         "ConcatFwdOp",
         "LerpFwdOp",

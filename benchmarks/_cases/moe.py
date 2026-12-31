@@ -16,6 +16,7 @@ from workloads.moe import (
     MoEGroupedGEMMWorkload,
     MoEPermuteAlignWorkload,
     MoEPostPermuteWorkload,
+    MoEPrePermuteWithScalesWorkload,
     MoEPrePermuteWorkload,
     SharedExpertMLPWorkload,
 )
@@ -40,6 +41,7 @@ def _topk_inputs(workload) -> tuple:
 ENTRIES = {
     "FusedTopKFwdOp": Entry(FusedTopKWorkload, inputs=_topk_inputs),
     "MoEPermuteAlignFwdOp": Entry(MoEPermuteAlignWorkload),
+    "MoEPrePermuteWithScalesFwdOp": Entry(MoEPrePermuteWithScalesWorkload),
     "MoEPrePermuteFwdOp": Entry(MoEPrePermuteWorkload),
     "MoEPostPermuteFwdOp": Entry(MoEPostPermuteWorkload),
     "MoEGroupedGEMMFwdOp": Entry(MoEGroupedGEMMWorkload),

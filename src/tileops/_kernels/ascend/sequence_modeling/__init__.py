@@ -1,6 +1,6 @@
 """Ascend kernels for sequence-modeling operators."""
 
-from tileops._kernels.ascend.sequence_modeling import decode, hyper_connection
+from tileops._kernels.ascend.sequence_modeling import decode, hyper_connection, streams
 from tileops._kernels.ascend.sequence_modeling.gate_conv_bwd import AscendEngramGateConvBwdKernel
 from tileops._kernels.ascend.sequence_modeling.gate_conv_fwd import AscendEngramGateConvFwdKernel
 from tileops._kernels.ascend.sequence_modeling.mhc_post import AscendMHCPostKernel
@@ -15,4 +15,5 @@ __all__ = [
     "AscendNGramHashKernel",
     "decode",
     "hyper_connection",
+    "streams",
 ]

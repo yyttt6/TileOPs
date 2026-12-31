@@ -1150,3 +1150,70 @@ class MoEGroupedGEMMMXFP4Workload(MoEGroupedGEMMFP8Workload):
         return ref_moe_grouped_gemm_mxfp4(
             a, a_scale, b, b_scale, layout_metadata, self.call.params["layout"]
         )
+
+
+class MoEPrePermuteWithScalesWorkload(CallWorkload):
+    """Tight expert rows, including optional FP8 scales and per-route weights."""
+
+    def ref_program(self, hidden_states, local_expert_ids, hidden_scales=None, topk_weights=None):
+        ids = local_expert_ids.cpu().flatten().long()
+        order = torch.argsort(ids, stable=True)
+        groups = self.call.params["num_local_experts"]
+        ends = torch.bincount(ids, minlength=groups).cumsum(0).int()
+        inverse = torch.empty_like(order, dtype=torch.int32)
+        inverse[order] = torch.arange(order.numel(), dtype=torch.int32)
+        tokens = order // local_expert_ids.shape[1]
+
+        def gather(x, rows):
+            return x.cpu().contiguous().view(torch.uint8)[rows].view(x.dtype).to(x.device)
+
+        return (
+            gather(hidden_states, tokens),
+            ends.to(hidden_states.device),
+            inverse.to(hidden_states.device),
+            None if hidden_scales is None else gather(hidden_scales, tokens),
+            None
+            if topk_weights is None
+            else topk_weights.flatten().cpu()[order].to(hidden_states.device),
+        )
+
+    def torch_program(self, hidden_states, local_expert_ids, hidden_scales=None, topk_weights=None):
+        ids = local_expert_ids.flatten()
+        order = torch.argsort(ids)
+        inverse = torch.argsort(order).int()
+        tokens = order // local_expert_ids.shape[1]
+        groups = self.call.params["num_local_experts"]
+        counts = ids.new_zeros((groups,)).scatter_add_(0, ids.long(), torch.ones_like(ids))
+        ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
+
+        def rows(x):
+            return x.view(torch.uint8).index_select(0, tokens).view(x.dtype)
+
+        return (
+            rows(hidden_states),
+            ends,
+            inverse,
+            None if hidden_scales is None else rows(hidden_scales),
+            None if topk_weights is None else topk_weights.flatten().index_select(0, order),
+        )
+
+    def verification(self, *inputs):
+        from workloads.numerics import Custom
+
+        ids = inputs[1].flatten().cpu()
+
+        def verify(got, expected):
+            ends, inverse = got[1].cpu(), got[2].cpu()
+            assert torch.equal(ends, expected[1].cpu())
+            assert torch.equal(inverse.sort().values, torch.arange(ids.numel(), dtype=torch.int32))
+            assert torch.equal(torch.searchsorted(ends, inverse, right=True).int(), ids)
+            for i in (0, 3, 4):
+                assert (got[i] is None) == (expected[i] is None)
+                if got[i] is None:
+                    continue
+                assert got[i].shape == expected[i].shape and got[i].dtype == expected[i].dtype
+                actual = got[i].cpu().reshape(ids.numel(), -1).view(torch.uint8)
+                reference = expected[i].cpu().reshape(ids.numel(), -1).view(torch.uint8)
+                assert torch.equal(actual[inverse.long()], reference[expected[2].cpu().long()])
+
+        return Custom(verify, "expert ownership, route bijection and byte-exact gathered payloads")

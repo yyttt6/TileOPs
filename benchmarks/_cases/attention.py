@@ -5,6 +5,7 @@ from typing import Any
 from benchmarks._cases import Entry, default_binder
 from benchmarks.api import Implementation
 from benchmarks.baselines import private_inputs
+from workloads.attention.block_index_prepare import BlockIndexPrepareCall
 from workloads.attention.dsa import DSADecodeCall, DSAPagedCall, DSASeparateKVWorkload
 from workloads.attention.fp8_lightning_indexer import FP8LightningIndexerCall
 from workloads.attention.gated_pool_compress import (
@@ -35,7 +36,9 @@ from workloads.attention.paged_cache_write import (
     PagedKVCacheWriteCall,
     paged_cache_write_result,
 )
+from workloads.attention.relu_index_scores import ReLUIndexScoresCall
 from workloads.attention.topk_select import TopKSelectCall
+from workloads.rotary_rows import FP8LightningIndexQueryCall
 
 
 def _gqa_dense_workload(call: Any) -> Any:
@@ -78,6 +81,13 @@ def _mla_cache_write_binder(op: Any, case: Any) -> Implementation:
     return private_inputs(lambda *args: mla_cache_write_result(op, *args), case.inputs, 2)
 
 
+def _block_index_prepare(op, case):
+    def run(*args):
+        return (*op(*args), args[6], args[7])
+
+    return private_inputs(run, case.inputs, 6, 7)
+
+
 ENTRIES = {
     "PagedKVCacheGatherFwdOp": Entry(
         PagedKVCacheGatherCall, binder=_paged_cache_gather_binder, count_copies=True
@@ -103,6 +113,8 @@ ENTRIES = {
     "NSACompressedVarlenFwdOp": Entry(NSACompressedFwdCall),
     "NSATopKVarlenFwdOp": Entry(NSATopKCall),
     "NSAVarlenFwdOp": Entry(NSAFwdCall),
+    "ReLUIndexScoresFwdOp": Entry(ReLUIndexScoresCall),
+    "BlockIndexPrepareFwdOp": Entry(BlockIndexPrepareCall, binder=_block_index_prepare),
     "TopKSelectFwdOp": Entry(TopKSelectCall),
     "FP8LightningIndexerFwdOp": Entry(FP8LightningIndexerCall, count_copies=True),
 }
@@ -120,3 +132,6 @@ ENTRIES.update(
         ),
     }
 )
+
+
+ENTRIES["FP8LightningIndexQueryFwdOp"] = Entry(FP8LightningIndexQueryCall)

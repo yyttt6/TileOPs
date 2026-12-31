@@ -15,6 +15,7 @@ from tileops._ops.moe.fused_topk import FusedTopKFwdOp
 from tileops._ops.moe.moe_grouped_gemm_fp8 import MoEGroupedGEMMFP8FwdOp
 from tileops._ops.moe.moe_grouped_gemm_mxfp4 import MoEGroupedGEMMMXFP4FwdOp
 from tileops._ops.moe.permute_align import MoEPermuteAlignFwdOp
+from tileops._ops.moe.pre_permute_scales import MoEPrePermuteWithScalesFwdOp
 from tileops._ops.moe.prepare_finalize.no_dp_ep import MoEPrepareAndFinalizeNoDPEP
 from tileops._ops.moe.routed_expert import FusedMoEExpertsFwdOp, IndexedExpertMLPFwdOp
 from tileops._ops.moe.shared_expert_mlp import SharedExpertMLPFwdOp
@@ -43,6 +44,7 @@ __all__ = [
     "MoEPermuteAlignFwdOp",
     "MoEPostPermuteFwdOp",
     "MoEPrePermuteFwdOp",
+    "MoEPrePermuteWithScalesFwdOp",
     "MoEPrepareAndFinalizeNoDPEP",
     "PrepareResult",
     "RoutingEpilogueSpec",

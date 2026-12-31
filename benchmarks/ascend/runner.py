@@ -111,6 +111,11 @@ def main(argv=None):
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--include-reference", action="store_true")
     parser.add_argument(
+        "--torch-pair",
+        action="store_true",
+        help="Require PyTorch eager and a full-graph NPU compiled implementation for each case.",
+    )
+    parser.add_argument(
         "--implementation-factory",
         action="append",
         default=[],
@@ -170,6 +175,10 @@ def main(argv=None):
     if missing:
         raise ValueError(f"No Ascend implementation registered: {sorted(missing)}")
     factories = []
+    if args.torch_pair:
+        from benchmarks.ascend.torch_pair import npu_baselines
+
+        factories.append(npu_baselines)
     for spec in args.implementation_factory:
         module, name = spec.split(":", 1)
         factories.append(getattr(importlib.import_module(module), name))
@@ -239,6 +248,9 @@ def main(argv=None):
                                 verify_only=args.verify_only,
                                 golden_cache=golden,
                             )
+                            if args.torch_pair:
+                                compiled = implementations["torch-compile-npugraph-ex"].run
+                                row["torch_compile"] = dataclasses.asdict(compiled.evidence)
                             row["status"] = "verified" if args.verify_only else "measured"
                             passed += 1
                         except Exception:
