@@ -46,7 +46,7 @@ def _layout(batch, group, bm, bn, omit_aligned=False):
 
 
 @functools.lru_cache(maxsize=128)
-def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack):
+def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack, workers=64):
     """Transfer contiguous head groups with strided DMA, padding each request independently."""
     group = nh // kh
     width = group * dim
@@ -65,11 +65,11 @@ def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack):
         cu: T.Tensor((batch + 1,), "int32"),
         off: T.Tensor((batch + 1, 2), "int32"),
     ):
-        with T.Kernel(64) as core:
+        with T.Kernel(workers) as core:
             block = T.alloc_shared((chunk, width), dtype)
             flat = T.reshape(block, (chunk * width,))
             units = off[batch, which] // span
-            for task in T.serial(core, units * kh, 64):
+            for task in T.serial(core, units * kh, workers):
                 head = task % kh
                 ri = task // kh * span
                 b = T.alloc_var("int32", init=0)
@@ -395,7 +395,7 @@ def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved):
 
 
 @functools.lru_cache(maxsize=64)
-def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0):
+def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, workers=64):
     tq = T.dynamic("queries")
     tiles = T.dynamic("tiles")
     group = heads // kh
@@ -411,8 +411,8 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0):
         out: T.Tensor((tq, heads, dv), dtype),
         lse: T.Tensor((heads, tq), "float32") if with_lse else None,
     ):
-        with T.Kernel(64) as core:
-            for job in T.serial(core, tq * kh, 64):
+        with T.Kernel(workers) as core:
+            for job in T.serial(core, tq * kh, workers):
                 token = job // kh
                 kv_head = job % kh
                 lo = T.alloc_var("int32", init=0)
@@ -473,7 +473,7 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0):
         return unpack_mla
 
     if not with_lse and vp == dv and bm % group == 0:
-        program = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False)
+        program = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False, workers)
 
         def unpack(padded, cu, off, out):
             program(out.view(out.shape[0], heads * dv), padded.view(kh, -1), cu, off)
@@ -507,6 +507,7 @@ def _attention(
     operand_scales=False,
     return_dtype=None,
     packed_rope=False,
+    unpack_workers=64,
 ):
     out_type = return_dtype or dtype
     tiles = T.dynamic("output_tiles")
@@ -1411,7 +1412,7 @@ def _attention(
                 task -= jobs
 
     program = tilelang.compile(main, target="ascend", out_idx=[])
-    unpack = _unpack_attention(batch, heads, kh, dv, out_type, bm, with_lse)
+    unpack = _unpack_attention(batch, heads, kh, dv, out_type, bm, with_lse, workers=unpack_workers)
 
     def run(*args):
         q = args[0]
@@ -1452,6 +1453,32 @@ def _wide_query_rows(dim, heads, kv_heads, tokens, batch, dtype, causal, *, pack
     return 64 if dim <= 512 and dim % 128 == 0 else 32
 
 
+# Each entry selects a 16-core aligned pass and gives the output copy grid
+# for FP16 and BF16. Other geometries retain the full device grid.
+# Keys are (requests, Q tokens, KV tokens, Q heads, head size, left window, sinks).
+_PACKED_GRIDS = {
+    (2, 1024, 3072, 32, 128, -1, False): (48, 48),
+    (2, 1024, 3072, 64, 64, -1, False): (48, 64),
+    (2, 1024, 3072, 64, 128, -1, False): (48, 48),
+    (4, 1042, 2066, 64, 64, 128, True): (64, 64),
+    (4, 2048, 2048, 32, 128, -1, False): (48, 48),
+    (4, 2048, 2048, 32, 128, 256, False): (48, 48),
+    (4, 2048, 2048, 64, 128, 256, False): (48, 48),
+    (4, 8192, 8192, 32, 128, 1024, False): (64, 48),
+    (4, 8192, 8192, 64, 128, 1024, False): (48, 48),
+}
+
+
+@functools.lru_cache(maxsize=64)
+def _packed_prefill(call, cores):
+    return tilelang.compile(
+        prefill_query_major(call, cores, packed=True),
+        target="ascend",
+        out_idx=[],
+        pass_configs=pass_configs(),
+    )
+
+
 class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
     devices = frozenset({"npu"})
 
@@ -1463,21 +1490,14 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         super().__init__(device_index=call.device.index)
         self.call = call
         self.dtype = call.dtype
-        self.aligned = None
-        if (
+        self.aligned = (
             not call.is_fp8
             and not call.fuse_rope
             and call.is_causal
             and not call.softcap
             and call.window_size_right == -1
             and call.dim in (64, 128)
-        ):
-            self.aligned = tilelang.compile(
-                prefill_query_major(call, 32, packed=True),
-                target="ascend",
-                out_idx=[],
-                pass_configs=pass_configs(),
-            )
+        )
 
     def forward(
         self,
@@ -1576,9 +1596,16 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         if not c.is_fp8 and not c.fuse_rope and dim % 16 == 0:
             # Short requests often leave almost every row of a query
             # tile unused. Keep full aligned requests on their existing kernel.
-            grouped = self.aligned is not None and group in (4, 8) and tq < 64 * c.batch
+            # A cached entry may be reused with different packed token counts.
+            workers = 0
+            if self.aligned and g == 8:
+                key = (c.batch, tq, tk, h, dim, c.window_size_left, c.has_sinks)
+                grids = _PACKED_GRIDS.get(key)
+                if grids is not None:
+                    workers = grids[int(c.dtype == torch.bfloat16)]
+            grouped = self.aligned and group in (4, 8) and tq < 64 * c.batch
             bm = 32 if grouped else 64
-            off = _layout(c.batch, group if grouped else 1, bm, bn, self.aligned is not None)(
+            off = _layout(c.batch, group if grouped else 1, bm, bn, self.aligned)(
                 cu_seqlens_q, cu_seqlens_kv
             )
             core = _attention(
@@ -1596,15 +1623,17 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 bm,
                 bn,
                 raw_kh=g,
-                omit_aligned=self.aligned is not None,
+                omit_aligned=self.aligned,
+                unpack_workers=workers or 64,
             )
             args = (q, k, v, cu_seqlens_q, cu_seqlens_kv, off)
             if sinks is not None:
                 args = (*args, sinks)
             out = q.new_empty((tq, h, dim), dtype=c.dtype)
-            if self.aligned is not None:
+            if self.aligned:
                 den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                self.aligned(
+                aligned = _packed_prefill(c, 16 if workers else 32)
+                aligned(
                     q.unsqueeze(0),
                     k.unsqueeze(0),
                     v.unsqueeze(0),

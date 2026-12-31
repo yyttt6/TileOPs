@@ -81,3 +81,37 @@ def test_ascend_varlen_mixes_aligned_and_partial_requests():
                 )[0]
             )
         torch.testing.assert_close(actual.cpu(), torch.cat(expected), atol=0.005, rtol=0.015)
+
+
+@pytest.mark.smoke
+def test_ascend_varlen_short_grid_reuses_offsets_and_switches_token_counts():
+    """Keep the same call descriptor while varying both boundaries and total tokens."""
+    dev = torch.device(run_device())
+    if dev.type != "npu":
+        pytest.skip("Ascend packed attention regression")
+    rng = torch.Generator().manual_seed(2501)
+    q = torch.randn(2048, 32, 128, dtype=torch.float16, generator=rng)
+    k, v = (torch.randn(2048, 8, 128, dtype=torch.float16, generator=rng) for _ in range(2))
+    qd, kd, vd = (x.to(dev) for x in (q, k, v))
+    offsets = torch.empty(5, dtype=torch.int32, device=dev)
+    op = GQAVarlenFwdOp(is_causal=True)
+    for ends in (
+        [0, 512, 1024, 1536, 2048],
+        [0, 512, 1024, 1536, 2047],
+        [0, 512, 1025, 1536, 2048],
+    ):
+        offsets.copy_(torch.tensor(ends, dtype=torch.int32))
+        n = ends[-1]
+        actual = op(qd[:n], kd[:n], vd[:n], offsets, offsets)
+        expected = [
+            dense_gqa_ref(
+                q[None, a:b],
+                k[None, a:b],
+                v[None, a:b],
+                heads=32,
+                heads_kv=8,
+                is_causal=True,
+            )[0]
+            for a, b in zip(ends[:-1], ends[1:], strict=True)
+        ]
+        torch.testing.assert_close(actual.cpu(), torch.cat(expected), atol=0.005, rtol=0.015)

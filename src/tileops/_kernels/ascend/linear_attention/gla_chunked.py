@@ -102,9 +102,12 @@ def summary(J, K, V, dtype, C=32):
     return main
 
 
-def scan(B, N, H, K, V, dtype, initial):
+def scan(B, N, H, K, V, dtype, initial, packed=False):
     cols = 8 if B * H < 16 else 32
     if B * H == 8 and (N == 94 or N >= 512) and K == V == 64 and dtype == "bfloat16":
+        cols = 16
+    # Four panels per head fill the 64 vector workers on uniform packed requests.
+    if packed and (B, N, H, K, V, dtype, initial) == (4, 32, 4, 64, 64, "bfloat16", False):
         cols = 16
     tiles = (V + cols - 1) // cols
     jobs = B * H * tiles
@@ -440,7 +443,7 @@ def scores_cross(J, K, dtype):
 
 
 class ChunkedGLA:
-    def __init__(self, B, S, H, K, V, dtype, scale, initial):
+    def __init__(self, B, S, H, K, V, dtype, scale, initial, packed=False):
         C = 32
         self.length = S
         N = (S + C - 1) // C
@@ -450,7 +453,7 @@ class ChunkedGLA:
             factories = [
                 (preprocessing_mixed(B, S, H, K, V, dtype, scale, C), [4, 5, 6, 7, 8, 9, 10]),
                 (summary(J, K, V, dtype, C), [2]),
-                (scan(B, N, H, K, V, dtype, initial), [3, 4]),
+                (scan(B, N, H, K, V, dtype, initial, packed), [3, 4]),
                 (scores_diagonal(B, S, H, K, dtype, scale), [3]),
                 (scores_cross(J, K, dtype), []),
                 (output(B, S, H, K, V, dtype, C), [4]),
@@ -459,7 +462,7 @@ class ChunkedGLA:
             factories = [
                 (preprocessing(B, S, H, K, V, dtype, scale, C), [4, 5, 6, 7, 8]),
                 (summary(J, K, V, dtype, C), [2]),
-                (scan(B, N, H, K, V, dtype, initial), [3, 4]),
+                (scan(B, N, H, K, V, dtype, initial, packed), [3, 4]),
                 (scores(B, S, H, K, dtype, scale, C), [3]),
                 (output(B, S, H, K, V, dtype, C), [4]),
             ]
@@ -496,7 +499,7 @@ class PackedChunkedGLA:
         self.heads, self.keys, self.values = H, K, V
         if self.uniform:
             self.children = [
-                build_chunked(len(lengths), lengths[0], H, K, V, dtype, scale, initial)
+                build_chunked(len(lengths), lengths[0], H, K, V, dtype, scale, initial, packed=True)
             ]
         else:
             self.children = [

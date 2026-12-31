@@ -116,7 +116,7 @@ def test_alignment_reselected_when_offset_contents_change():
 def test_dynamic_tokens_reuse_one_kernel_entry():
     _require_npu()
     op = KDAAscFwdOp()
-    for length in (64, 128, 65, 129, 1):
+    for length in (64, 128, 65, 129, 130, 192, 1):
         workload = _workload(length, state=True)
         inputs = workload.gen_inputs()
         compare_outputs(op(*inputs), workload.ref_program(*inputs), workload.verification(*inputs))
@@ -153,3 +153,24 @@ def test_cold_fullgraph_compile_and_graph_ownership():
     actual = torch.compile(op, backend="eager", fullgraph=True)(*inputs)
     compare_outputs(actual, expected, workload.verification(*inputs))
     assert_op_owns_graph_nodes(KDAAscFwdOp(), *inputs)
+
+
+@pytest.mark.parametrize("batch,heads", [(1, 32), (2, 16)])
+def test_kda_decode_full_vector_grid(batch, heads):
+    """Exercise both value panels, independent heads and the returned FP32 state."""
+    from workloads.linear_attention.kda import kda_ref, kda_verification
+
+    _require_npu()
+    rng = torch.Generator().manual_seed(2717)
+    shape = (batch, 1, heads, 128)
+    op = KDAFwdOp(use_qk_l2norm_in_kernel=True)
+    state = torch.randn(batch, heads, 128, 128, generator=rng) * 0.01
+    for _ in range(2):
+        q, k, v = ((torch.randn(shape, generator=rng) * 0.1).bfloat16() for _ in range(3))
+        g = -torch.rand(shape, generator=rng).bfloat16()
+        beta = torch.rand(shape[:-1], generator=rng).bfloat16()
+        inputs = q, k, v, g, beta, state
+        expected = kda_ref(*inputs, l2norm=True)
+        actual = tuple(x.cpu() for x in op(*(x.to(run_device()) for x in inputs)))
+        compare_outputs(actual, expected, kda_verification(inputs))
+        state = actual[1]

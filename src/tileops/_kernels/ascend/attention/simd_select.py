@@ -17,7 +17,8 @@ def simd_workspace_bytes(n, k, groups):
 def topk_select_simd(R: int, N: int, K: int, G: int, W: int):
     assert 0 < K <= N < 65536 and G > 0 and 0 < W <= R
     assert simd_workspace_bytes(N, K, G) <= SIMD_WORKSPACE_LIMIT
-    VF_TILES = 16
+    # Amortize vector setup across a longer run of tiles on a single decode row.
+    VF_TILES = 32 if R == 1 and N == 16384 and K == 2048 else 16
     NP = (N + 63) // 64 * 64
     KP = (K + 63) // 64 * 64
 

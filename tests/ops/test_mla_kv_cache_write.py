@@ -489,3 +489,31 @@ def test_mla_kv_cache_write_compiles_cold_to_its_operator():
 
 
 register_compile_contract(MLAKVCacheWriteFwdOp)
+
+
+@pytest.mark.smoke
+def test_ascend_mla_fp8_write_changes_grid_with_token_count():
+    from workloads.device import run_device
+
+    dev = torch.device(run_device())
+    if dev.type != "npu":
+        pytest.skip("Ascend dynamic cache grid regression")
+    op = MLAKVCacheWriteFwdOp(fuse_rope=True, rope_layout="neox")
+    scale = torch.tensor([0.5], device=dev)
+    table = torch.zeros((64, 64), dtype=FP16)
+    table[:, 32:] = 1
+    for n in (7, 32, 33, 7):
+        # A quarter turn gives an exact reference for every rotated column.
+        kv = (torch.arange(n * 512).view(n, 512) % 23 - 11).to(FP16)
+        # Avoid a signed-zero ambiguity in the byte comparison after rotation.
+        pe = (torch.arange(n * 64).view(n, 64) % 17 - 7.5).to(FP16)
+        slots = torch.arange(34, 34 - n, -1, dtype=torch.int64)
+        slots[1] = -1
+        positions = torch.arange(n, dtype=torch.int64)
+        cache = torch.full((5, 7, 576), 1, dtype=FP16).to(FP8)
+        expected = cache.view(torch.uint8).clone().view(35, 576)
+        data = torch.cat((kv, -pe[:, 32:], pe[:, :32]), dim=-1)
+        expected[slots[slots >= 0]] = (data[slots >= 0] * 2).to(FP8).view(torch.uint8)
+        stored = cache.to(dev)
+        op(kv.to(dev), pe.to(dev), stored, slots.to(dev), scale, positions.to(dev), table.to(dev))
+        torch.testing.assert_close(stored.view(torch.uint8).cpu().view(35, 576), expected)
