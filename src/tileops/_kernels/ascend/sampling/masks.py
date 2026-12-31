@@ -47,10 +47,14 @@ def _value_from_key(key, shift):
     return T.reinterpret(raw, "float32")
 
 
+def _tile_size(batch, vocab, dtype, mode):
+    return 8192
+
+
 @functools.lru_cache(maxsize=256)
-def _build(batch, vocab, dtype, mode):
+def _build(batch, vocab, dtype, mode, max_width=8192):
     # Two row tiles plus reduction scratch fit in UB for every supported dtype.
-    width = min(8192, max(64, tilelang.next_power_of_2(vocab)))
+    width = min(max_width, max(64, tilelang.next_power_of_2(vocab)))
     chunks = (vocab + width - 1) // width
     blocks = min(batch, 64)
     shift = 16 if dtype == "bfloat16" else 13 if dtype == "float16" else 0
@@ -250,7 +254,13 @@ class _MaskKernel(Kernel):
         super().__init__(device_index=call.device.index)
         self.call = call
         self.kernel = (
-            _build(call.batch, call.vocab, str(call.dtype).split(".")[-1], self.mode)
+            _build(
+                call.batch,
+                call.vocab,
+                str(call.dtype).split(".")[-1],
+                self.mode,
+                _tile_size(call.batch, call.vocab, call.dtype, self.mode),
+            )
             if call.batch and call.vocab
             else None
         )

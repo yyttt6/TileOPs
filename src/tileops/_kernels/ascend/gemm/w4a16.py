@@ -35,6 +35,20 @@ _UB_BUDGET = 176 * 1024
 # The 9582 reports 248 KiB per vector core. Reserve 16 KiB for
 # alignment and compiler temporaries on the measured schedules only.
 _UB_9582 = 232 * 1024
+# Measured paired-K schedules. Changing M/N tiling does not change the
+# weight layout or require an extra activation permutation.
+_FUSED_TILES_9582 = {
+    (8, 1280, 8192): (16, 128, 256, 3, 32),
+    (8, 10240, 8192): (16, 128, 256, 2, 32),
+    (16, 1280, 8192): (16, 128, 256, 3, 32),
+    (16, 10240, 8192): (16, 128, 256, 2, 32),
+    (32, 1280, 8192): (32, 128, 256, 3, 32),
+    (32, 2112, 7168): (32, 96, 256, 3, 32),
+    (32, 10240, 8192): (32, 128, 256, 2, 32),
+    (64, 1280, 8192): (64, 128, 256, 3, 32),
+    (64, 2112, 7168): (64, 96, 256, 3, 32),
+    (64, 10240, 8192): (64, 128, 256, 2, 32),
+}
 _STAGES_9582 = {
     (128, 4096, 14336): 4,
 }
@@ -903,6 +917,8 @@ def _make_fused(m: int, n: int, k: int, cube_cores: int = 32, *, is_9582: bool =
         program = _decode_sections(m, n, k)
     else:
         budget = _UB_BUDGET
+        if tuned and (m, n, k) in _FUSED_TILES_9582:
+            bm, bn, bk, stages, blocks = _FUSED_TILES_9582[m, n, k]
         if tuned and (m, n, k) in _STAGES_9582:
             stages = _STAGES_9582[m, n, k]
             budget = _UB_9582

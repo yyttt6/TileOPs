@@ -22,7 +22,6 @@ from workloads.quantization.quantize import (
 )
 
 ENTRIES = {
-    "FP8QuantPerTokenGroupFwdOp": Entry(FP8QuantWorkload.from_call),
     "FP8QuantPerBlockFwdOp": Entry(FP8QuantPerBlockWorkload.from_call),
     "INT4QuantPerGroupFwdOp": Entry(INT4QuantPerGroupWorkload.from_call),
     "INT8DequantPerTensorFwdOp": Entry(INT8DequantPerTensorWorkload.from_call),
@@ -44,6 +43,7 @@ def _quantize_binder(op: Any, case: Any) -> Implementation:
 
 ENTRIES.update(
     {
+        "FP8QuantPerTokenGroupFwdOp": Entry(FP8QuantWorkload.from_call, binder=_quantize_binder),
         "FP4QuantPerGroupFwdOp": Entry(FP4QuantWorkload.from_call, binder=_quantize_binder),
     }
 )

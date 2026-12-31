@@ -207,21 +207,70 @@ class TopPMaskWorkload(CallWorkload):
         return top_p_mask_verification(*inputs)
 
 
-class TopKTopPMaskWorkload(CallWorkload):
-    """Logits and per-row ``top_k`` of one ``TopKTopPMaskFwdOp`` call, ``top_p`` uniform in
-    ``[0.5, 0.95)``."""
+def top_k_top_p_mask(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> torch.Tensor:
+    """``top_p_mask(top_k_mask(logits, k), p)``, either filter skipped when its argument is
+    ``None``; with neither, a copy of ``logits``."""
+    if k is None and p is None:
+        return logits.clone()
+    masked = logits if k is None else top_k_mask(logits, k)
+    return masked if p is None else top_p_mask(masked, p)
 
-    def gen_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+
+class TopKTopPMaskWorkload(CallWorkload):
+    """Logits of one ``TopKTopPMaskFwdOp`` call, with the row's ``top_k`` where the call passes
+    it and ``top_p`` uniform in ``[0.5, 0.95)`` where it passes that.
+
+    With ``top_p`` alone the first row takes 1 instead, the contract's upper endpoint, which
+    keeps every token of positive probability, so the row passes through whole. A token its
+    float32 sum rounds away there sits within its margin of ``top_p``, and the verification
+    accepts either.
+    """
+
+    def gen_inputs(self) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         logits, top_k, top_p = CallWorkload.gen_inputs(self)
-        return logits, top_k, torch.rand_like(top_p) * 0.45 + 0.5
+        if top_p is not None:
+            top_p = torch.rand_like(top_p) * 0.45 + 0.5
+            if top_k is None:
+                top_p[0] = 1.0
+        return logits, top_k, top_p
 
     def ref_program(
-        self, logits: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor
+        self,
+        logits: torch.Tensor,
+        top_k: torch.Tensor | None = None,
+        top_p: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return top_p_mask(top_k_mask(logits, top_k), top_p)
+        return top_k_top_p_mask(logits, top_k, top_p)
+
+    def torch_program(self, logits, top_k=None, top_p=None):
+        """Find a single cutoff per row, including all ties at that cutoff."""
+        if top_k is None and top_p is None or logits.shape[1] == 0:
+            return logits.clone()
+        width = logits.shape[1]
+        out = logits
+        if top_k is not None:
+            values = logits.float().sort(1).values
+            rank = (width - top_k.long()).clamp_min(0)
+            cutoff = values.gather(1, rank[:, None])
+            out = logits.masked_fill(
+                (top_k[:, None] < width) & (logits.float() < cutoff), -torch.inf
+            )
+        if top_p is not None:
+            probs = out.float().softmax(-1)
+            sorted_probs = probs.sort(1, descending=True).values
+            before = sorted_probs.cumsum(-1) - sorted_probs
+            length = (before < top_p[:, None]).sum(1, keepdim=True)
+            cutoff = sorted_probs.gather(1, (length - 1).clamp_min(0))
+            remove = (probs < cutoff) & (top_p[:, None] < 1)
+            out = out.masked_fill(remove | (top_p[:, None] <= 0), -torch.inf)
+        return out
 
     def verification(self, *inputs):
         logits, top_k, top_p = inputs
+        if top_p is None:
+            return top_k_mask_verification(logits)
         return top_p_mask_verification(logits, top_p, k=top_k)
 
 

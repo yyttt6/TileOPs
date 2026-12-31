@@ -8,15 +8,13 @@ import tilelang.ascend.language as T
 import torch
 
 from tileops._kernels.ascend.sequence_modeling import _mhc_fused
-
 from tileops._kernels.kernel_base import Entry, Kernel
 from tileops._kernels.sequence_modeling.mhc.call_spec import MHCPreCall, MHCPreFwdInterface
 from tileops.backend._registry import register_kernel_type
 
 
 @functools.lru_cache(maxsize=32)
-def _projection(batch, width, mixes, dtype):
-    chunk = 64
+def _projection(batch, width, mixes, dtype, chunk=64):
     parts = (width + chunk - 1) // chunk
 
     @T.prim_func
@@ -167,9 +165,14 @@ class AscendMHCPreKernel(Kernel, MHCPreFwdInterface):
             cores = next(k for k in range(min(splits, 28), 0, -1) if splits % k == 0)
             self._fused_shapes = (splits, b, c)
             kernel = _mhc_fused.project_cube_fused.compile(
-                batch=b, hidden=c, cores=cores,
-                repeat=call.sinkhorn_repeat, eps=call.sinkhorn_eps, alpha_pre=call.alpha_pre,
-                alpha_post=call.alpha_post, alpha_res=call.alpha_res,
+                batch=b,
+                hidden=c,
+                cores=cores,
+                repeat=call.sinkhorn_repeat,
+                eps=call.sinkhorn_eps,
+                alpha_pre=call.alpha_pre,
+                alpha_post=call.alpha_post,
+                alpha_res=call.alpha_res,
             )
             self._fused = _mhc_fused.export_launcher(kernel, call.device)
             return

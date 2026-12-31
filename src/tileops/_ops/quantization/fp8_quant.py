@@ -1,4 +1,4 @@
-from typing import ClassVar, Mapping, Tuple
+from typing import ClassVar, Mapping
 
 import torch
 
@@ -8,22 +8,61 @@ from tileops._kernels.quantization.fp8_quant import (
     FP8QuantFwdInterface,
     FP8QuantKernel,
 )
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["FP8QuantPerTokenGroupFwdOp"]
 
 
+def _index_api(cls):
+    """Keep two outputs for the index API outside the checked three-slot boundary."""
+    dispatch = cls.__call__
+
+    def call(self, x, out_q=None):
+        outputs = dispatch(self, x, out_q)
+        return outputs if self.group_size else outputs[:2]
+
+    cls.__call__ = call
+    return cls
+
+
+@_index_api
 class FP8QuantPerTokenGroupFwdOp(Op):
-    """Quantize each row of an index tensor to ``float8_e4m3fn`` against its own maximum.
+    """Quantize each group of columns to FP8, or fake-quantize ``x`` in place.
 
-    ``scale`` is the row's absolute maximum, floored at ``1e-4``, over 448, to
-    within one float32 ulp. ``q`` is the row scaled by the reciprocal of that
-    scale, so for a finite row every element is within one ``float8_e4m3fn`` code of
-    ``clamp(x / scale, -448, 448)`` rather than equal to it.
+    vLLM's ``per_token_group_quant_fp8``. A group is ``group_size`` adjacent columns of the
+    last axis.
 
-    A row holding an infinity or a NaN has no defined result: whether the row maximum and
-    the clamp carry the non-finite value depends on the kernel serving the call.
+    Without ``use_ue8m0``, ``scale`` is the group's absolute maximum, floored at ``eps``, times
+    the float32 nearest ``1 / 448``, which is how torch on CUDA divides a tensor by 448.0, and
+    ``q`` is the group scaled by the reciprocal of that scale to within a few float32 ulps, so
+    for a finite group every element is within one ``float8_e4m3fn`` code of
+    ``clamp(x / scale, -448, 448)`` rather than equal to it. With ``out_q`` the codes are
+    written there and it is returned as ``q``.
+
+    A group holding an infinity or a NaN has no defined result: whether the group maximum and
+    the clamp carry the non-finite value depends on the kernel serving the call. Without
+    ``use_ue8m0``, neither has a group whose floored maximum is below ``448 / 3.4e38``, about
+    ``1.3e-36``, which only an ``eps`` below that bound admits (an all-zero group under
+    ``eps=0``, for one): the reciprocal of its scale overflows float32.
+
+    ``use_ue8m0=None`` gives float32 scales, as vLLM resolves None where DeepGEMM's UE8M0
+    scales are not in use; ``tma_aligned_scales`` takes effect only with
+    ``column_major_scales``, as in vLLM.
+
+    With ``use_ue8m0`` the scale is
+    $\\max(2^{\\lceil \\log_2(\\max(amax, eps) \\cdot r) \\rceil}, 2^{-126})$, ``r`` the
+    float32 nearest ``1 / 448``, and ``q`` is ``clamp(x / scale, -448, 448)`` rounded to
+    nearest even exactly: dividing by a power of two loses nothing. The floor, float32's
+    smallest normal power of two, is the scale ``act_quant`` gives a subnormal
+    ``max(amax, eps) * r``; it keeps every finite group defined, an all-zero group under
+    ``eps=0`` included. With ``eps=1e-4`` this is DeepSeek-V4-Flash ``inference/kernel.py``
+    ``act_quant`` with ``scale_fmt="ue8m0"``, bit for bit. ``scale_dtype`` ``float8_e8m0fnu``
+    stores these power-of-two scales.
+
+    With ``inplace``, ``x`` is overwritten with ``q * scale`` in its own dtype, where it lies
+    (a column slice of wider rows is written without a copy), and returned in the third slot,
+    ``q`` and ``scale`` being ``None``; otherwise the third slot is ``None``.
     """
 
     kernel_types: ClassVar[Mapping[str, type[Kernel]]] = {"fp8_quant_kernel": FP8QuantKernel}
@@ -31,28 +70,98 @@ class FP8QuantPerTokenGroupFwdOp(Op):
 
     def __init__(
         self,
+        group_size: int | None = None,
+        eps: float = 1e-10,
+        dtype: torch.dtype | None = None,
+        column_major_scales: bool = False,
+        tma_aligned_scales: bool = False,
+        use_ue8m0: bool | None = None,
+        scale_dtype: torch.dtype = torch.float32,
+        inplace: bool = False,
         *,
         target: Target = None,
     ):
-        """Build the op. Shapes and dtypes are taken from the first call.
+        """Build the op; shapes and the input dtype arrive with each call.
 
         Args:
+            group_size: Columns per group. Omit for the original 4D index API with two outputs.
+            eps: Floor of each group's absolute maximum.
+            dtype: The codes' dtype, ``torch.float8_e4m3fn``, or None for it.
+            column_major_scales: Lay the scales out column-major.
+            tma_aligned_scales: Pad the column-major scales to TMA alignment; read only with
+                ``column_major_scales``.
+            use_ue8m0: Round each scale up to a power of two; None for float32 scales.
+            scale_dtype: ``torch.float32``, or ``torch.float8_e8m0fnu`` with ``use_ue8m0``.
+            inplace: Overwrite ``x`` with its fake-quantized values instead of returning
+                ``q`` and ``scale``.
             target: Which set of kernels serves this op — a target name, ``BUILTIN``
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
+        self.group_size = group_size
+        self.eps = eps
+        self.dtype = dtype
+        self.column_major_scales = column_major_scales
+        self.tma_aligned_scales = tma_aligned_scales
+        self.use_ue8m0 = use_ue8m0
+        self.scale_dtype = scale_dtype
+        self.inplace = inplace
         super().__init__(target=target)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Quantize ``x`` row by row.
+    def forward(
+        self, x: torch.Tensor, out_q: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Quantize ``x`` group by group.
 
         Args:
-            x: $[B \\times S \\times G \\times D]$, ``float16``, ``bfloat16`` or
-                ``float32``.
+            x: $[*S \\times K]$, ``float16``, ``bfloat16`` or ``float32``; written in place
+                under ``inplace``, a strided view included.
+            out_q: $[*S \\times K]$ contiguous ``float8_e4m3fn`` buffer the codes are written
+                to, or None.
 
         Returns:
-            ``q`` $[B \\times S \\times G \\times D]$ in ``float8_e4m3fn`` and ``scale``
-            $[B \\times S \\times G]$ in ``float32``.
+            ``(q, scale, None)``: ``q`` $[*S \\times K]$ in ``float8_e4m3fn`` (``out_q`` where
+            given) and ``scale`` $[*S \\times K / group\\_size]$ in ``scale_dtype``; with
+            ``inplace``, ``(None, None, x)``.
         """
+        if self.group_size:
+            size = self.group_size
+            groups = x.numel() // size
+            kernel = self.kernel_for(
+                "fp8_quant",
+                lambda: FP8QuantCall(
+                    batch=groups,
+                    seq_len_kv=1,
+                    kv_group=1,
+                    index_dim=size,
+                    dtype=x.dtype,
+                    device=x.device,
+                    group_eps=self.eps,
+                    power_of_two=bool(self.use_ue8m0),
+                ),
+            )
+            scale, codes = kernel(x.contiguous().view(groups, 1, 1, size))
+            codes = codes.view_as(x)
+            scale = scale.view(*x.shape[:-1], x.shape[-1] // size)
+            if self.inplace:
+                dequant = codes.float().unflatten(-1, (-1, size)) * scale.unsqueeze(-1)
+                return None, None, x.copy_(dequant.flatten(-2))
+            if out_q is not None:
+                out_q.view(torch.uint8).copy_(codes.view(torch.uint8))
+                codes = out_q
+            if self.scale_dtype == torch.float8_e8m0fnu:
+                scale = scale.view(torch.uint8).view(*scale.shape, 4)
+                # Extract the biased exponent from a positive, normal power of two.
+                scale = (
+                    ((scale[..., 3].int() << 1) | (scale[..., 2].int() >> 7))
+                    .byte()
+                    .view(self.scale_dtype)
+                )
+            if self.column_major_scales:
+                rows = scale.size(-2)
+                padded = ((rows + 3) // 4) * 4 if self.tma_aligned_scales else rows
+                dest = scale.new_empty((*scale.shape[:-2], scale.shape[-1], padded))
+                scale = dest.transpose(-2, -1)[..., :rows, :].copy_(scale)
+            return codes, scale, None
         x = x.contiguous()
         batch, seq_len_kv, kv_group, index_dim = x.shape
         kernel = self.kernel_for(
@@ -67,4 +176,4 @@ class FP8QuantPerTokenGroupFwdOp(Op):
             ),
         )
         scale, q = kernel(x)
-        return q, scale
+        return q, scale, None
