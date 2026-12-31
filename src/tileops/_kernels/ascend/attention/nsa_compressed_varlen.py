@@ -250,6 +250,7 @@ def _make_nsa_compressed_varlen_kernel(
                     position = token_indices[token_row, 1]
                     token = offsets[request] + position
                     chunk_begin = chunk_offsets[request]
+                    chunk_end = chunk_offsets[request + 1]
                     closed = (position + 1) // block_size
 
                     if closed > 0:
@@ -265,56 +266,68 @@ def _make_nsa_compressed_varlen_kernel(
                             # Offset the consumers by one iteration: QK for tile
                             # i+1 can run while the AIVs normalize tile i for PV.
                             with T.Stage(0):
-                                # Both AIVs read contiguous rows. The tail is zeroed before
-                                # DMA so future summaries, including NaNs, are never read.
+                                # Both AIVs read contiguous rows. If the physical source has
+                                # another complete tile, load it even when the causal prefix is
+                                # partial. Softmax masks those future rows, and the full DMA
+                                # keeps the pipelined shared buffers eligible for double-buffering.
                                 load_start = T.cast(
                                     chunk_begin + start + sid * (key_tile // 2), "int32"
                                 )
                                 local_valid = T.max(
                                     0, T.min(key_tile // 2, valid - sid * (key_tile // 2))
                                 )
-                                if local_valid < key_tile // 2:
-                                    with T.SimdVF():
-                                        zero_bits = T.simd.vdup(T.uint32(0), "uint32")
-                                        zero = T.reinterpret(zero_bits, dtype + "x128")
-                                        key_mask = T.simd.pset(
-                                            16, "PAT_ALL" if dim_k == 128 else "PAT_VL64"
-                                        )
-                                        value_mask = T.simd.pset(
-                                            16, "PAT_ALL" if dim_v == 128 else "PAT_VL64"
-                                        )
-                                        for row in T.serial(local_valid, key_tile // 2):
-                                            T.simd.vsts(
-                                                keys[row, 0],
-                                                zero,
-                                                key_mask,
-                                                dist="NORM_B16",
-                                                extent=dim_k,
-                                            )
-                                            T.simd.vsts(
-                                                values[row, 0],
-                                                zero,
-                                                value_mask,
-                                                dist="NORM_B16",
-                                                extent=dim_v,
-                                            )
-                                if local_valid > 0:
+                                if chunk_begin + start + key_tile <= chunk_end:
                                     T.copy(
-                                        k_cmp[
-                                            load_start : load_start + local_valid,
-                                            kv_head,
-                                            :,
-                                        ],
-                                        keys[:local_valid, :],
+                                        k_cmp[load_start : load_start + key_tile // 2, kv_head, :],
+                                        keys,
                                     )
                                     T.copy(
-                                        v_cmp[
-                                            load_start : load_start + local_valid,
-                                            kv_head,
-                                            :,
-                                        ],
-                                        values[:local_valid, :],
+                                        v_cmp[load_start : load_start + key_tile // 2, kv_head, :],
+                                        values,
                                     )
+                                else:
+                                    if local_valid < key_tile // 2:
+                                        with T.SimdVF():
+                                            zero_bits = T.simd.vdup(T.uint32(0), "uint32")
+                                            zero = T.reinterpret(zero_bits, dtype + "x128")
+                                            key_mask = T.simd.pset(
+                                                16, "PAT_ALL" if dim_k == 128 else "PAT_VL64"
+                                            )
+                                            value_mask = T.simd.pset(
+                                                16, "PAT_ALL" if dim_v == 128 else "PAT_VL64"
+                                            )
+                                            for row in T.serial(local_valid, key_tile // 2):
+                                                T.simd.vsts(
+                                                    keys[row, 0],
+                                                    zero,
+                                                    key_mask,
+                                                    dist="NORM_B16",
+                                                    extent=dim_k,
+                                                )
+                                                T.simd.vsts(
+                                                    values[row, 0],
+                                                    zero,
+                                                    value_mask,
+                                                    dist="NORM_B16",
+                                                    extent=dim_v,
+                                                )
+                                    if local_valid > 0:
+                                        T.copy(
+                                            k_cmp[
+                                                load_start : load_start + local_valid,
+                                                kv_head,
+                                                :,
+                                            ],
+                                            keys[:local_valid, :],
+                                        )
+                                        T.copy(
+                                            v_cmp[
+                                                load_start : load_start + local_valid,
+                                                kv_head,
+                                                :,
+                                            ],
+                                            values[:local_valid, :],
+                                        )
                                 T.dual_copy(keys, k_l1)
                                 T.dual_copy(values, v_l1)
                                 T.copy(k_l1, k_l0)
