@@ -57,6 +57,11 @@ def _valid_rows(layout, metadata, groups, capacity):
 
 def product(op: str, params: dict, *, metadata=None) -> Product:
     """Use benchmark Case.params and, for MoE only, layout_metadata.tolist()."""
+    if op in ("GEMMW8A16FwdOp", "MoEGroupedGEMMSwiGLUQuantFwdOp"):
+        # Packed experts have no alignment holes. The weight width counts both
+        # projections even though SwiGLU returns only half as many channels.
+        (rows, k), dtype = params["x"]
+        return Product(2 * rows * k * params["weight"][0][-1], dtype)
     shape, dtype = params["a"] if "a" in params else params["activation"]
     if op.startswith("MoEGroupedGEMM"):
         groups, n, _ = params["b"][0]

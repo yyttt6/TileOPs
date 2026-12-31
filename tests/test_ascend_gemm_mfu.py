@@ -2,6 +2,8 @@
 
 import pytest
 
+pytestmark = pytest.mark.smoke
+
 
 def test_dense_and_batched_rates():
     from benchmarks.ascend.gemm_mfu import product
@@ -79,3 +81,18 @@ def test_estimate_is_separate_from_the_pass_threshold():
     assert engineering_target(prefill, logical_bytes=6 * 4096**2, **board, **model) == 0.90
     with pytest.raises(ValueError):
         engineering_target(decode, logical_bytes=traffic, bandwidth_tb_s=0, fixed_us=0, **board)
+
+
+@pytest.mark.parametrize(
+    ("op", "dtype", "weight"),
+    [
+        ("GEMMW8A16FwdOp", "bfloat16", (256, 512)),
+        ("MoEGroupedGEMMSwiGLUQuantFwdOp", "int8", (4, 256, 512)),
+    ],
+)
+def test_weight_only_and_packed_int8_work(op, dtype, weight):
+    from benchmarks.ascend.gemm_mfu import product
+
+    work = product(op, {"x": ((65, 256), dtype), "weight": (weight, "int8")})
+    assert work.operations == 2 * 65 * 256 * 512
+    assert work.activation_dtype == dtype

@@ -2,7 +2,9 @@
 
 The fixpipe can apply a scalar dequantization factor as the accumulator drains.
 Aligned prefill calls also support row and column scales via a mixed Cube/Vector
-kernel. The general path applies scales and optional bias in a second launch.
+kernel. The portable NT schedule handles partial tiles and other core counts
+in one mixed launch. The two-launch fallback serves aligned shapes on the
+original 32- and 36-core schedules.
 """
 
 import functools
@@ -15,6 +17,7 @@ from tilelang.carver.arch.driver import get_num_cube_cores
 
 import tileops.backend
 from tileops._csrc import csrc_include
+from tileops._kernels.ascend.gemm._int8_nt import make_quantized, nt_compilation
 from tileops._kernels.ascend.gemm.scaled import scaled_program
 from tileops._kernels.gemm.call_spec import GEMMINT8W8A8Call, GEMMINT8W8A8FwdInterface
 from tileops._kernels.kernel_base import Compilation, Kernel
@@ -675,6 +678,11 @@ def _make_scale(m: int, n: int, out_dtype: str, has_bias: bool, per_token: bool,
     )
 
 
+def _requires_partial_tiles(n: int, k: int) -> bool:
+    """The original schedules assume complete K panels and N tiles."""
+    return k % 128 != 0 or n % 128 != 0 and n % 224 != 0
+
+
 class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
     """INT8 NT matmul on the Ascend 950 matrix unit, dequantized by row and column scales.
 
@@ -708,6 +716,20 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         out_dtype = params.get("out_dtype", "bfloat16")
         if out_dtype not in ("bfloat16", "float16") or min(m, n, k) <= 0:
             return ()
+        if _requires_partial_tiles(n, k):
+            return tuple(
+                nt_compilation(
+                    m,
+                    n,
+                    k,
+                    out_dtype,
+                    per_token,
+                    per_channel,
+                    out_dtype if has_bias else None,
+                    cores,
+                )[0]
+                for cores in (28, 32, 36)
+            )
         if _use_fixpipe(
             m, n, k, out_dtype, per_token=per_token, per_channel=per_channel, has_bias=has_bias
         ):
@@ -754,9 +776,21 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         if "Ascend950" not in name:
             raise RuntimeError(f"These INT8 schedules require Ascend 950, got {name}")
         cubes = get_num_cube_cores(device_id=device_index or 0)
-        if cubes < 32:
-            raise RuntimeError("These INT8 schedules require at least 32 Cube cores")
         out_dtype = "bfloat16" if call.out_dtype == torch.bfloat16 else "float16"
+        self._nt = None
+        if cubes not in (32, 36) or _requires_partial_tiles(call.n, call.k):
+            props = torch.npu.get_device_properties(device_index)
+            self._nt = make_quantized(
+                call.m,
+                call.n,
+                call.k,
+                out_dtype,
+                call.per_token,
+                call.per_channel,
+                out_dtype if call.has_bias else None,
+                min(cubes, props.vector_core_num // 2),
+            )
+            return
         # One launch when a single scalar per operand carries both scales and no bias
         # rides along: the fixpipe can fold that scalar pair, and nothing else.
         self._fused = _use_fixpipe(
@@ -826,6 +860,8 @@ class AscendGEMMINT8Kernel(Kernel, GEMMINT8W8A8FwdInterface):
         scale_b: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self._nt is not None:
+            return self._nt(a, b, scale_a, scale_b, bias)
         if self._mixed_scaled and bias is not None:
             return self._gemm(a, b, scale_a, scale_b, bias)
         if self._fused or self._mixed_scaled:

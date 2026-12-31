@@ -24,6 +24,8 @@ _EVIDENCE_MODULES = (
     "tests.ops.test_concat",
     "tests.ops.test_ngram_hash",
     "tests.ops.test_kda_ascend",
+    "tests.ops.test_gemm_w8a16",
+    "tests.ops.test_moe_grouped_swiglu_quant",
     "tests.ops.test_convolution",
     "tests.ops.test_elementwise_compile",
     "tests.ops.test_fused_qk_norm_rope",

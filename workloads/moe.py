@@ -1150,3 +1150,54 @@ class MoEGroupedGEMMMXFP4Workload(MoEGroupedGEMMFP8Workload):
         return ref_moe_grouped_gemm_mxfp4(
             a, a_scale, b, b_scale, layout_metadata, self.call.params["layout"]
         )
+
+
+def ref_grouped_swiglu_quant(x, weight, weight_scale, x_scale, group_ends):
+    """Evaluate experts one at a time and quantize the gated rows independently."""
+    projections = []
+    start = 0
+    for expert, stop in enumerate(group_ends.tolist()):
+        if stop > start:
+            projected = x[start:stop].float() @ weight[expert].float()
+            projections.append(projected * x_scale[start:stop, None] * weight_scale[expert])
+        start = stop
+    gate, up = torch.cat(projections).chunk(2, dim=1)
+    activated = torch.nn.functional.silu(gate) * up
+    scales = activated.abs().amax(dim=1) / 127
+    denom = scales.clamp_min(torch.finfo(torch.float32).tiny)
+    codes = (activated / denom[:, None]).round().clamp(-127, 127).to(torch.int8)
+    return codes, scales
+
+
+class MoEGroupedGEMMSwiGLUQuantWorkload(CallWorkload):
+    """Packed INT8 experts, with evenly distributed remainder tokens."""
+
+    def gen_inputs(self):
+        tensors = self.call.materialize("cpu")
+        rng = self.rng()
+        m = tensors["x"].shape[0]
+        e = tensors["weight"].shape[0]
+        # Keep the reference dot products exact in FP32 even on the longest reductions.
+        for name in ("x", "weight"):
+            tensors[name].random_(-16, 16, generator=rng)
+        for name in ("weight_scale", "x_scale"):
+            tensors[name].uniform_(0.001, 0.01, generator=rng)
+        tensors["group_ends"] = (torch.arange(1, e + 1) * m // e).int()
+        return tuple(tensors[name].to(self.device) for name in self.call.signature.inputs)
+
+    def ref_program(self, x, weight, weight_scale, x_scale, group_ends):
+        return ref_grouped_swiglu_quant(x, weight, weight_scale, x_scale, group_ends)
+
+    def verification(self, *inputs):
+        from workloads.numerics import Custom
+
+        def validate(got, expected):
+            # FP32 SiLU and division can move a half-integer across a rounding boundary.
+            codes, scale = got
+            ref_codes, ref_scale = expected
+            torch.testing.assert_close(scale, ref_scale, rtol=2e-5, atol=1e-9)
+            torch.testing.assert_close(codes, ref_codes, rtol=0, atol=1)
+            # A systematic one-bin shift is not a rounding-boundary discrepancy.
+            assert (codes != ref_codes).sum().item() <= max(1, codes.numel() // 1000)
+
+        return Custom(validate, "one quantization bin at rounding boundaries and FP32 row scales")

@@ -6,7 +6,7 @@ from typing import Any
 import torch
 
 from workloads.device import run_device
-from workloads.workload_base import WorkloadBase
+from workloads.workload_base import CallWorkload, WorkloadBase
 
 W4A16_GROUP_SIZE = 128
 
@@ -270,6 +270,44 @@ class GEMMINT8W8A8Workload(WorkloadBase):
         return Exact(atol=1e-5, rtol=rtol, controls=(zeroed_input(0, "left-operand-zeroed"),))
 
 
+class GEMMW8A16Workload(CallWorkload):
+    """Per-channel weight dequantization followed by an NN matrix product."""
+
+    def gen_inputs(self):
+        shape = self.call.indices
+        m, k, n = shape["M"], shape["K"], shape["N"]
+        dtype = getattr(torch, shape["T"])
+        x = torch.randn(m, k, device=self.device, dtype=dtype)
+        weight = torch.randint(-128, 128, (k, n), device=self.device, dtype=torch.int8)
+        scale = torch.empty(n, dtype=dtype, device=self.device).uniform_(0.001, 0.01)
+        offset = torch.randn_like(scale) if self.call.present("offset") else None
+        bias = None
+        if self.call.present("bias"):
+            bias = torch.randn(n, device=self.device, dtype=getattr(torch, shape["B"]))
+        return x, weight, scale, offset, bias
+
+    def ref_program(self, x, weight, scale, offset=None, bias=None):
+        # Both dequantization steps round to the activation dtype. The bias is
+        # applied to the FP32 accumulator before the final rounding.
+        w = weight.to(x.dtype)
+        if offset is not None:
+            w = w + offset
+        acc = x.float() @ (w * scale).float()
+        if bias is not None:
+            acc = acc + bias.float()
+        return acc.to(x.dtype)
+
+    def verification(self, *inputs):
+        from workloads.numerics import Exact, zeroed_input
+
+        # The order of FP32 additions can differ in the split-K reduction.
+        return Exact(
+            atol=1e-3,
+            rtol=torch.finfo(inputs[0].dtype).eps,
+            controls=(zeroed_input(0, "left-operand-zeroed"),),
+        )
+
+
 def quantize_weight_int4(
     weight: torch.Tensor,
     group_size: int = W4A16_GROUP_SIZE,
@@ -454,9 +492,7 @@ class GEMMW4A16Workload(WorkloadBase):
         weight_scale: torch.Tensor,
         weight_zero: torch.Tensor,
     ) -> torch.Tensor:
-        weight = dequantize_row_major_w4a16_weight(
-            packed_weight, weight_scale, weight_zero
-        )
+        weight = dequantize_row_major_w4a16_weight(packed_weight, weight_scale, weight_zero)
         return torch.matmul(activation.float(), weight.T).to(activation.dtype)
 
     def verification(self, *inputs):

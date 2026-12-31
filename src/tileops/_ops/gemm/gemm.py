@@ -36,6 +36,7 @@ from tileops._kernels.gemm import (
     W4A16RepackFwdInterface,
     W4A16RepackKernel,
 )
+from tileops._kernels.gemm.call_spec import GEMMW8A16Call, GEMMW8A16FwdInterface
 from tileops._kernels.gemm.w4a8_repack import W4A8_LAYOUT
 from tileops._kernels.gemm.w4a16 import W4A16_LAYOUT
 from tileops._kernels.kernel_base import Kernel, KernelInterface
@@ -43,7 +44,14 @@ from tileops._ops.op_base import Op
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
-__all__ = ["GEMMFP8FwdOp", "GEMMFwdOp", "GEMMINT8W8A8FwdOp", "GEMMW4A8FwdOp", "GEMMW4A16FwdOp"]
+__all__ = [
+    "GEMMFP8FwdOp",
+    "GEMMFwdOp",
+    "GEMMINT8W8A8FwdOp",
+    "GEMMW4A8FwdOp",
+    "GEMMW4A16FwdOp",
+    "GEMMW8A16FwdOp",
+]
 
 
 class GEMMFwdOp(Op):
@@ -306,6 +314,63 @@ class GEMMINT8W8A8FwdOp(Op):
 
     def roof_key(self) -> str:
         return tensor_core_roof(torch.int8)
+
+
+class GEMMW8A16FwdOp(Op):
+    """W8A16 NN GEMM with one scale and optional additive offset per output channel.
+
+    Both the offset addition and scale multiplication round to the activation
+    dtype. The contraction and optional bias addition accumulate in FP32.
+    """
+
+    interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {
+        "gemm_w8a16": GEMMW8A16FwdInterface
+    }
+
+    def __init__(self, *, target: Target = None) -> None:
+        """Construct a weight-only matrix product.
+
+        Args:
+            target: Backend name or None to select from the activation device.
+        """
+        super().__init__(target=target)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        offset: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Multiply by dequantized weights and add the optional bias.
+
+        Args:
+            x: FP16 or BF16 activations [M, K].
+            weight: Contiguous INT8 weights [K, N].
+            scale: Multipliers [N] in the activation dtype.
+            offset: Additive corrections [N] in the activation dtype.
+            bias: FP16 or FP32 output bias [N].
+
+        Returns:
+            A fresh [M, N] tensor in the activation dtype.
+        """
+        kernel = self.kernel_for(
+            "gemm_w8a16",
+            lambda: GEMMW8A16Call(
+                m=x.shape[0],
+                k=x.shape[1],
+                n=weight.shape[1],
+                dtype=x.dtype,
+                has_offset=offset is not None,
+                bias_dtype=None if bias is None else bias.dtype,
+                device=x.device,
+            ),
+        )
+        return kernel(x, weight, scale, offset, bias)
+
+    def roof_key(self) -> str:
+        return tensor_core_roof(self.last_call.tensors["x"][1])
 
 
 class GEMMW4A16FwdOp(Op):

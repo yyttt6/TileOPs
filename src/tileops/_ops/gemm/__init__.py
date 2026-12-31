@@ -5,6 +5,7 @@ from tileops._ops.gemm.gemm import (
     GEMMINT8W8A8FwdOp,
     GEMMW4A8FwdOp,
     GEMMW4A16FwdOp,
+    GEMMW8A16FwdOp,
 )
 from tileops._ops.gemm.grouped_gemm import GroupedGEMMFwdOp
 
@@ -16,5 +17,6 @@ __all__: list[str] = [
     "GEMMINT8W8A8FwdOp",
     "GEMMW4A8FwdOp",
     "GEMMW4A16FwdOp",
+    "GEMMW8A16FwdOp",
     "GroupedGEMMFwdOp",
 ]
