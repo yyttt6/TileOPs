@@ -15,18 +15,18 @@ def _geometry(k):
     return 128, 128 if k % 128 == 0 else 64
 
 
-def _project(x, weight):
+def _project(x, weight, geometry=None):
     b, m, k = x.shape
     n = weight.shape[1]
-    bn, bk = _geometry(k)
+    bn, bk = geometry or _geometry(k)
     pad = (-k) % bk
     if pad:
         x, weight = F.pad(x, (0, pad)), F.pad(weight, (0, pad))
     return _contract(b, m, n, k + pad, 16, bn, bk)(x.contiguous(), weight.contiguous())
 
 
-def _linear(x, weight):
-    return _project(x[None], weight[None])[0].bfloat16()
+def _linear(x, weight, geometry=None):
+    return _project(x[None], weight[None], geometry)[0].bfloat16()
 
 
 def _inject_gated(branch, residual, logits):
@@ -36,7 +36,8 @@ def _inject_gated(branch, residual, logits):
     if s == 4 and d % 256 == 0:
         kernel = _four_stream(b, d, min(d, 1024) if d % 1024 == 0 else 256, True)
     else:
-        kernel = _inject(b, s, d, min(d, 256))
+        width = 128 if (b, s, d) == (1, 8, 3072) else min(d, 256)
+        kernel = _inject(b, s, d, width)
     return kernel(residual.view(b, s, d), branch.contiguous(), weights).view_as(residual)
 
 
@@ -67,15 +68,22 @@ def moe_residual_merge(call, shared, routed, shared_logit, logits, residual):
 
 def indexed_moe_residual(call, x, gate_up, down, weights, ids, shared_logit, logits, residual):
     b, k = ids.shape
+    # Use the wider output tile for both routed and shared projections
+    # on the measured eight-route decode.
+    geometry = (
+        (256, 128)
+        if (b, k, x.size(1), down.size(-1), gate_up.size(0)) == (1, 8, 2048, 512, 9)
+        else None
+    )
     routes = ids.flatten().long()
     gu = gate_up.index_select(0, routes)
     expanded = x.repeat_interleave(k, dim=0).unsqueeze(1)
-    gate, up = _project(expanded, gu).chunk(2, -1)
+    gate, up = _project(expanded, gu, geometry).chunk(2, -1)
     mid = (F.silu(gate) * up).bfloat16()
-    projected = _project(mid, down.index_select(0, routes)).view(b, k, -1).bfloat16()
+    projected = _project(mid, down.index_select(0, routes), geometry).view(b, k, -1).bfloat16()
     routed = (weights.unsqueeze(-1) * projected.float()).sum(1).bfloat16()
-    gate, up = _linear(x, gate_up[-1]).chunk(2, -1)
-    shared = _linear((F.silu(gate.float()) * up.float()).bfloat16(), down[-1])
+    gate, up = _linear(x, gate_up[-1], geometry).chunk(2, -1)
+    shared = _linear((F.silu(gate.float()) * up.float()).bfloat16(), down[-1], geometry)
     return moe_residual_merge(call, shared, routed, shared_logit, logits, residual)
 
 

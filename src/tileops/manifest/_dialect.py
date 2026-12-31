@@ -30,6 +30,7 @@ TYPED_OPS = frozenset(
         "FP8QuantPerTokenGroupFwdOp",
         "TopKTopPMaskFwdOp",
         "FusedTopKFwdOp",
+        "Mamba2FwdOp",
         "ClampFwdOp",
         "ConcatFwdOp",
         "LerpFwdOp",

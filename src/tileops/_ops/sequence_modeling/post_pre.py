@@ -38,6 +38,7 @@ class HyperConnectionPostPreFwdOp(Op):
     """
 
     launch_parameters: ClassVar[tuple[str, ...]] = ("pdl",)
+    injected_parameters: ClassVar[tuple[str, ...]] = launch_parameters
     kernel_types: ClassVar[Mapping[str, type[Kernel]]] = {
         "hyper_connection_post_pre": HyperConnectionPostPreKernel
     }

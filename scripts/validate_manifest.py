@@ -52,6 +52,7 @@ _ENTRY_KEYS = {
     "family": str,
     "status": str,
     "signature": dict,
+    "overload": dict,
     "workloads": list,
     "roofline": dict,
     "ref_api": str,
@@ -246,6 +247,23 @@ def _schema_errors(op_name: str, entry: dict, all_op_names) -> list[str]:
             f"[schema] {op_name}: {e}"
             for e in _manifest_modules(op_name)[0].signature_schema_errors(entry["signature"])
         ]
+    if "overload" in entry:
+        overload = entry["overload"]
+        if (
+            not isinstance(overload, dict)
+            or set(overload) != {"on", "signature", "roofline"}
+            or not isinstance(overload.get("on"), str)
+            or not isinstance(overload.get("signature"), dict)
+            or not isinstance(overload.get("roofline"), dict)
+        ):
+            errors.append(f"[schema] {op_name}: malformed overload")
+        else:
+            from tileops.manifest.typed._plan import signature_schema_errors
+
+            errors.extend(
+                f"[schema] {op_name} overload: {e}"
+                for e in signature_schema_errors(overload["signature"])
+            )
     if isinstance(entry.get("composition"), dict):
         errors += _composition_errors(op_name, entry["composition"], all_op_names)
     ref = entry.get("ref_api")
@@ -322,7 +340,7 @@ def _normal_default(value):
     return str(value).removeprefix("torch.") if type(value).__module__ == "torch" else value
 
 
-def _parity_errors(op_name: str, entry: dict) -> list[str]:
+def _parity_errors(op_name: str, entry: dict, *, cls=None, compatible_with=None) -> list[str]:
     """`__init__`, `forward` and the class's sub-op and kernel declarations against the entry
     (docs/design/manifest.md § Signature, § Composition).
 
@@ -341,7 +359,8 @@ def _parity_errors(op_name: str, entry: dict) -> list[str]:
     if not isinstance(entry.get("family"), str):
         return []  # reported as a missing or mistyped field
     try:
-        cls = op_class(op_name, entry)
+        if cls is None:
+            cls = op_class(op_name, entry)
     except (ImportError, AttributeError) as exc:
         return [f"{where}: cannot import tileops.{entry['family']}.{op_name}: {exc}"]
     sig = entry["signature"]
@@ -350,6 +369,11 @@ def _parity_errors(op_name: str, entry: dict) -> list[str]:
     keyword = inspect.Parameter.KEYWORD_ONLY
     init = list(inspect.signature(cls.__init__).parameters.values())[1:]
     params = list(sig.get("params") or {})
+    if compatible_with is not None:
+        # New optional constructor parameters may coexist with a legacy call.
+        # Check their declarations on the extended signature separately.
+        extra = set(compatible_with.get("params", {})) - set(params)
+        init = [p for p in init if p.name not in extra or p.default is empty]
     for i, name in enumerate(params):
         decl = sig["params"][name]
         if "shape" in decl and decl.get("optional", False) is not False:
@@ -488,6 +512,41 @@ def validate_manifest(
             continue
         if "schema" in levels:
             all_errors.extend(_schema_errors(op_name, entry, ops))
+        if "overload" in entry:
+            from tileops.manifest._dialect import split_overload
+            from tileops.manifest.typed import _plan as typed_plan
+            from tileops.manifest.typed import _signature as typed_signature
+
+            if any(f"[schema] {op_name}: malformed overload" == e for e in all_errors):
+                continue
+            _, original, extra = split_overload(entry)
+            if not original["workloads"] or not extra["workloads"]:
+                all_errors.append(f"[schema] {op_name}: both signatures require workloads")
+                continue
+            try:
+                extension = typed_signature.parse_signature(op_name, extra, adts)
+            except ValueError as e:
+                all_errors.append(f"[signature] {op_name} overload: {e}")
+                continue
+            if "schema" in levels:
+                all_errors.extend(
+                    f"[schema] {op_name} overload: {e}"
+                    for e in typed_plan.roofline_plan(
+                        extension, extra["roofline"], resolve=entry.get("status") == "implemented"
+                    )[0]
+                )
+            if "signature" in levels:
+                all_errors.extend(
+                    f"[signature] {op_name} overload: {e}"
+                    for e in typed_plan.effect_errors(extension)
+                )
+                if entry.get("status") == "implemented":
+                    impl = None
+                    if entry["family"] == "rope":
+                        impl = getattr(
+                            importlib.import_module("tileops._ops.positioned_rope"), op_name
+                        )
+                    all_errors.extend(_parity_errors(op_name, extra, cls=impl))
         plan_module, signature_module, workload_module = _manifest_modules(op_name)
         signature_errors, signature_warnings = plan_module.check_entry(op_name, entry, adts)
         sig = None if signature_errors else signature_module.parse_signature(op_name, entry, adts)
@@ -511,7 +570,13 @@ def validate_manifest(
                     f"[signature] {op_name}: {e}" for e in plan_module.effect_errors(sig)
                 )
                 if implemented:
-                    all_errors.extend(_parity_errors(op_name, entry))
+                    all_errors.extend(
+                        _parity_errors(
+                            op_name,
+                            entry,
+                            compatible_with=entry.get("overload", {}).get("signature"),
+                        )
+                    )
 
     if "bench" in levels and check_op is None:
         all_errors.extend(_check_bench_files(repo_root))

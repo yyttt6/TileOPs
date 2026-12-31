@@ -75,11 +75,11 @@ def _prefill_gather(dim, width, dtype, bias, initial, silu):
 
 
 @functools.lru_cache(maxsize=64)
-def _prefill(dim, width, dtype, bias, initial, silu):
+def _prefill(dim, width, dtype, bias, initial, silu, token_tile=32):
     total, batch = T.dynamic("total"), T.dynamic("batch")
     # Reuse each input halo and weight tile in UB instead of issuing scalar GM
     # reads for every tap of every output. Thirty-two tokens amortize DMA and VF setup.
-    tokens, channels = 32, 256
+    tokens, channels = token_tile, 256
     channel_tiles = (dim + channels - 1) // channels
     blocks = 64
 
@@ -201,7 +201,7 @@ def _finish_state(dim, width, dtype, initial):
 
 
 @functools.lru_cache(maxsize=64)
-def _update(dim, width, dtype, bias, silu):
+def _update(dim, width, dtype, bias, silu, lanes=256):
     batch = T.dynamic("batch")
 
     @T.prim_func
@@ -212,10 +212,10 @@ def _update(dim, width, dtype, bias, silu):
         Bias: T.Tensor((dim,), dtype),
         Y: T.Tensor((batch, dim), dtype),
     ):
-        with T.Kernel(64) as bx, T.SimtVF(threads=256):
-            for step in T.serial(T.ceildiv(batch * dim, 64 * 256)):
-                for j in T.Parallel(256, coalesced_width=T.int32(1)):
-                    i = (step * 64 + bx) * 256 + j
+        with T.Kernel(64) as bx, T.SimtVF(threads=lanes):
+            for step in T.serial(T.ceildiv(batch * dim, 64 * lanes)):
+                for j in T.Parallel(lanes, coalesced_width=T.int32(1)):
+                    i = (step * 64 + bx) * lanes + j
                     if i < batch * dim:
                         b, d = i // dim, i % dim
                         history = T.alloc_local((width,), dtype)

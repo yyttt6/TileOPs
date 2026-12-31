@@ -205,6 +205,7 @@ def test_mamba2_fwd_bench(case):
                 op.chunk_size,
                 dt_bias=dt_bias,
                 dt_softplus=op.dt_softplus,
+                dt_limit=op.dt_limit,
                 initial_states=initial_states,
                 return_final_states=True,
             )

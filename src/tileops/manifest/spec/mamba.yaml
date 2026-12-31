@@ -216,14 +216,15 @@ Mamba2FwdOp:
     params:
       chunk_size: {type: int, default: 256}
       dt_softplus: {type: bool, default: true}
+      dt_limit: {type: "tuple[float, float]", default: [0.0, .inf]}
     inputs:
       x: {dtype: T, shape: "[Bsz, S, H, P]"}
       dt: {dtype: float32, shape: "[Bsz, S, H]"}
       A: {dtype: float32, shape: "[H]"}
       B: {dtype: T, shape: "[Bsz, S, G, N]"}
       C: {dtype: T, shape: "[Bsz, S, G, N]"}
-      dt_bias: {dtype: float32, shape: "[H]", optional: true}
-      initial_states: {dtype: float32, shape: "[Bsz, H, P, N]", optional: true}
+      dt_bias: {dtype: float32, shape: "[H]", type: "Tensor | None", default: null}
+      initial_states: {dtype: float32, shape: "[Bsz, H, P, N]", type: "Tensor | None", default: null}
     outputs:
       y: {dtype: float32, shape: "[Bsz, S, H, P]"}
       final_states: {dtype: float32, shape: "[Bsz, H, P, N]"}

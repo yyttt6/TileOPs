@@ -12,9 +12,9 @@ from tileops.backend._registry import register_kernel_type
 
 
 @lru_cache(maxsize=128)
-def _rotate(tokens, heads, dim, half, positions, dtype, cos_type, sin_type, interleaved):
+def _rotate(tokens, heads, dim, half, positions, dtype, cos_type, sin_type, interleaved, tile=1024):
     total = tokens * heads * dim
-    block = min(1024, total)
+    block = min(tile, total)
     tiles = (total + block - 1) // block
     blocks = min(64, tiles)
 
@@ -138,7 +138,7 @@ class AscendRoPECosSinKernel(Kernel, RoPECosSinFwdInterface):
         tokens = x.numel() // (heads * dim)
         staged = (
             tokens >= 512
-            and 4 <= heads
+            and heads >= 4
             and dim <= 1024
             and not (self.call.inplace and not x.is_contiguous())
         )

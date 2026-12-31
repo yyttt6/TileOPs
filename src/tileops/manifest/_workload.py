@@ -789,7 +789,16 @@ def check_workloads(name: str, entry: dict, adts: dict) -> list[str]:
         from tileops.manifest.typed._workload import check_workloads as typed_check
 
         _, original, extra = split_overload(entry)
-        return check_workloads(name, original, adts) + typed_check(name, extra, adts)
+        errors = check_workloads(name, original, adts)
+        if errors:
+            return errors
+        plan = entry_plan(name, original, adts, resolve=False)
+        calls = (
+            instantiate(plan, row, dtype, metadata=False)
+            for row in original["workloads"]
+            for dtype in row.get("dtype_cases", [{}])
+        )
+        return typed_check(name, extra, adts, legacy_calls=calls)
     if name in TYPED_OPS:
         from tileops.manifest.typed._workload import check_workloads as typed_check
 

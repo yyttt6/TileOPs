@@ -8,6 +8,7 @@ the shape/dtype contracts. An inventory result does not certify device support.
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from tileops.manifest import entry_plan, instantiate, load_adts, load_manifest
@@ -21,13 +22,26 @@ def _tensor(spec):
     if values is not None:
         encoded = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
         digest = hashlib.sha256(encoded).hexdigest()
-    return [list(spec.shape), spec.dtype, spec.cpu, digest]
+    return [list(spec.shape), spec.dtype, getattr(spec, "cpu", False), digest]
 
 
 def _literal(value):
     if hasattr(value, "kind") and hasattr(value, "fields"):
         return {value.kind: value.fields}
     raise TypeError(f"Unknown manifest literal: {type(value)}")
+
+
+def _json_value(value):
+    """Normalize non-finite scalar arguments such as the unbounded norm order."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _json_value(v) for k, v in value.items()}
+    if hasattr(value, "kind") and hasattr(value, "fields"):
+        return _json_value(_literal(value))
+    return value
 
 
 def inventory():
@@ -48,7 +62,7 @@ def inventory():
                     "scalars": getattr(call, "scalars", {}),
                 }
         result[name] = cases
-    return result
+    return _json_value(result)
 
 
 def differences(current, required):
@@ -63,12 +77,14 @@ def differences(current, required):
             for field in ("tensors", "params", "scalars"):
                 left, right = before[field], after[field]
                 for key in sorted(set(left) | set(right)):
-                    if left.get(key) != right.get(key):
+                    if key not in left or key not in right or left[key] != right[key]:
                         yield {
                             "op": name,
                             "case_id": case_id,
                             "field": field,
                             "key": key,
+                            "in_required": key in left,
+                            "in_current": key in right,
                             "required": left.get(key),
                             "current": right.get(key),
                         }
@@ -88,7 +104,7 @@ def main():
     for name, path in (("original", args.original), ("upstream", args.upstream)):
         if not path:
             continue
-        changes = list(differences(current, json.loads(path.read_text())))
+        changes = list(differences(current, _json_value(json.loads(path.read_text()))))
         args.output.with_suffix(f".{name}.json").write_text(json.dumps(changes, indent=2) + "\n")
         print(f"{name}: {len(changes)} differences")
         failed |= any("missing" in change or change["field"] == "tensors" for change in changes)

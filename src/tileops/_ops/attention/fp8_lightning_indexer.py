@@ -48,17 +48,21 @@ class FP8LightningIndexerFwdOp(Op):
     def __init__(
         self,
         clean_logits: bool = True,
+        assume_nonnegative_scale: bool = False,
         *,
         target: Target = None,
     ) -> None:
         """Build the op. Shapes and dtype are taken from each call.
 
         Args:
+            assume_nonnegative_scale: Allow skipping scale sign checks on external keys.
+                Ascend applies the signed scale before ReLU in either mode.
             clean_logits: Manifest ``params.clean_logits``, ``bool``, default ``True``.
             target: Which set of kernels serves this op — a target name, ``BUILTIN``
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
         self.clean_logits = clean_logits
+        self.assume_nonnegative_scale = assume_nonnegative_scale
 
         super().__init__(target=target)
 
