@@ -38,6 +38,10 @@ def paged_programs(call, cores):
     blocks = min(cores, tasks)
     chunks = dim // 64
     stride = dim + 8
+    # For large single-token decode, one contiguous record for four heads
+    # saves three strided output writes. Keep the flat layout on smaller grids.
+    packed = group == 4 and qlen == 1 and rows >= 8 * cores and splits * stride <= 8192
+    part_shape = (rows // group, splits, group, stride) if packed else (rows, splits, stride)
     scale = dim**-0.5
     empty_max = -3.402823466e38
 
@@ -48,7 +52,7 @@ def paged_programs(call, cores):
         V: T.Tensor((pool, heads, dim), dtype),
         Length: T.Tensor((b,), "int32"),
         Table: T.Tensor((b, width), "int32"),
-        Part: T.Tensor((rows, splits, stride), "float32"),
+        Part: T.Tensor(part_shape, "float32"),
     ):
         with T.Kernel(blocks) as block:
             kbuf = T.alloc_shared((tile, head_group, dim), dtype)
@@ -155,15 +159,25 @@ def paged_programs(call, cores):
                                 S.vsts(partial[g, c * 64], zero, full)
                             S.vsts(partial[g, dim], neg, one, "ONEPT_B32")
                             S.vsts(partial[g, dim + 1], zero, one, "ONEPT_B32")
-                T.copy(partial, Part[row : row + group, split, :])
+                if packed:
+                    T.copy(partial, Part[row // group, split, :, :])
+                else:
+                    T.copy(partial, Part[row : row + group, split, :])
+
+    merge_blocks = min(cores, rows)
+    # Overlap reads of the next row with normalization of the current one.
+    # Keep both buffers within the single-row 64 KiB staging budget.
+    pipeline_merge = rows >= 4 * merge_blocks and splits * stride <= 8192
 
     @T.prim_func
     def paged_merge(
-        Part: T.Tensor((rows, splits, stride), "float32"),
+        Part: T.Tensor(part_shape, "float32"),
         Out: T.Tensor((b, qlen, heads, dim), dtype),
     ):
-        with T.Kernel(min(cores, rows)) as block:
-            for row in T.serial(block, rows, min(cores, rows)):
+        with T.Kernel(merge_blocks) as block:
+            waves = (rows + merge_blocks - 1 - block) // merge_blocks
+            for wave in T.Pipelined(waves, num_stages=2) if pipeline_merge else T.serial(waves):
+                row = block + wave * merge_blocks
                 batch = row // (heads * qlen)
                 head = row // qlen % heads if share_kv else row % heads
                 seq = row % qlen if share_kv else row // heads % qlen
@@ -171,7 +185,10 @@ def paged_programs(call, cores):
                 if splits * stride <= 16384:
                     buf = T.alloc_shared((splits, stride), "float32")
                     output = T.alloc_shared((dim,), dtype)
-                    T.copy(Part[row, :, :], buf)
+                    if packed:
+                        T.copy(Part[row // group, :, row % group, :], buf)
+                    else:
+                        T.copy(Part[row, :, :], buf)
                     with T.SimdVF():
                         full = S.pset(32)
                         mx = S.alloc_local((1,), "float32")
