@@ -977,3 +977,32 @@ def test_post_permute_accepts_adjacent_dlpack_output(name):
     args = (inputs["expert_output"], inputs["topk_weights"], inputs["inverse_indices"])
     compare_outputs(out, workload.ref_program(*args), workload.verification(*args))
     assert torch.equal(workspace[out.nbytes :], before[out.nbytes :])
+
+
+@pytest.mark.smoke
+def test_ascend_tight_fp16_empty_experts():
+    """One gate channel is live. Check partial blocks, empty groups and reused metadata."""
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend grouped FP16 expert regression")
+    rows, hidden, ffn, groups = 4096, 4096, 1536, 128
+    opts = dict(device=device, dtype=torch.float16)
+    x = torch.ones(rows, hidden, **opts)
+    gate_up = torch.zeros(groups, 2 * ffn, hidden, **opts)
+    down = torch.zeros(groups, hidden, ffn, **opts)
+    gate_up[:, 0, 0] = 1
+    gate_up[:, ffn, 0] = 1
+    down[:, :, 0] = (torch.arange(groups) % 7 + 1).view(-1, 1).to(**opts)
+    op = MoEExpertMLPFwdOp(_TIGHT)
+    ends = torch.empty(groups, dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+    for counts in ([1, 0, 31, 33] + [0] * 123 + [rows - 65], [0] * 127 + [rows]):
+        sizes = torch.tensor(counts)
+        ends.copy_(sizes.cumsum(0).int())
+        out.fill_(torch.nan)
+        assert op(x, gate_up, down, ends, out=out) is out
+        scale = torch.repeat_interleave(torch.arange(groups) % 7 + 1, sizes)
+        expected = scale.float() * torch.nn.functional.silu(torch.tensor(1.0))
+        torch.testing.assert_close(
+            out.cpu().float(), expected[:, None].expand_as(out), atol=0.005, rtol=0.001
+        )

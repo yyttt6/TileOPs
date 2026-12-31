@@ -264,6 +264,8 @@ class AscendMoEPermuteAlignKernel(Kernel, PermuteAlignFwdInterface):
         capacity = _vector_capacity(device)
         if grid is None:
             grid = 1 if call.num_routes <= 256 else capacity
+            if call.num_routes == 4096:
+                grid = min(capacity, 16)
         if type(grid) is not int or not 1 <= grid <= capacity:
             raise ValueError(f"grid must be between 1 and effective vector_core_num ({capacity})")
         if grid * call.num_experts > 2**31 - 1:

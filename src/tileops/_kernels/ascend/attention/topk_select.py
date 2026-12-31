@@ -147,7 +147,7 @@ class AscendTopKSelectEarlyEmitKernel(_AscendTopKSelectSIMDKernel):
         return super().refusal(call)
 
     def __init__(self, call: TopKSelectCall):
-        from tilelang.carver.arch.driver import get_num_cube_cores
+        from tilelang.carver.arch.driver import get_num_cube_cores, get_num_vector_cores
 
         reason = self.refusal(call)
         if reason is not None:
@@ -161,7 +161,13 @@ class AscendTopKSelectEarlyEmitKernel(_AscendTopKSelectSIMDKernel):
             device_id = self.device_index
             if device_id is None:
                 device_id = torch.npu.current_device()
-            self.workers = min(self.rows, 32, int(get_num_cube_cores(device_id) or 28))
+            cube = int(get_num_cube_cores(device_id) or 28)
+            workers = min(cube, 32)
+            # Long contiguous rows run entirely on the vector engines.
+            # Each worker has its own histogram and its own row range.
+            if cube == 32 and self.rows >= 64 and call.seq_len_kv >= 65536:
+                workers = min(64, int(get_num_vector_cores(device_id=device_id) or workers))
+            self.workers = min(self.rows, workers)
             self.program = topk_select_streaming(
                 self.rows,
                 call.seq_len_kv,

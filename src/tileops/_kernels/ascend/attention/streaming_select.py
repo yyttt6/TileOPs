@@ -8,15 +8,21 @@ STREAMING_WORKSPACE_LIMIT = 96 * 1024
 
 
 def streaming_workspace_bytes(k):
-    return 4 * (16384 + (k + 63) // 64 * 64) + 4096 + 2048 * 8
+    # Reserve both value and index storage for the largest supported
+    # grouped list. Keep the original bound for other K values.
+    capacity = 2304 if k in (1024, 2048) else 2048
+    return 4 * (16384 + (k + 63) // 64 * 64) + 4096 + capacity * 8
 
 
 @tilelang.jit(target="ascend", out_idx=[])
 def topk_select_streaming(R: int, N: int, K: int, W: int):
     assert 0 < K <= N < 2147483647 and 0 < W <= R
-    NP = 16384
+    grouped = W == 64 and N == 65536 and K in (1024, 2048)
+    # Use two alternating input panels and a bounded compact list.
+    # When the list would overflow, refine the threshold on the full input.
+    NP = 8192 if grouped else 16384
+    CAP = 2304 if grouped else 2048
     assert streaming_workspace_bytes(K) <= STREAMING_WORKSPACE_LIMIT
-    CAP = 2048
     KP = (K + 63) // 64 * 64
     VF_TILES = 16
 
@@ -33,10 +39,14 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                 row = worker + iteration * W
                 if row < R:
                     keys = T.alloc_shared((NP,), "uint32")
+                    if grouped:
+                        T.annotate_buffer_versions({keys: 2})
                     result = T.alloc_shared((KP,), "uint32")
                     lanes = T.alloc_shared((64,), "uint32")
                     hist = T.alloc_shared((2, 128), "uint16")
                     sums = T.alloc_shared((256,), "uint32")
+                    if grouped:
+                        groups = T.alloc_shared((16,), "uint32")
                     candidates = T.alloc_shared((CAP,), "uint32")
                     candidate_ids = T.alloc_shared((CAP,), "uint32")
                     candidate_count = T.alloc_var("int32", init=0)
@@ -75,7 +85,190 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                     m,
                                 )
                     else:
-                        for round in T.serial(4):
+                        start_byte = T.alloc_var("int32", init=0)
+                        if grouped:  # noqa: SIM102 - static branch guards a device predicate
+                            if (begin == 0) & (end == N):
+                                with T.SimdVF():
+                                    m = T.simd.pset(32)
+                                    for part in T.serial(4):
+                                        T.simd.vsts(
+                                            sums[part * 64],
+                                            T.simd.vdup(T.uint32(0), "uint32", m),
+                                            m,
+                                        )
+                                for panel in T.serial(
+                                    N // NP,
+                                    annotations={"multi_buffer_eligible": [keys]}
+                                    if grouped
+                                    else {},
+                                ):
+                                    T.copy(bits[row, panel * NP : (panel + 1) * NP], keys)
+                                    with T.SimdVF():
+                                        m32 = T.simd.pset(32)
+                                        m16 = T.simd.pset(16)
+                                        m8 = T.simd.pset(8)
+                                        f0 = T.simd.alloc_var("uint16")
+                                        f1 = T.simd.alloc_var("uint16")
+                                        f0 = T.simd.vdup(T.uint16(0), "uint16", m16)
+                                        f1 = T.simd.vdup(T.uint16(0), "uint16", m16)
+                                        # Pack four groups of 64 threshold digits. Each conversion
+                                        # writes only its own byte position and zeros the other three.
+                                        for pack_group in T.serial(NP // 256):
+                                            segments = T.simd.alloc_local((4,), "uint32")
+                                            raw = T.simd.vld(keys[pack_group * 256 + 0])
+                                            # As signed words, negative non-NaNs lie at or below
+                                            # -2**23. The zeroing shift keeps both signs of NaN high.
+                                            positive_or_nan = T.simd.vcmps(
+                                                T.reinterpret(raw, "int32x64"),
+                                                T.int32(-8388608),
+                                                m32,
+                                                op="gt",
+                                            )
+                                            safe = T.simd.vshrs(raw, 16, positive_or_nan)
+                                            narrow = T.simd.vadds(
+                                                T.reinterpret(safe, "int32x64"),
+                                                T.int32(-0x3F80),
+                                                m32,
+                                            )
+                                            digits = T.simd.vcvt(
+                                                narrow, "uint8", m8, part=0, sat=True
+                                            )
+                                            segments[0] = T.reinterpret(digits, "uint32x64")
+                                            raw = T.simd.vld(keys[pack_group * 256 + 64])
+                                            positive_or_nan = T.simd.vcmps(
+                                                T.reinterpret(raw, "int32x64"),
+                                                T.int32(-8388608),
+                                                m32,
+                                                op="gt",
+                                            )
+                                            safe = T.simd.vshrs(raw, 16, positive_or_nan)
+                                            narrow = T.simd.vadds(
+                                                T.reinterpret(safe, "int32x64"),
+                                                T.int32(-0x3F80),
+                                                m32,
+                                            )
+                                            digits = T.simd.vcvt(
+                                                narrow, "uint8", m8, part=1, sat=True
+                                            )
+                                            segments[1] = T.reinterpret(digits, "uint32x64")
+                                            raw = T.simd.vld(keys[pack_group * 256 + 128])
+                                            positive_or_nan = T.simd.vcmps(
+                                                T.reinterpret(raw, "int32x64"),
+                                                T.int32(-8388608),
+                                                m32,
+                                                op="gt",
+                                            )
+                                            safe = T.simd.vshrs(raw, 16, positive_or_nan)
+                                            narrow = T.simd.vadds(
+                                                T.reinterpret(safe, "int32x64"),
+                                                T.int32(-0x3F80),
+                                                m32,
+                                            )
+                                            digits = T.simd.vcvt(
+                                                narrow, "uint8", m8, part=2, sat=True
+                                            )
+                                            segments[2] = T.reinterpret(digits, "uint32x64")
+                                            raw = T.simd.vld(keys[pack_group * 256 + 192])
+                                            positive_or_nan = T.simd.vcmps(
+                                                T.reinterpret(raw, "int32x64"),
+                                                T.int32(-8388608),
+                                                m32,
+                                                op="gt",
+                                            )
+                                            safe = T.simd.vshrs(raw, 16, positive_or_nan)
+                                            narrow = T.simd.vadds(
+                                                T.reinterpret(safe, "int32x64"),
+                                                T.int32(-0x3F80),
+                                                m32,
+                                            )
+                                            digits = T.simd.vcvt(
+                                                narrow, "uint8", m8, part=3, sat=True
+                                            )
+                                            segments[3] = T.reinterpret(digits, "uint32x64")
+                                            lo_pair = T.simd.vor(segments[0], segments[1], m32)
+                                            hi_pair = T.simd.vor(segments[2], segments[3], m32)
+                                            merged = T.simd.vor(lo_pair, hi_pair, m32)
+                                            all_digits = T.reinterpret(merged, "uint8x256")
+                                            T.simd.dhistv2(f0, all_digits, m8, bin=0)
+                                            T.simd.dhistv2(f1, all_digits, m8, bin=1)
+                                        T.simd.vsts(hist[0, 0], f0, m16, dist="NORM_B16")
+                                        T.simd.vsts(hist[1, 0], f1, m16, dist="NORM_B16")
+                                    with T.SimdVF():
+                                        m16 = T.simd.pset(16)
+                                        m32 = T.simd.pset(32)
+                                        for bank in T.serial(2):
+                                            v = T.simd.vld(hist[bank, 0])
+                                            even = T.simd.vcvt(v, "uint32", m16, part=0)
+                                            odd = T.simd.vcvt(v, "uint32", m16, part=1)
+                                            T.simd.vsts(
+                                                sums[bank * 128],
+                                                T.simd.vadd(
+                                                    T.simd.vld(sums[bank * 128]), even, m32
+                                                ),
+                                                m32,
+                                            )
+                                            T.simd.vsts(
+                                                sums[bank * 128 + 64],
+                                                T.simd.vadd(
+                                                    T.simd.vld(sums[bank * 128 + 64]), odd, m32
+                                                ),
+                                                m32,
+                                            )
+                                selected_bin = -1
+                                probe_cursor = T.alloc_var("int32", init=255)
+                                if grouped:
+                                    # Each 128-bin bank holds its even counts followed
+                                    # by its odd counts. Reduce eight pairs per group.
+                                    with T.SimdVF():
+                                        full = T.simd.pset(32)
+                                        eight = T.simd.pset(32, "PAT_VL8")
+                                        for bank in T.unroll(2, explicit=True):
+                                            pairs = T.simd.vadd(
+                                                T.simd.vld(sums[bank * 128]),
+                                                T.simd.vld(sums[bank * 128 + 64]),
+                                                full,
+                                            )
+                                            T.simd.vsts(
+                                                groups[bank * 8], T.simd.vcgadd(pairs, full), eight
+                                            )
+                                    probe_group = T.alloc_var("int32", init=15)
+                                    while remaining > T.cast(groups[probe_group], "int32"):
+                                        remaining -= T.cast(groups[probe_group], "int32")
+                                        probe_group -= 1
+                                    probe_cursor = probe_group * 16 + 15
+                                while selected_bin < 0:
+                                    position = (
+                                        (probe_cursor // 128) * 128
+                                        + (probe_cursor % 2) * 64
+                                        + (probe_cursor % 128) // 2
+                                    )
+                                    bucket_count = T.cast(sums[position], "int32")
+                                    if remaining > bucket_count:
+                                        remaining = remaining - bucket_count
+                                        probe_cursor = probe_cursor - 1
+                                    else:
+                                        selected_bin = probe_cursor
+                                probe_pos = (
+                                    (selected_bin // 128) * 128
+                                    + (selected_bin % 2) * 64
+                                    + (selected_bin % 128) // 2
+                                )
+                                if (selected_bin > 0) & (selected_bin < 255):
+                                    # All members of an interior bin have identical
+                                    # high 16 bits in the sortable float encoding.
+                                    prefix = T.cast(0xBF80 + selected_bin, "uint32") << 16
+                                    prefix_mask = T.uint32(0xFFFF0000)
+                                    # K - remaining counts the strictly higher bins.
+                                    # Retain those entries too. Later histogram rounds
+                                    # mask them out, then one final pass emits all winners.
+                                    candidate_count = T.cast(sums[probe_pos], "int32") + (
+                                        K - remaining
+                                    )
+                                    start_byte = 2
+                                else:
+                                    # Clipped bins are ambiguous. Restart with the original rank.
+                                    remaining = K
+                        for round in T.serial(start_byte, 4):
                             with T.SimdVF():
                                 m = T.simd.pset(32)
                                 for part in T.serial(4):
@@ -84,7 +277,12 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                     )
                             if candidate_count > 0 and candidate_count <= CAP:
                                 if collected == 0:
-                                    for chunk in T.serial(T.ceildiv(N, NP)):
+                                    for chunk in T.serial(
+                                        T.ceildiv(N, NP),
+                                        annotations={"multi_buffer_eligible": [keys]}
+                                        if grouped
+                                        else {},
+                                    ):
                                         T.copy(
                                             bits[
                                                 row,
@@ -92,134 +290,238 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                             ],
                                             keys[: T.min(NP, N - chunk * NP)],
                                         )
-                                        with T.SimdVF():
-                                            m = T.simd.pset(32)
-                                            one_lane = T.simd.pset(32, "PAT_VL1")
-                                            sign = T.simd.vdup(T.uint32(0x80000000), "uint32", m)
-                                            magnitude_mask = T.simd.vdup(
-                                                T.uint32(0x7FFFFFFF), "uint32", m
-                                            )
-                                            ones = T.simd.vdup(T.uint32(0xFFFFFFFF), "uint32", m)
-                                            one = T.simd.vdup(T.uint32(1), "uint32", m)
-                                            zero = T.simd.vdup(T.uint32(0), "uint32", m)
-                                            high = T.simd.vdup(prefix_mask, "uint32", m)
-                                            lane = T.simd.vld(lanes[0])
-                                            early_offset = T.simd.alloc_var("uint32")
-                                            early_offset = T.simd.vdup(
-                                                T.cast(above_offset, "uint32"), "uint32", m
-                                            )
-                                            offset = T.simd.alloc_var("uint32")
-                                            offset = T.simd.vdup(
-                                                T.cast(collected, "uint32"), "uint32", m
-                                            )
-                                            for tile in T.serial(
-                                                T.ceildiv(T.min(NP, N - chunk * NP), 64)
-                                            ):
-                                                ids = T.simd.vadd(
-                                                    lane,
-                                                    T.simd.vdup(
-                                                        T.cast(chunk * NP + tile * 64, "uint32"),
-                                                        "uint32",
+                                        if start_byte == 2:
+                                            with T.SimdVF():
+                                                m = T.simd.pset(32)
+                                                one_lane = T.simd.pset(32, "PAT_VL1")
+                                                sign = T.simd.vdup(
+                                                    T.uint32(0x80000000), "uint32", m
+                                                )
+                                                ones = T.simd.vdup(
+                                                    T.uint32(0xFFFFFFFF), "uint32", m
+                                                )
+                                                one = T.simd.vdup(T.uint32(1), "uint32", m)
+                                                early_offset = T.simd.alloc_var("uint32")
+                                                early_offset = T.simd.vdup(
+                                                    T.cast(above_offset, "uint32"), "uint32", m
+                                                )
+                                                offset = T.simd.alloc_var("uint32")
+                                                offset = T.simd.vdup(
+                                                    T.cast(collected, "uint32"), "uint32", m
+                                                )
+                                                for tile in T.serial(
+                                                    T.ceildiv(T.min(NP, N - chunk * NP), 64)
+                                                ):
+                                                    ids = T.reinterpret(
+                                                        T.simd.vci(
+                                                            T.cast(chunk * NP + tile * 64, "int32"),
+                                                            "int32",
+                                                        ),
+                                                        "uint32x64",
+                                                    )
+                                                    b = T.simd.vld(keys[tile * 64])
+                                                    # In this branch every key is visible and the
+                                                    # prefix belongs to a finite positive interior bin.
+                                                    # Negative NaNs must be counted as higher keys.
+                                                    k = T.simd.vsel(
+                                                        ones,
+                                                        T.simd.vxor(b, sign, m),
+                                                        T.simd.vcmps(
+                                                            b, T.uint32(0xFF800000), m, op="gt"
+                                                        ),
+                                                    )
+                                                    keep = T.simd.vcmps(k, prefix, m, op="ge")
+                                                    # VUSQZ gives the number of active lanes preceding
+                                                    # each element. Scatter only those lanes.
+                                                    ranks = tirx.reinterpret(
+                                                        "uint32x64", T.simd.vusqz(keep, "int32")
+                                                    )
+                                                    # The scatter and its offset must use the same lanes.
+                                                    count = T.simd.vdupv(
+                                                        T.simd.vcadd(one, keep),
                                                         m,
-                                                    ),
-                                                    m,
+                                                    )
+                                                    valid = keep
+                                                    positions = T.simd.vadd(ranks, offset, valid)
+                                                    T.simd.vscatter(
+                                                        k,
+                                                        T.access_ptr(
+                                                            candidates[0], "w", extent=CAP
+                                                        ),
+                                                        positions,
+                                                        valid,
+                                                    )
+                                                    T.simd.vscatter(
+                                                        ids,
+                                                        T.access_ptr(
+                                                            candidate_ids[0], "w", extent=CAP
+                                                        ),
+                                                        positions,
+                                                        valid,
+                                                    )
+                                                    offset = T.simd.vadd(offset, count, m)
+                                                T.simd.vsts(
+                                                    counts[0],
+                                                    offset,
+                                                    one_lane,
+                                                    dist="ONEPT_B32",
+                                                    extent=1,
                                                 )
-                                                b = T.simd.vld(keys[tile * 64])
-                                                magnitude = T.simd.vand(b, magnitude_mask, m)
-                                                neg = T.simd.vcmps(
-                                                    b, T.uint32(0x80000000), m, op="ge"
+                                                T.simd.vsts(
+                                                    counts[1],
+                                                    early_offset,
+                                                    one_lane,
+                                                    dist="ONEPT_B32",
+                                                    extent=1,
                                                 )
-                                                k = T.simd.vsel(
-                                                    T.simd.vxor(b, ones, m),
-                                                    T.simd.vxor(b, sign, m),
-                                                    neg,
+                                        else:
+                                            with T.SimdVF():
+                                                m = T.simd.pset(32)
+                                                one_lane = T.simd.pset(32, "PAT_VL1")
+                                                sign = T.simd.vdup(
+                                                    T.uint32(0x80000000), "uint32", m
                                                 )
-                                                k = T.simd.vsel(
-                                                    sign,
-                                                    k,
-                                                    T.simd.vcmps(
-                                                        magnitude, T.uint32(0), m, op="eq"
-                                                    ),
+                                                magnitude_mask = T.simd.vdup(
+                                                    T.uint32(0x7FFFFFFF), "uint32", m
                                                 )
-                                                k = T.simd.vsel(
-                                                    ones,
-                                                    k,
-                                                    T.simd.vcmps(
-                                                        magnitude, T.uint32(0x7F800000), m, op="gt"
-                                                    ),
+                                                ones = T.simd.vdup(
+                                                    T.uint32(0xFFFFFFFF), "uint32", m
                                                 )
-                                                visible = T.simd.pand(
-                                                    T.simd.vcmps(
-                                                        ids, T.cast(begin, "uint32"), m, op="ge"
-                                                    ),
-                                                    T.simd.vcmps(
-                                                        ids, T.cast(end, "uint32"), m, op="lt"
-                                                    ),
-                                                    m,
+                                                one = T.simd.vdup(T.uint32(1), "uint32", m)
+                                                zero = T.simd.vdup(T.uint32(0), "uint32", m)
+                                                high = T.simd.vdup(prefix_mask, "uint32", m)
+                                                lane = T.simd.vld(lanes[0])
+                                                early_offset = T.simd.alloc_var("uint32")
+                                                early_offset = T.simd.vdup(
+                                                    T.cast(above_offset, "uint32"), "uint32", m
                                                 )
-                                                matched = T.simd.vcmps(
-                                                    T.simd.vand(k, high, m), prefix, m, op="eq"
+                                                offset = T.simd.alloc_var("uint32")
+                                                offset = T.simd.vdup(
+                                                    T.cast(collected, "uint32"), "uint32", m
                                                 )
-                                                keep = T.simd.pand(visible, matched, m)
-                                                values = T.simd.vsqz(k, keep)
-                                                count = T.simd.vdupv(
-                                                    T.simd.vcadd(T.simd.vsel(one, zero, keep), m), m
+                                                for tile in T.serial(
+                                                    T.ceildiv(T.min(NP, N - chunk * NP), 64)
+                                                ):
+                                                    ids = T.simd.vadd(
+                                                        lane,
+                                                        T.simd.vdup(
+                                                            T.cast(
+                                                                chunk * NP + tile * 64, "uint32"
+                                                            ),
+                                                            "uint32",
+                                                            m,
+                                                        ),
+                                                        m,
+                                                    )
+                                                    b = T.simd.vld(keys[tile * 64])
+                                                    magnitude = T.simd.vand(b, magnitude_mask, m)
+                                                    neg = T.simd.vcmps(
+                                                        b, T.uint32(0x80000000), m, op="ge"
+                                                    )
+                                                    k = T.simd.vsel(
+                                                        T.simd.vxor(b, ones, m),
+                                                        T.simd.vxor(b, sign, m),
+                                                        neg,
+                                                    )
+                                                    k = T.simd.vsel(
+                                                        sign,
+                                                        k,
+                                                        T.simd.vcmps(
+                                                            magnitude, T.uint32(0), m, op="eq"
+                                                        ),
+                                                    )
+                                                    k = T.simd.vsel(
+                                                        ones,
+                                                        k,
+                                                        T.simd.vcmps(
+                                                            magnitude,
+                                                            T.uint32(0x7F800000),
+                                                            m,
+                                                            op="gt",
+                                                        ),
+                                                    )
+                                                    visible = T.simd.pand(
+                                                        T.simd.vcmps(
+                                                            ids, T.cast(begin, "uint32"), m, op="ge"
+                                                        ),
+                                                        T.simd.vcmps(
+                                                            ids, T.cast(end, "uint32"), m, op="lt"
+                                                        ),
+                                                        m,
+                                                    )
+                                                    matched = T.simd.vcmps(
+                                                        T.simd.vand(k, high, m), prefix, m, op="eq"
+                                                    )
+                                                    keep = T.simd.pand(visible, matched, m)
+                                                    values = T.simd.vsqz(k, keep)
+                                                    count = T.simd.vdupv(
+                                                        T.simd.vcadd(
+                                                            T.simd.vsel(one, zero, keep), m
+                                                        ),
+                                                        m,
+                                                    )
+                                                    valid = T.simd.vcmp(lane, count, m, op="lt")
+                                                    positions = T.simd.vsel(
+                                                        T.simd.vadd(lane, offset, m), zero, valid
+                                                    )
+                                                    T.simd.vscatter(
+                                                        values,
+                                                        T.access_ptr(
+                                                            candidates[0], "w", extent=CAP
+                                                        ),
+                                                        positions,
+                                                        valid,
+                                                    )
+                                                    T.simd.vscatter(
+                                                        T.simd.vsqz(ids, keep),
+                                                        T.access_ptr(
+                                                            candidate_ids[0], "w", extent=CAP
+                                                        ),
+                                                        positions,
+                                                        valid,
+                                                    )
+                                                    higher = T.simd.vcmps(
+                                                        T.simd.vand(k, high, m), prefix, m, op="gt"
+                                                    )
+                                                    take = T.simd.pand(visible, higher, m)
+                                                    early_count = T.simd.vdupv(
+                                                        T.simd.vcadd(
+                                                            T.simd.vsel(one, zero, take), m
+                                                        ),
+                                                        m,
+                                                    )
+                                                    early_mask = T.simd.vcmp(
+                                                        lane, early_count, m, op="lt"
+                                                    )
+                                                    early_pos = T.simd.vsel(
+                                                        T.simd.vadd(lane, early_offset, m),
+                                                        zero,
+                                                        early_mask,
+                                                    )
+                                                    T.simd.vscatter(
+                                                        T.simd.vsqz(ids, take),
+                                                        T.access_ptr(result[0], "w", extent=K),
+                                                        early_pos,
+                                                        early_mask,
+                                                    )
+                                                    early_offset = T.simd.vadd(
+                                                        early_offset, early_count, m
+                                                    )
+                                                    offset = T.simd.vadd(offset, count, m)
+                                                T.simd.vsts(
+                                                    counts[0],
+                                                    offset,
+                                                    one_lane,
+                                                    dist="ONEPT_B32",
+                                                    extent=1,
                                                 )
-                                                valid = T.simd.vcmp(lane, count, m, op="lt")
-                                                positions = T.simd.vsel(
-                                                    T.simd.vadd(lane, offset, m), zero, valid
+                                                T.simd.vsts(
+                                                    counts[1],
+                                                    early_offset,
+                                                    one_lane,
+                                                    dist="ONEPT_B32",
+                                                    extent=1,
                                                 )
-                                                T.simd.vscatter(
-                                                    values,
-                                                    T.access_ptr(candidates[0], "w", extent=CAP),
-                                                    positions,
-                                                    valid,
-                                                )
-                                                T.simd.vscatter(
-                                                    T.simd.vsqz(ids, keep),
-                                                    T.access_ptr(candidate_ids[0], "w", extent=CAP),
-                                                    positions,
-                                                    valid,
-                                                )
-                                                higher = T.simd.vcmps(
-                                                    T.simd.vand(k, high, m), prefix, m, op="gt"
-                                                )
-                                                take = T.simd.pand(visible, higher, m)
-                                                early_count = T.simd.vdupv(
-                                                    T.simd.vcadd(T.simd.vsel(one, zero, take), m), m
-                                                )
-                                                early_mask = T.simd.vcmp(
-                                                    lane, early_count, m, op="lt"
-                                                )
-                                                early_pos = T.simd.vsel(
-                                                    T.simd.vadd(lane, early_offset, m),
-                                                    zero,
-                                                    early_mask,
-                                                )
-                                                T.simd.vscatter(
-                                                    T.simd.vsqz(ids, take),
-                                                    T.access_ptr(result[0], "w", extent=K),
-                                                    early_pos,
-                                                    early_mask,
-                                                )
-                                                early_offset = T.simd.vadd(
-                                                    early_offset, early_count, m
-                                                )
-                                                offset = T.simd.vadd(offset, count, m)
-                                            T.simd.vsts(
-                                                counts[0],
-                                                offset,
-                                                one_lane,
-                                                dist="ONEPT_B32",
-                                                extent=1,
-                                            )
-                                            T.simd.vsts(
-                                                counts[1],
-                                                early_offset,
-                                                one_lane,
-                                                dist="ONEPT_B32",
-                                                extent=1,
-                                            )
                                         above_offset = T.cast(counts[1], "int32")
                                         collected = T.cast(counts[0], "int32")
                                 with T.SimdVF():
@@ -282,7 +584,12 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                             m32,
                                         )
                             else:
-                                for chunk in T.serial(T.ceildiv(N, NP)):
+                                for chunk in T.serial(
+                                    T.ceildiv(N, NP),
+                                    annotations={"multi_buffer_eligible": [keys]}
+                                    if grouped
+                                    else {},
+                                ):
                                     # Full contiguous copies overwrite every lane in the staging buffer.
                                     if N % NP != 0:
                                         with T.SimdVF():
@@ -403,6 +710,26 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                             )
                             selected_bin = -1
                             bucket_cursor = T.alloc_var("int32", init=255)
+                            if grouped:
+                                # Each 128-bin bank holds its even counts followed
+                                # by its odd counts. Reduce eight pairs per group.
+                                with T.SimdVF():
+                                    full = T.simd.pset(32)
+                                    eight = T.simd.pset(32, "PAT_VL8")
+                                    for bank in T.unroll(2, explicit=True):
+                                        pairs = T.simd.vadd(
+                                            T.simd.vld(sums[bank * 128]),
+                                            T.simd.vld(sums[bank * 128 + 64]),
+                                            full,
+                                        )
+                                        T.simd.vsts(
+                                            groups[bank * 8], T.simd.vcgadd(pairs, full), eight
+                                        )
+                                group_idx = T.alloc_var("int32", init=15)
+                                while remaining > T.cast(groups[group_idx], "int32"):
+                                    remaining -= T.cast(groups[group_idx], "int32")
+                                    group_idx -= 1
+                                bucket_cursor = group_idx * 16 + 15
                             while selected_bin < 0:
                                 position = (
                                     (bucket_cursor // 128) * 128
@@ -512,7 +839,10 @@ def topk_select_streaming(R: int, N: int, K: int, W: int):
                                 above_offset = T.cast(counts[0], "int32")
                                 equal_offset = T.cast(counts[1], "int32")
                         else:
-                            for chunk in T.serial(T.ceildiv(N, NP)):
+                            for chunk in T.serial(
+                                T.ceildiv(N, NP),
+                                annotations={"multi_buffer_eligible": [keys]} if grouped else {},
+                            ):
                                 # Full contiguous copies overwrite every lane in the staging buffer.
                                 if N % NP != 0:
                                     with T.SimdVF():

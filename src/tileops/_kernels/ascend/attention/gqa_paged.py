@@ -17,6 +17,7 @@ from tileops._kernels.ascend.attention.gqa_varlen import (
     _attention,
     _layout,
     _pack,
+    _wide_query_rows,
 )
 from tileops._kernels.attention.call_spec import GQAPagedFwdInterface
 from tileops._kernels.kernel_base import Kernel
@@ -121,6 +122,113 @@ def _gather_prefill(batch, page, heads_kv, dim, dtype, aligned=False):
     return tilelang.compile(main, target="ascend", out_idx=[])
 
 
+def _resident_page_query(group, dim, page, dtype, q8, k8, causal, left, right, cap):
+    return (
+        group == 4
+        and dim == 128
+        and page % 64 == 0
+        and dtype == "float16"
+        and not q8
+        and not k8
+        and causal
+        and right == -1
+        and (left == -1 or (left >= 0 and page == 64))
+        and not cap
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _gather_rotary_pages(batch, heads_kv, dtype):
+    """Pack page-local slices and rotate K at the logical token position."""
+    pool = T.dynamic("pool_rows")
+    width = T.dynamic("max_pages")
+    capacity = T.dynamic("packed_elements")
+    positions = T.dynamic("positions")
+    chunk = 64
+    dim = 256
+    stride = heads_kv * dim
+
+    @T.prim_func
+    def main(
+        k: T.Tensor((pool, stride), dtype),
+        v: T.Tensor((pool, stride), dtype),
+        lengths: T.Tensor((batch,), "int32"),
+        table: T.Tensor((batch, width), "int32"),
+        off: T.Tensor((batch + 1, 2), "int32"),
+        cos: T.Tensor((positions, 32), dtype),
+        sin: T.Tensor((positions, 32), dtype),
+        keys: T.Tensor((heads_kv, capacity), dtype),
+        values: T.Tensor((heads_kv, capacity), dtype),
+    ):
+        with T.Kernel(64) as core:
+            raw = T.alloc_shared((chunk, dim), dtype)
+            vb = T.alloc_shared((chunk, dim), dtype)
+            ct = T.alloc_shared((chunk, 64), dtype)
+            st = T.alloc_shared((chunk, 64), dtype)
+            kflat = T.reshape(raw, (chunk * dim,))
+            vflat = T.reshape(vb, (chunk * dim,))
+            for b in T.serial(batch):
+                length = lengths[b]
+                jobs = T.ceildiv(length, 128) * (128 // chunk) * heads_kv
+                for job in T.serial(core, jobs, 64):
+                    head = job % heads_kv
+                    row = job // heads_kv * chunk
+                    col = head * dim
+                    dst = (off[b, 1] + row) * dim
+                    live = T.max(0, T.min(chunk, length - row))
+                    if live < chunk:
+                        # Initialize only partial chunks, using vector stores even
+                        # on scalar-controlled tails of very short requests.
+                        with T.SimdVF():
+                            T.fill(raw, T.float16(0))
+                            T.fill(vb, T.float16(0))
+                            T.fill(ct, T.float16(0))
+                            T.fill(st, T.float16(0))
+                    if live > 0:
+                        phys = table[b, row // 64] * 64 + row % 64
+                        T.copy(k[phys : phys + live, col : col + dim], raw[:live, :])
+                        T.copy(v[phys : phys + live, col : col + dim], vb[:live, :])
+                        T.copy(cos[row : row + live, :], ct[:live, :32])
+                        T.copy(sin[row : row + live, :], st[:live, :32])
+                    T.copy(vflat, values[head, dst : dst + chunk * dim])
+                    with T.SimdVF():
+                        active = T.simd.pset(32, "PAT_VL32")
+                        for rr in T.serial(chunk):
+                            lo = T.simd.vcvt(
+                                T.simd.vld(raw[rr, 0], dist="UNPK_B16"), "float32", part=0
+                            )
+                            hi = T.simd.vcvt(
+                                T.simd.vld(raw[rr, 32], dist="UNPK_B16"), "float32", part=0
+                            )
+                            c = T.simd.vcvt(
+                                T.simd.vld(ct[rr, 0], dist="UNPK_B16"), "float32", part=0
+                            )
+                            s = T.simd.vcvt(
+                                T.simd.vld(st[rr, 0], dist="UNPK_B16"), "float32", part=0
+                            )
+                            left = T.simd.vsub(
+                                T.simd.vmul(lo, c, active), T.simd.vmul(hi, s, active), active
+                            )
+                            right = T.simd.vadd(
+                                T.simd.vmul(hi, c, active), T.simd.vmul(lo, s, active), active
+                            )
+                            T.simd.vsts(
+                                raw[rr, 0],
+                                T.simd.vcvt(left, dtype, round="ROUND_R", sat=False, part=0),
+                                active,
+                                dist="PK_B32",
+                            )
+                            T.simd.vsts(
+                                raw[rr, 32],
+                                T.simd.vcvt(right, dtype, round="ROUND_R", sat=False, part=0),
+                                active,
+                                dist="PK_B32",
+                            )
+                    T.copy(kflat, keys[head, dst : dst + chunk * dim])
+
+    return tilelang.compile(main, target="ascend", out_idx=[])
+
+
 @functools.lru_cache(maxsize=64)
 def _short_partials(
     batch,
@@ -138,11 +246,28 @@ def _short_partials(
     cap,
     scale,
     splits,
+    direct_output=False,
+    reuse_query=False,
 ):
+    if direct_output:
+        assert splits == 1 and not q8 and not k8 and dim == 128 and page % 64 == 0
     group = heads // hk
     bm = 32
     head_tiles = (group + bm - 1) // bm
     bn = 128 if (k8 and dim <= 128) else 64
+    prefix_copy = (
+        not k8
+        and not q8
+        and dim in (64, 128)
+        and page % bn == 0
+        and left < 0
+        and (dim == 64 or group >= 16 or cap > 0)
+    )
+    resident = reuse_query or _resident_page_query(
+        group, dim, page, dtype, q8, k8, causal, left, right, cap
+    )
+    stream = prefix_copy or resident
+    step = dim if stream else 64
     half = bm // 2
     unit = math.gcd(page, bn // 2)
     tq = T.dynamic("queries")
@@ -151,6 +276,8 @@ def _short_partials(
     stype = (batch, hk) if per_group else (1,)
     qt = "uint8" if q8 else dtype
     kt = "uint8" if k8 else dtype
+
+    output_shape = (tq, heads, dim) if direct_output else (tq, hk, head_tiles, splits, 2, half, dim)
 
     @T.prim_func
     def main(
@@ -164,8 +291,10 @@ def _short_partials(
         ks: T.Tensor(stype, "float32") if k8 else None,
         vs: T.Tensor(stype, "float32") if k8 else None,
         origin: T.int32,
-        numer: T.Tensor((tq, hk, head_tiles, splits, 2, half, dim), "float32"),
-        stats: T.Tensor((tq, hk, head_tiles, splits, 2, 2, half), "float32"),
+        numer: T.Tensor(output_shape, dtype if direct_output else "float32"),
+        stats: T.Tensor((tq, hk, head_tiles, splits, 2, 2, half), "float32")
+        if not direct_output
+        else None,
     ):
         with T.MixedKernel(tq * hk * head_tiles * splits) as (bx, sub):
             token = bx // (hk * head_tiles * splits)
@@ -181,10 +310,16 @@ def _short_partials(
                     request = mid + 1
                 else:
                     high = mid
-            length = lengths[request]
-            position = logical_token - cu[request + 1] + length
-            first = T.max(0, position - left) if left >= 0 else 0
-            stop = T.min(length, position + 1) if causal else length
+            if prefix_copy:
+                length = T.alloc_var("int32", init=lengths[request])
+                position = logical_token - cu[request + 1] + length
+                first = 0
+                stop = T.alloc_var("int32", init=T.min(length, position + 1) if causal else length)
+            else:
+                length = lengths[request]
+                position = logical_token - cu[request + 1] + length
+                first = T.max(0, position - left) if left >= 0 else 0
+                stop = T.min(length, position + 1) if causal else length
             if right >= 0:
                 stop = T.min(stop, position + right + 1)
             t0 = first // bn
@@ -207,8 +342,8 @@ def _short_partials(
             kl = T.alloc_l1((bn, dim), dtype)
             vl = T.alloc_l1((bn, dim), dtype)
             pl = T.alloc_l1((bm, bn), dtype)
-            qa_l0 = T.alloc_l0a((bm, 64), dtype)
-            kb_l0 = T.alloc_l0b((bn, 64), dtype)
+            qa_l0 = T.alloc_l0a((bm, step), dtype)
+            kb_l0 = T.alloc_l0b((bn, step), dtype)
             a = T.alloc_l0a((bm, 64), dtype)
             b = T.alloc_l0b((dim, 64), dtype)
             score = T.alloc_l0c((bm, bn), "float32")
@@ -224,7 +359,11 @@ def _short_partials(
             first_head = head_tile * bm + sub * half
             live_heads = T.max(0, T.min(half, group - first_head))
             source_head = h * group + first_head
-            T.fill(pu, 0)
+            if stream:
+                with T.SimdVF():
+                    T.fill(pu, T.cast(0, dtype))
+            else:
+                T.fill(pu, 0)
             if q8:
                 T.fill(qwords, T.uint32(0))
                 if live_heads > 0:
@@ -243,7 +382,11 @@ def _short_partials(
                             dist="PK_B32",
                         )
             else:
-                T.fill(qu, 0)
+                if stream:
+                    with T.SimdVF():
+                        T.fill(qu, T.cast(0, dtype))
+                else:
+                    T.fill(qu, 0)
                 if live_heads > 0:
                     T.copy(
                         q[token, source_head : source_head + live_heads, :],
@@ -262,16 +405,51 @@ def _short_partials(
                     factors[0] = scale * qf * kf
                     factors[1] = vf
             T.dual_copy(qu, ql)
-            for it in T.serial(begin, end):
-                start = it * bn
-                if not k8 and page % bn == 0 and start >= first and start + bn <= stop:
+            if resident:
+                T.copy(ql, qa_l0)
+            if stream:
+                T.annotate_buffer_versions({kl: 2, vl: 2})
+            for it in T.Serial(
+                begin, end, annotations={"multi_buffer_eligible": [kl, vl]} if stream else {}
+            ):
+                # Start at the first visible key. A partial left page is
+                # packed at row zero, so masked predecessors never enter PV.
+                start = T.max(first, it * bn) if resident and left >= 0 else it * bn
+                if resident:
+                    # Page size is an integer multiple of bn. Even at the
+                    # live boundary the tile belongs to one physical page.
+                    addr = pages[request, start // page] * page + start % page
+                    live = (
+                        T.min(stop, (it + 1) * bn) - start if left >= 0 else T.min(bn, stop - start)
+                    )
+                    T.copy(k[addr : addr + live, h, :], kl)
+                    T.copy(v[addr : addr + live, h, :], vl)
+                    T.copy(kl, kb_l0)
+                    T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=True)
+                elif prefix_copy:
+                    # Never alternate GM and UB producers for a boundary tile.
+                    # Read only live rows while keeping the complete NZ stride.
+                    addr = pages[request, start // page] * page + start % page
+                    used = T.min(bn, stop - start)
+                    # Unused values must be finite even when P is zero.
+                    if used < bn:
+                        T.fill(kl, T.cast(0, dtype))
+                        T.fill(vl, T.cast(0, dtype))
+                    T.copy(k[addr : addr + used, h, :], kl)
+                    T.copy(v[addr : addr + used, h, :], vl)
+                    for depth in T.serial(dim // step):
+                        start_d = depth * step
+                        T.copy(ql[:, start_d : start_d + step], qa_l0)
+                        T.copy(kl[:, start_d : start_d + step], kb_l0)
+                        T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
+                elif not k8 and page % bn == 0 and start >= first and start + bn <= stop:
                     addr = pages[request, start // page] * page + start % page
                     T.copy(k[addr : addr + bn, h, :], kl)
                     T.copy(v[addr : addr + bn, h, :], vl)
-                    for depth in T.serial(dim // 64):
-                        start_d = depth * 64
-                        T.copy(ql[:, start_d : start_d + 64], qa_l0)
-                        T.copy(kl[:, start_d : start_d + 64], kb_l0)
+                    for depth in T.serial(dim // step):
+                        start_d = depth * step
+                        T.copy(ql[:, start_d : start_d + step], qa_l0)
+                        T.copy(kl[:, start_d : start_d + step], kb_l0)
                         T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
                 else:
                     if start < first or start + bn > stop:
@@ -312,10 +490,10 @@ def _short_partials(
                                     dist="PK_B32",
                                 )
                     T.dual_copy(kvu, kl)
-                    for depth in T.serial(dim // 64):
-                        start_d = depth * 64
-                        T.copy(ql[:, start_d : start_d + 64], qa_l0)
-                        T.copy(kl[:, start_d : start_d + 64], kb_l0)
+                    for depth in T.serial(dim // step):
+                        start_d = depth * step
+                        T.copy(ql[:, start_d : start_d + step], qa_l0)
+                        T.copy(kl[:, start_d : start_d + step], kb_l0)
                         T.gemm(qa_l0, kb_l0, score, transpose_B=True, clear_accum=depth == 0)
                     if start < first or start + bn > stop:
                         if k8:
@@ -375,7 +553,21 @@ def _short_partials(
                                 z = T.simd.vsel(
                                     z,
                                     neg,
-                                    T.simd.update_mask(T.min(64, T.max(0, stop - start)), 32),
+                                    T.simd.update_mask(
+                                        T.min(
+                                            64,
+                                            T.max(
+                                                0,
+                                                (
+                                                    T.min(stop, (it + 1) * bn)
+                                                    if resident and left >= 0
+                                                    else stop
+                                                )
+                                                - start,
+                                            ),
+                                        ),
+                                        32,
+                                    ),
                                 )
                                 z = T.simd.vsel(
                                     neg,
@@ -501,11 +693,42 @@ def _short_partials(
                                     mask,
                                     dist="NORM_B32",
                                 )
-            T.copy(acc, numer[token, h, head_tile, split, sub, :, :])
-            T.copy(peak, stats[token, h, head_tile, split, sub, 0, :])
-            T.copy(den, stats[token, h, head_tile, split, sub, 1, :])
+            if direct_output:
+                # Direct stores eliminate the intermediate output and reduction.
+                # Fully masked rows use an inverse of zero.
+                result = T.alloc_shared((half, dim), dtype)
+                if live_heads > 0:
+                    # Keep scalar division in SIMT like the separate
+                    # reduction, including the all-masked case.
+                    with T.SimtVF(threads=32):
+                        for row in T.Parallel(half):
+                            den[row] = T.if_then_else(
+                                den[row] > 0, T.float32(1) / den[row], T.float32(0)
+                            )
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        for rr in T.serial(live_heads):
+                            inv = T.simd.vld(den[rr], dist="BRC_B32")
+                            for col in T.serial(dim // 64):
+                                normalized = T.simd.vmul(T.simd.vld(acc[rr, col * 64]), inv, mask)
+                                T.simd.vsts(
+                                    result[rr, col * 64],
+                                    T.simd.vcvt(
+                                        normalized, dtype, round="ROUND_R", sat=False, part=0
+                                    ),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                    T.copy(
+                        result[:live_heads, :],
+                        numer[token, source_head : source_head + live_heads, :],
+                    )
+            else:
+                T.copy(acc, numer[token, h, head_tile, split, sub, :, :])
+                T.copy(peak, stats[token, h, head_tile, split, sub, 0, :])
+                T.copy(den, stats[token, h, head_tile, split, sub, 1, :])
 
-    return tilelang.compile(main, target="ascend", out_idx=[-2, -1])
+    return tilelang.compile(main, target="ascend", out_idx=-1 if direct_output else [-2, -1])
 
 
 @functools.lru_cache(maxsize=64)
@@ -578,7 +801,8 @@ def _short_merge(heads, hk, dim, dtype, splits, sinks):
 @functools.lru_cache(maxsize=32)
 def _unpage_fp8(batch, hk, dim, page, tile, dtype):
     """Gather raw E4M3 page rows into exactly representable Cube operands."""
-    unit = math.gcd(16, page)
+    wide = (hk, dim, page, tile, dtype) == (8, 256, 64, 128, "float16")
+    unit = 64 if wide else math.gcd(16, page)
     total = T.dynamic("physical_rows")
     pages = T.dynamic("page_width")
     cap = T.dynamic("capacity")
@@ -605,7 +829,14 @@ def _unpage_fp8(batch, hk, dim, page, tile, dtype):
             kf = T.reshape(ko, (unit * dim,))
             vf = T.reshape(vo, (unit * dim,))
             limit = T.ceildiv(pages * page, tile) * (tile // unit)
-            for job in T.serial(core, batch * limit * hk, 64):
+            if wide:
+                T.annotate_buffer_versions({k8: 2, v8: 2, ko: 2, vo: 2})
+            for job in T.serial(
+                core,
+                batch * limit * hk,
+                64,
+                annotations={"multi_buffer_eligible": [k8, v8, ko, vo]} if wide else {},
+            ):
                 b = job // (hk * limit)
                 head = job % hk
                 row = job // hk % limit * unit
@@ -613,8 +844,16 @@ def _unpage_fp8(batch, hk, dim, page, tile, dtype):
                 if row < T.ceildiv(length, tile) * tile:
                     n = T.min(unit, T.max(0, length - row))
                     if n < unit:
-                        T.fill(kw, T.uint32(0))
-                        T.fill(vw, T.uint32(0))
+                        if wide:
+                            with T.SimdVF():
+                                full = T.simd.pset(32)
+                                zero = T.simd.vdup(T.uint32(0), "uint32", full)
+                                for stripe in T.serial(unit * dim // 256):
+                                    T.simd.vsts(kw[stripe * 64], zero, full, dist="NORM_B32")
+                                    T.simd.vsts(vw[stripe * 64], zero, full, dist="NORM_B32")
+                        else:
+                            T.fill(kw, T.uint32(0))
+                            T.fill(vw, T.uint32(0))
                     if n > 0:
                         src = table[b, row // page] * page + row % page
                         T.copy(k[src : src + n, head, :], k8[:n, :])
@@ -898,7 +1137,21 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
             and dim in (64, 128, 256)
             and 4 * capacity * g * dim <= 3 * 1024**3
         ):
-            bm, bn = (64 if dim > 128 else 32), 128
+            bn = 128
+            if dim > 128:
+                bm = _wide_query_rows(dim, h, g, tq, b, self.dtype_str, c.is_causal)
+            elif (
+                dim == 128
+                and h == 32
+                and g == 8
+                and tq >= (96 if q8 else 128) * b
+                and c.is_causal
+                and c.window_size_left == c.window_size_right == -1
+                and not c.softcap
+                and sinks is None
+            ):
+                # One group shares K and V across four adjacent query heads.
+                bm = 128
             qgroups = h if dim > 128 else g
             ck = _prefix(b)(cache_seqlens)
             off = _layout(b, h // qgroups, bm, bn)(cq, ck)
@@ -978,6 +1231,53 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
                 max(1, (128 + tq * g - 1) // (tq * g)),
                 (pages * ps + bn_short - 1) // bn_short,
             )
+            # With a full wave of KV groups, keep Q in L0A across pages.
+            # One partition also avoids writing partial results for a second pass.
+            decode = (
+                not q8
+                and not k8
+                and tq == b
+                and g == 8
+                and c.is_causal
+                and c.window_size_left == c.window_size_right == -1
+                and not c.softcap
+            )
+            plain = decode and compute_dtype == torch.float16 and dim == 128 and sinks is None
+            capacity = ps * pages
+            reuse_query = (
+                plain
+                and capacity == 4096
+                and (
+                    (b == 8 and group == 8 and ps in (64, 256))
+                    or (b == 4 and group == 16 and ps == 256)
+                )
+            ) or (
+                decode
+                and compute_dtype == torch.bfloat16
+                and sinks is not None
+                and (b, group, dim, ps, capacity) == (8, 8, 64, 64, 2048)
+            )
+            if reuse_query or (plain and (b, group, ps, capacity) == (8, 4, 64, 32768)):
+                splits = 1
+            direct_output = (
+                splits == 1
+                and sinks is None
+                and (
+                    reuse_query
+                    or _resident_page_query(
+                        group,
+                        dim,
+                        ps,
+                        compute_name,
+                        q8,
+                        k8,
+                        c.is_causal,
+                        c.window_size_left,
+                        c.window_size_right,
+                        c.softcap,
+                    )
+                )
+            )
             fn = _short_partials(
                 b,
                 h,
@@ -994,12 +1294,18 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
                 c.softcap or 0.0,
                 c.sm_scale,
                 splits,
+                direct_output,
+                reuse_query=reuse_query,
             )
             bm = 32
             padded_heads = (group + bm - 1) // bm * bm
             bytes_per_token = g * splits * padded_heads * (dim + 2) * 4
             chunk = max(1, (128 * 1024**2) // bytes_per_token)
-            merge = _short_merge(h, g, dim, self.dtype_str, splits, sinks is not None)
+            merge = (
+                None
+                if direct_output
+                else _short_merge(h, g, dim, self.dtype_str, splits, sinks is not None)
+            )
             outs = []
             for origin in range(0, tq, chunk):
                 part = q[origin : origin + chunk]
@@ -1016,6 +1322,9 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
                 if k8:
                     args.extend((k_scale, v_scale))
                 args.append(origin)
+                if direct_output:
+                    outs.append(fn(*args))
+                    continue
                 num, stats = fn(*args)
                 outs.append(merge(num, stats, sinks) if sinks is not None else merge(num, stats))
             return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
@@ -1025,6 +1334,63 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
         if (tq >= 4 * b or rot) and 2 * capacity * g * dim * q.element_size() <= (
             3 * 1024**3 if not k8 and dim > 128 and capacity <= 2 * total else 512 * 1024**2
         ):
+            if (
+                not k8
+                and not q8
+                and not c.is_fp8
+                and rot == 64
+                and not interleaved
+                and dim == 256
+                and (h, g) == (32, 8)
+                and ps == 64
+                and c.is_causal
+                and not c.softcap
+                and c.window_size_left == c.window_size_right == -1
+                and sinks is None
+                and tq >= 128 * b
+                and q.dtype == k_pool.dtype == v_pool.dtype == compute_dtype == torch.float16
+                and c.dtype == torch.float16
+                and c.sm_scale == dim**-0.5
+            ):
+                off = _layout(b, 1, 128, 128)(cq, ck)
+                packed_q = _pack(b, h, h, dim, 128, compute_name, False, "q", rot, False)(
+                    q, cq, ck, off, rope_cos, rope_sin
+                )
+                # Each logical sequence rounds its own final KV tile up to 128.
+                cap = ((capacity + 127) // 128 + b) * 128
+                keys = torch.empty((g, cap, dim), device=q.device, dtype=compute_dtype)
+                values = torch.empty_like(keys)
+                gather = _gather_rotary_pages(b, g, compute_name)
+                gather(
+                    k_pool.reshape(total, g * dim),
+                    v_pool.reshape(total, g * dim),
+                    cache_seqlens,
+                    page_table,
+                    off,
+                    rope_cos,
+                    rope_sin,
+                    keys.view(g, -1),
+                    values.view(g, -1),
+                )
+                run = _attention(
+                    b,
+                    h,
+                    h,
+                    dim,
+                    compute_name,
+                    True,
+                    -1,
+                    -1,
+                    dim**-0.5,
+                    0.0,
+                    False,
+                    128,
+                    128,
+                    packed_kh=g,
+                )
+                out = q.new_empty(q.shape, dtype=compute_dtype)
+                run(packed_q, keys, values, cq, ck, off, out)
+                return out
             raw_dtype = torch.uint8 if k8 else k_pool.dtype
             keys = torch.empty((capacity, g, dim), device=q.device, dtype=raw_dtype)
             values = torch.empty_like(keys)

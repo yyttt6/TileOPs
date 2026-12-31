@@ -38,6 +38,8 @@ def recurrent(
     cols = 16 if N * HV < 16 else 32
     if S == 1 and not packed and N * HV >= 32:
         cols = min(tilelang.next_power_of_2(V), 64 if N * HV < 64 else 128)
+    if S == 1 and not packed and K == V == 128 and N * HV == 8 and norm and beta_sigmoid:
+        cols = 32
     kp = tilelang.next_power_of_2(K)
     tiles = (V + cols - 1) // cols
     jobs = N * HV * tiles
@@ -219,7 +221,7 @@ class AscendGDNKernel(Kernel, GDNFwdInterface):
             and initial_state is not None
             and c.dtype in (torch.float16, torch.bfloat16)
             and c.dim_k == c.dim_v == 128
-            and c.batch * c.value_heads >= 1024
+            # A partial wave also benefits from two independent 64-column state panels.
             and c.value_heads % c.heads == 0
             and c.value_heads % 16 == 0
             and c.value_heads <= 64

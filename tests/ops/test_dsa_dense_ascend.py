@@ -223,3 +223,34 @@ def test_ascend_dsa_dense_d576_counts_and_repeated_strided_launch(seq, topk):
         )
         result = checks["tileops"]
         assert result.checked_outputs == result.total_outputs == 1, result.unchecked_reason
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(("heads", "tail", "topk"), [(64, 0, 512), (128, 64, 2048)])
+def test_ascend_dsa_dense_large_batch_compaction(heads, tail, topk):
+    """Exercise the FP32 sort path across lane boundaries and changing causal cutoffs."""
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend sparse attention")
+    seq, kv_len = 2048, 32768 if tail else 8192
+    start = kv_len - seq
+    q = torch.zeros((1, seq, heads, 512 + tail), device=device, dtype=torch.bfloat16)
+    kv = torch.full((1, kv_len, 1, 512 + tail), 2.0, device=device, dtype=q.dtype)
+    kv[:, 0].zero_()
+    ids = torch.full((1, seq, 1, topk), kv_len, dtype=torch.int32)
+    cutoff = torch.arange(start, kv_len, dtype=torch.int32)
+    ids[0, :, 0, :65] = 0
+    ids[0, :, 0, 65] = cutoff
+    ids[0, :, 0, 66] = cutoff + 1
+    ids[:, ::3] = kv_len
+    index = ids.to(device)
+    op = DSADenseFwdOp(dim_tail=tail, stride_kv=1, q_start_index_s=start)
+    # With zero queries the two distinct visible values have equal weight.
+    expected = torch.ones((1, seq, heads, 512), dtype=q.dtype, device=device)
+    expected[:, ::3].zero_()
+    torch.testing.assert_close(op(q, kv, index), expected, rtol=0, atol=0)
+    torch.testing.assert_close(index.cpu(), ids, rtol=0, atol=0)
+    index.fill_(kv_len)
+    index[..., -1] = 1
+    expected.fill_(2)
+    torch.testing.assert_close(op(q, kv, index), expected, rtol=0, atol=0)

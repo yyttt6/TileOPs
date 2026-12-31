@@ -52,10 +52,16 @@ def select_kernel(call, cube_cores):
     if not (call.batch and call.max_seqlen_q and call.heads):
         return "empty", {}
     if call.return_lse:
-        if (call.is_causal and not call.softcap and call.dim in (64, 128)
-                and call.max_seqlen_q % 128 == 0 and call.seqlen_kv % 128 == 0
-                and call.seqlen_kv >= call.max_seqlen_q and call.window_size_left in (-1,127)
-                and call.window_size_right == -1):
+        if (
+            call.is_causal
+            and not call.softcap
+            and call.dim in (64, 128)
+            and call.max_seqlen_q % 128 == 0
+            and call.seqlen_kv % 128 == 0
+            and call.seqlen_kv >= call.max_seqlen_q
+            and call.window_size_left in (-1, 127)
+            and call.window_size_right == -1
+        ):
             return "prefill-query-major", dict(num_cores=cube_cores)
         # The general packing path handles ragged lengths, windows and softcap.
         return "packed-attention", dict(kv_view=False)
@@ -747,9 +753,18 @@ def prefill_query_major(call, num_cores, packed=False):
     assert num_cores > 0
     BR, BC, ROWS, VL, D, D0 = 128, 128, 64, 64, call.dim, call.dim
     M_TILES = q_len // BR
-    # Head-first order lets each packed request spread long causal rows across
-    # cores even when the number of Q tiles divides the grid size.
-    interleave_heads = packed or call.has_sinks
+    # With one or more whole head groups per grid, each core can
+    # visit every causal query tile instead of repeating a fixed prefix.
+    balance_lse = (
+        not packed
+        and call.return_lse
+        and window_left < 0
+        and D == 128
+        and q_len == kv_len
+        and num_heads % num_cores == 0
+    )
+    balance_packed = packed and D == 128
+    interleave_heads = call.has_sinks or balance_lse or balance_packed
     TILE_STRIDE = num_heads if interleave_heads else 1
     HEAD_STRIDE = 1 if interleave_heads else M_TILES
     TASKS = batch_size * num_heads * M_TILES
@@ -1009,8 +1024,19 @@ def prefill_query_major(call, num_cores, packed=False):
 
     @T.macro
     def diagonal_softmax(
-        score, prob, maximum, denominator, alpha, old_max, row_sum,
-        task, sequence, sid, first, masked, qk_offset,
+        score,
+        prob,
+        maximum,
+        denominator,
+        alpha,
+        old_max,
+        row_sum,
+        task,
+        sequence,
+        sid,
+        first,
+        masked,
+        qk_offset,
     ):
         # On the last aligned causal block the diagonal starts at column zero.
         # DINTLV splits the visible prefix into ceil(n / 2) even and floor(n / 2)
@@ -1155,8 +1181,24 @@ def prefill_query_major(call, num_cores, packed=False):
         return count
 
     @T.macro
-    def execute(Q, K, V, Sinks, O, LSE, cid, q_origin, kv_origin,
-                q_len, kv_len, M_TILES, HEAD_STRIDE, TASKS, PREFIX, delta):
+    def execute(
+        Q,
+        K,
+        V,
+        Sinks,
+        O,
+        LSE,
+        cid,
+        q_origin,
+        kv_origin,
+        q_len,
+        kv_len,
+        M_TILES,
+        HEAD_STRIDE,
+        TASKS,
+        PREFIX,
+        delta,
+    ):
         T.assume(q_len > 0)
         T.assume(kv_len > 0)
         T.assume(batch_size > 0)
@@ -1233,24 +1275,34 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.copy(
                             V[
                                 batch,
-                                kv_base + ((
-                                    kv
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                kv_base
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
                                     )
-                                )
-                                * BC) : kv_base + ((
-                                    kv
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                    * BC
+                                ) : kv_base
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
+                                        + 1
                                     )
-                                    + 1
-                                )
-                                * BC),
+                                    * BC
+                                ),
                                 head // group,
                                 :,
                             ],
@@ -1289,24 +1341,30 @@ def prefill_query_major(call, num_cores, packed=False):
                     T.copy(
                         K[
                             batch,
-                            kv_base + ((
-                                kk
-                                + (
-                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
+                            kv_base
+                            + (
+                                (
+                                    kk
+                                    + (
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
+                                        if window_left >= 0
+                                        else 0
+                                    )
                                 )
-                            )
-                            * BC) : kv_base + ((
-                                kk
-                                + (
-                                    T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
+                                * BC
+                            ) : kv_base
+                            + (
+                                (
+                                    kk
+                                    + (
+                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
+                                        if window_left >= 0
+                                        else 0
+                                    )
+                                    + 1
                                 )
-                                + 1
-                            )
-                            * BC),
+                                * BC
+                            ),
                             head // group,
                             :,
                         ],
@@ -1364,24 +1422,34 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.copy(
                             V[
                                 batch,
-                                kv_base + ((
-                                    kv
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                kv_base
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
                                     )
-                                )
-                                * BC) : kv_base + ((
-                                    kv
-                                    + (
-                                        T.max(0, query_row(tile, M_TILES) + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                    * BC
+                                ) : kv_base
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0, query_row(tile, M_TILES) + PREFIX - window_blocks
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
+                                        + 1
                                     )
-                                    + 1
-                                )
-                                * BC),
+                                    * BC
+                                ),
                                 head // group,
                                 :,
                             ],
@@ -1575,21 +1643,32 @@ def prefill_query_major(call, num_cores, packed=False):
                                 full = S.pset(32)
                                 m = S.vld(maximum[output_task % pv_lag, 0], "NORM")
                                 d = S.vld(denominator[output_task % pv_lag, 0], "NORM")
-                                S.vsts(row_lse[0], S.vadd(m, S.vln(d, full), full), full, "NORM_B32")
+                                S.vsts(
+                                    row_lse[0], S.vadd(m, S.vln(d, full), full), full, "NORM_B32"
+                                )
                         T.ascend_set_flag("V_MTE3", 2)
                         T.ascend_wait_flag("V_MTE3", 2)
                         T.copy(
                             output,
                             O[
                                 batch,
-                                q_base + (mt * BR + sid * ROWS) : q_base + (mt * BR + (sid + 1) * ROWS),
+                                q_base + (mt * BR + sid * ROWS) : q_base
+                                + (mt * BR + (sid + 1) * ROWS),
                                 head,
                                 :,
                             ],
                             l2_cache_ctrl=0,
                         )
                         if call.return_lse:
-                            T.copy(row_lse, LSE[batch, head, q_base + (mt*BR+sid*ROWS):q_base + (mt*BR+(sid+1)*ROWS)])
+                            T.copy(
+                                row_lse,
+                                LSE[
+                                    batch,
+                                    head,
+                                    q_base + (mt * BR + sid * ROWS) : q_base
+                                    + (mt * BR + (sid + 1) * ROWS),
+                                ],
+                            )
                         T.ascend_set_flag("MTE3_V", 2)
                         okv = 0
                         output_task += 1
@@ -1740,8 +1819,25 @@ def prefill_query_major(call, num_cores, packed=False):
                     jobs = num_heads * mt * count
                     delta = T.if_then_else(runs == 1, (k1 - k0) // BC, 0) if paired else 0
                     if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
-                        execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
-                                mt, HEAD_STRIDE, jobs, (sk - sq) // BC + 1, delta)
+                        execute(
+                            Q,
+                            K,
+                            V,
+                            Sinks,
+                            O,
+                            None,
+                            cid,
+                            qstart,
+                            kstart,
+                            sq,
+                            sk,
+                            mt,
+                            1 if interleave_heads else mt,
+                            jobs,
+                            (sk - sq) // BC + 1,
+                            delta,
+                        )
+
         return ragged
 
     @T.prim_func
@@ -1754,8 +1850,24 @@ def prefill_query_major(call, num_cores, packed=False):
         LSE: T.Tensor((batch_size, num_heads, q_len), "float32") if call.return_lse else None,
     ):
         with T.Kernel(num_cores) as cid:
-            execute(Q, K, V, Sinks, O, LSE, cid, 0, 0, q_len, kv_len, M_TILES,
-                    HEAD_STRIDE, TASKS, PREFIX, 0)
+            execute(
+                Q,
+                K,
+                V,
+                Sinks,
+                O,
+                LSE,
+                cid,
+                0,
+                0,
+                q_len,
+                kv_len,
+                M_TILES,
+                HEAD_STRIDE,
+                TASKS,
+                PREFIX,
+                0,
+            )
 
     return main
 
@@ -2006,10 +2118,14 @@ def attention_merge(call, cube_cores, splits):
                                     Sinks[h] == T.infinity("float32"), 0, numerator / denominator
                                 )
                             elif call.return_lse:
-                                O[b, q, h, d] = T.if_then_else(denominator > 0, numerator / denominator, 0)
+                                O[b, q, h, d] = T.if_then_else(
+                                    denominator > 0, numerator / denominator, 0
+                                )
                                 if d == 0:
                                     LSE[b, h, q] = T.if_then_else(
-                                        denominator > 0, m + T.log(denominator), -T.infinity("float32")
+                                        denominator > 0,
+                                        m + T.log(denominator),
+                                        -T.infinity("float32"),
                                     )
                             else:
                                 O[b, q, h, d] = numerator / denominator
@@ -2074,7 +2190,7 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
             self.fused = tilelang.compile(
                 prefill_query_major(call, **options),
                 target="ascend",
-                out_idx=[4,5] if call.return_lse else -1,
+                out_idx=[4, 5] if call.return_lse else -1,
                 pass_configs=pass_configs(),
             )
             return
@@ -2121,7 +2237,9 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
         if variant == "empty":
             output = torch.empty_like(q, dtype=call.dtype)
             if call.return_lse:
-                return output, q.new_empty((q.shape[0], call.heads, q.shape[1]), dtype=torch.float32)
+                return output, q.new_empty(
+                    (q.shape[0], call.heads, q.shape[1]), dtype=torch.float32
+                )
             return output
         if variant == "decode-multibuffer":
             if call.has_sinks:

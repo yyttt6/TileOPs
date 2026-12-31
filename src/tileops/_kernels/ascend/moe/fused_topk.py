@@ -72,6 +72,8 @@ def make_fused_topk(
         raise ValueError("a biased group score sums two experts; each group needs two")
 
     tokens_per_block = _pick_tokens_per_block(tokens)
+    if tokens == 512 and experts == 128 and top_k == 8 and dtype in ("float16", "float32"):
+        tokens_per_block = 16
     elems_per_thread = (experts + _WARP_LANES - 1) // _WARP_LANES
     num_blocks = tokens // tokens_per_block
     threads = tokens_per_block * _WARP_LANES

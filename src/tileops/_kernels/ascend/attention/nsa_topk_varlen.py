@@ -33,14 +33,12 @@ _CONFIGURATIONS = (
 # (batch, c_seq_len, heads, heads_kv, dim, chunk_num, selected_blocks, block_size, scale),
 # so the profile keeps indices 2, 3, 4, 6, 7 and 8, deduplicated in order.
 _PROFILES = tuple(
-    dict.fromkeys(
-        (row[2], row[3], row[4], row[6], row[7], row[8]) for row in _CONFIGURATIONS
-    )
+    dict.fromkeys((row[2], row[3], row[4], row[6], row[7], row[8]) for row in _CONFIGURATIONS)
 )
 
 # Compressed chunks one binary can rank. Buffers are sized to this capacity, so a
 # shorter compressed history costs a larger footprint but never a recompilation.
-chunk_capacity = 256
+CHUNK_CAPACITY = 256
 
 # Packed tokens one binary can rank. The step count is a lexical constant derived
 # from this capacity (see the builder), so calls pick the smallest bucket that holds
@@ -85,7 +83,7 @@ def _make_nsa_topk_varlen_kernel(
     assert dtype in ("float16", "bfloat16")
     assert num_blocks > 0
     group = heads // heads_kv
-    chunk_pad = chunk_capacity
+    chunk_pad = CHUNK_CAPACITY
     tokens = T.dynamic("tokens")
     chunk_num = T.dynamic("chunk_num")
     # Compact request-local pairs keep both vectors busy without assigning one
@@ -93,11 +91,6 @@ def _make_nsa_topk_varlen_kernel(
     # The bound adds at most batch // 2 empty tasks when all lengths are even.
     pair_bound = (tokens + batch) // 2
     tasks = pair_bound * heads_kv
-    # The step count and the grid must be lexical constants: with a symbolic
-    # bound, InsertSync cannot prove the two AIVs touch disjoint regions and
-    # rejects the kernel (`uncovered AIV1.V -> AIV0.V dependency`). A capacity
-    # bound keeps one binary per profile at the cost of empty tail steps, which
-    # the `task < tasks` guard already skips.
     # The step count and the grid must be lexical constants: with a symbolic bound,
     # InsertSync cannot prove the two AIVs touch disjoint regions and rejects the
     # kernel (`uncovered AIV1.V -> AIV0.V dependency`). The capacity bound costs only
@@ -254,33 +247,27 @@ def _make_nsa_topk_varlen_kernel(
             with T.SimdVF():
                 full = T.simd.pset(32, "PAT_ALL")
                 negative_infinity = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                priority_score = T.simd.vdup(T.cast(group, "float32"), "float32", full)
-                zero = T.simd.vdup(T.float32(0.0), "float32", full)
                 for part in T.serial(width // 64):
                     ids = T.simd.vci(part * 64, "int32")
-                    visible = T.simd.vcmps(ids, T.cast(candidates, "int32"), full, op="lt")
-                    previous = T.simd.vcmps(ids, T.cast(current, "int32"), visible, op="lt")
+                    # The three priority blocks are emitted separately. For
+                    # the other closed blocks, rank the unmodified sum.
+                    positive = T.simd.vcmps(ids, T.int32(0), full, op="gt")
+                    interior = T.simd.vcmps(ids, T.cast(current - 1, "int32"), positive, op="lt")
                     value = T.simd.alloc_var("float32")
                     value = T.simd.vdup(T.float32(0.0), "float32", full)
                     for g in T.serial(group):
                         lse = T.simd.vld(row_maximum[g], dist="BRC_B32")
                         score = T.simd.vld(scores[g, part * 64])
                         probability = T.simd.vexpdif(score, lse, full)
-                        value = T.simd.vadd(value, T.simd.vsel(probability, zero, previous), full)
-                    first = T.simd.vcmps(ids, T.int32(0), full, op="eq")
-                    preceding = T.simd.vcmps(ids, T.cast(current - 1, "int32"), full, op="eq")
-                    present = T.simd.vcmps(ids, T.cast(current, "int32"), full, op="eq")
-                    value = T.simd.vsel(priority_score, value, first)
-                    value = T.simd.vsel(priority_score, value, preceding)
-                    value = T.simd.vsel(priority_score, value, present)
+                        value = T.simd.vadd(value, probability, full)
                     T.simd.vsts(
                         importance[0, part * 64],
-                        T.simd.vsel(value, negative_infinity, visible),
+                        T.simd.vsel(value, negative_infinity, interior),
                         full,
                     )
 
-            # Rank the whole candidate window in one VF. Its scores stay in
-            # registers across all selections, including stable tied-ID removal.
+            # Rank the remaining candidates in one VF. Keep their scores in
+            # registers across selections, breaking equal scores by lowest ID.
             with T.SimdVF():
                 mask = T.simd.pset(32, "PAT_ALL")
                 one = T.simd.pset(32, "PAT_VL1")
@@ -294,50 +281,64 @@ def _make_nsa_topk_varlen_kernel(
                     importance3 = T.simd.alloc_var("float32")
                     importance2 = T.simd.vld(importance[0, 128])
                     importance3 = T.simd.vld(importance[0, 192])
-                sentinel = T.simd.vdup(T.int32(width), "int32", mask)
                 negative_infinity = T.simd.vdup(-T.infinity("float32"), "float32", mask)
-                for rank in T.serial(T.min(selected_blocks, candidates)):
-                    top = T.simd.vcmax(importance0, mask)
+                rank_ids0 = T.simd.vci(0, "int32")
+                if width >= 128:
+                    rank_ids1 = T.simd.vci(64, "int32")
+                if width >= 256:
+                    rank_ids2 = T.simd.vci(128, "int32")
+                    rank_ids3 = T.simd.vci(192, "int32")
+                # vcmax stores the maximum and its first lane index together.
+                # Compare segment maxima strictly to retain the earliest tied ID.
+                second = T.simd.vdup(T.uint32(1), "uint32", mask)
+                # The first, preceding and current chunks all have weight
+                # equal to the group size. No other importance can exceed it.
+                T.simd.vsts(selected[0], rank_ids0, one, dist="ONEPT_B32", extent=1)
+                prev_id = T.simd.vdup(T.cast(current - 1, "int32"), "int32", mask)
+                cur_id = T.simd.vdup(T.cast(current, "int32"), "int32", mask)
+                T.simd.vsts(selected[1], prev_id, one, dist="ONEPT_B32", extent=1)
+                T.simd.vsts(selected[2], cur_id, one, dist="ONEPT_B32", extent=1)
+                for rank in T.serial(3, T.min(selected_blocks, candidates)):
+                    winner = T.simd.vcmax(importance0, mask)
+                    lowest = T.simd.vselr(T.reinterpret(winner, "int32x64"), second)
+                    top = T.simd.vdupv(winner, mask)
                     if width >= 128:
-                        top = T.simd.vmax(top, T.simd.vcmax(importance1, mask), mask)
+                        segment = T.simd.vcmax(importance1, mask)
+                        value = T.simd.vdupv(segment, mask)
+                        index = T.simd.vselr(T.reinterpret(segment, "int32x64"), second)
+                        absolute = T.simd.vadds(index, T.int32(64), mask)
+                        higher = T.simd.vcmp(value, top, mask, op="gt")
+                        lowest = T.simd.vsel(absolute, lowest, higher)
+                        top = T.simd.vmax(top, value, mask)
                     if width >= 256:
-                        top = T.simd.vmax(top, T.simd.vcmax(importance2, mask), mask)
-                        top = T.simd.vmax(top, T.simd.vcmax(importance3, mask), mask)
-                    top = T.simd.vdupv(top, mask)
-                    ids = T.simd.vci(T.int32(0), "int32")
-                    tied = T.simd.vcmp(importance0, top, mask, op="eq")
-                    lowest = T.simd.vcmin(T.simd.vsel(ids, sentinel, tied), mask)
-                    if width >= 128:
-                        ids = T.simd.vci(T.int32(64), "int32")
-                        tied = T.simd.vcmp(importance1, top, mask, op="eq")
-                        lowest = T.simd.vmin(
-                            lowest, T.simd.vcmin(T.simd.vsel(ids, sentinel, tied), mask), mask
-                        )
+                        segment = T.simd.vcmax(importance2, mask)
+                        value = T.simd.vdupv(segment, mask)
+                        index = T.simd.vselr(T.reinterpret(segment, "int32x64"), second)
+                        absolute = T.simd.vadds(index, T.int32(128), mask)
+                        higher = T.simd.vcmp(value, top, mask, op="gt")
+                        lowest = T.simd.vsel(absolute, lowest, higher)
+                        top = T.simd.vmax(top, value, mask)
                     if width >= 256:
-                        ids = T.simd.vci(T.int32(128), "int32")
-                        tied = T.simd.vcmp(importance2, top, mask, op="eq")
-                        lowest = T.simd.vmin(
-                            lowest, T.simd.vcmin(T.simd.vsel(ids, sentinel, tied), mask), mask
-                        )
-                        ids = T.simd.vci(T.int32(192), "int32")
-                        tied = T.simd.vcmp(importance3, top, mask, op="eq")
-                        lowest = T.simd.vmin(
-                            lowest, T.simd.vcmin(T.simd.vsel(ids, sentinel, tied), mask), mask
-                        )
+                        segment = T.simd.vcmax(importance3, mask)
+                        value = T.simd.vdupv(segment, mask)
+                        index = T.simd.vselr(T.reinterpret(segment, "int32x64"), second)
+                        absolute = T.simd.vadds(index, T.int32(192), mask)
+                        higher = T.simd.vcmp(value, top, mask, op="gt")
+                        lowest = T.simd.vsel(absolute, lowest, higher)
+                        top = T.simd.vmax(top, value, mask)
                     T.simd.vsts(selected[rank], lowest, one, dist="ONEPT_B32", extent=1)
-                    lowest = T.simd.vdupv(lowest, mask)
-                    ids = T.simd.vci(0, "int32")
+                    ids = rank_ids0
                     removed = T.simd.vcmp(ids, lowest, mask, op="eq")
                     importance0 = T.simd.vsel(negative_infinity, importance0, removed)
                     if width >= 128:
-                        ids = T.simd.vci(64, "int32")
+                        ids = rank_ids1
                         removed = T.simd.vcmp(ids, lowest, mask, op="eq")
                         importance1 = T.simd.vsel(negative_infinity, importance1, removed)
                     if width >= 256:
-                        ids = T.simd.vci(128, "int32")
+                        ids = rank_ids2
                         removed = T.simd.vcmp(ids, lowest, mask, op="eq")
                         importance2 = T.simd.vsel(negative_infinity, importance2, removed)
-                        ids = T.simd.vci(192, "int32")
+                        ids = rank_ids3
                         removed = T.simd.vcmp(ids, lowest, mask, op="eq")
                         importance3 = T.simd.vsel(negative_infinity, importance3, removed)
             # Pair compaction gives token = 2 * pair - odd_prefix, with
@@ -434,9 +435,9 @@ def _make_nsa_topk_varlen_kernel(
                             T.ceildiv(end - begin, block_size),
                         )
                         candidates = T.min(position // block_size + 1, request_chunks)
-                        if candidates <= 3:
-                            # All visible blocks are mandatory priority blocks.
-                            # Their importance is exactly group, independent of QK.
+                        if candidates <= 4:
+                            # At four candidates the sole non-priority block is 1.
+                            # The priority scores tie at the maximum group size.
                             with T.SimtVF(threads=128):
                                 for rank in T.Parallel(selected_blocks):
                                     if token + sid < end:
@@ -446,7 +447,15 @@ def _make_nsa_topk_varlen_kernel(
                                             + sid,
                                             kv_head,
                                             rank,
-                                        ] = T.if_then_else(rank < candidates, rank, -1)
+                                        ] = T.if_then_else(
+                                            rank < candidates,
+                                            T.if_then_else(
+                                                (candidates == 4) & (rank > 0),
+                                                T.if_then_else(rank == 3, 1, rank + 1),
+                                                rank,
+                                            ),
+                                            -1,
+                                        )
                         else:
                             width = T.if_then_else(
                                 candidates <= 64, 64, T.if_then_else(candidates <= 128, 128, 256)
@@ -597,9 +606,9 @@ class AscendNSATopKVarlenKernel(Kernel, NSATopKFwdInterface):
                 f"requires at most {_TOKEN_BUCKETS[-1]} packed tokens per call; "
                 f"this call has {call.c_seq_len}"
             )
-        if call.chunk_num > chunk_capacity:
+        if call.chunk_num > CHUNK_CAPACITY:
             return (
-                f"requires at most {chunk_capacity} compressed chunks; "
+                f"requires at most {CHUNK_CAPACITY} compressed chunks; "
                 f"this call has {call.chunk_num}"
             )
         return super().refusal(call)

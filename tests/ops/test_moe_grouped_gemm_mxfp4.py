@@ -859,3 +859,14 @@ def test_mxfp4_grouped_gemm_takes_bulk_tables_under_the_tma_bound() -> None:
     assert _smem_bytes(128, 128, 7, 1, scale_k, True) <= smem_limit
     assert not _uses_tables(128, 128, 7, 1, scale_k, smem_limit)
     assert _uses_tables(64, 128, 4, 1, scale_k, smem_limit)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("dtype_case", [_E8M0, _F32])
+def test_ascend_mxfp4_weight_panels(dtype_case):
+    """Decode across panel boundaries while preserving inactive expert rows."""
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("Ascend MXFP4 grouped GEMM regression")
+    workload = _workload(64, dtype_case, E=3, N=4096, K=2048)
+    op = MoEGroupedGEMMMXFP4FwdOp(MaskedLayoutSpec(max_m=64))
+    run_into_guarded_out(op, workload, *with_counts(workload, [0, 1, 63]))

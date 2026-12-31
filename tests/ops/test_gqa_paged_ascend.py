@@ -87,3 +87,59 @@ def test_ascend_paged_ragged_padding_preserves_causal_positions():
         vd.copy_(v)
         actual = op(qd, kd, vd, table, lengths, bounds)
         torch.testing.assert_close(actual.cpu(), expected, rtol=0.012, atol=0.004)
+
+
+@pytest.mark.parametrize(
+    "batch,heads,page,capacity,dim",
+    [
+        pytest.param(8, 64, 64, 4096, 128, marks=pytest.mark.smoke),
+        pytest.param(8, 32, 64, 32768, 128, marks=pytest.mark.full),
+        pytest.param(8, 64, 16, 4096, 128, marks=pytest.mark.full),
+        pytest.param(8, 64, 256, 4096, 128, marks=pytest.mark.full),
+        pytest.param(4, 128, 256, 4096, 128, marks=pytest.mark.full),
+        pytest.param(8, 64, 64, 2048, 64, marks=pytest.mark.full),
+    ],
+)
+def test_ascend_paged_single_partition(batch, heads, page, capacity, dim):
+    """Exercise empty requests, a partial last tile, page reordering and sink logits."""
+    dev = torch.device(run_device())
+    if dev.type != "npu":
+        pytest.skip("Ascend paged decode regression")
+    torch.manual_seed(483)
+    hk = 8
+    dtype = torch.bfloat16 if dim == 64 else torch.float16
+    sinks = torch.linspace(-2.0, 7.0, heads) if dim == 64 else None
+    q = torch.randn(batch, heads, dim, dtype=dtype)
+    width = capacity // page
+    lengths = [0, 63, 65, 257, 1, 64, 127, 511][:batch]
+    pool = (max(lengths) + page - 1) // page
+    table = torch.zeros((batch, width), dtype=torch.int32)
+    table[:, :pool] = torch.arange(batch * pool).flip(0).view(batch, pool)
+    k = torch.randn(batch * pool, page, hk, dim, dtype=dtype)
+    v = torch.randn_like(k)
+    expected = torch.zeros_like(q)
+    for b, n in enumerate(lengths):
+        ids = table[b, :pool].long()
+        tail = torch.arange(n, pool * page)
+        k[ids[tail // page], tail % page] = torch.nan
+        v[ids[tail // page], tail % page] = torch.nan
+        if n == 0:
+            continue
+        keys = k[ids].flatten(0, 1)[:n].float().repeat_interleave(heads // hk, 1)
+        values = v[ids].flatten(0, 1)[:n].float().repeat_interleave(heads // hk, 1)
+        scores = torch.einsum("hd,khd->hk", q[b].float(), keys) * dim**-0.5
+        if sinks is not None:
+            scores = torch.cat((scores, sinks[:, None]), dim=1)
+        expected[b] = torch.einsum("hk,khd->hd", scores.softmax(-1)[:, :n], values)
+    args = (
+        q,
+        k,
+        v,
+        table,
+        torch.tensor(lengths, dtype=torch.int32),
+        torch.arange(batch + 1, dtype=torch.int32),
+    )
+    actual = GQAPagedFwdOp(is_causal=True)(
+        *(x.to(dev) for x in args), sinks=sinks.to(dev) if sinks is not None else None
+    )
+    torch.testing.assert_close(actual.cpu(), expected, atol=0.008, rtol=0.012)

@@ -70,6 +70,28 @@ def _merge_partials(q_len, kv_len, cores):
     return merge
 
 
+# Matrix and vector work retain the two-stage pipeline. The third L1
+# slot lets the next K/V transfer start before the older tile is retired.
+_TRIPLE_BUFFER_SHAPES = frozenset(
+    {
+        (4096, 4096),
+        (8192, 16384),
+        (32768, 32768),
+        (65536, 65536),
+    }
+)
+
+
+def _kv_slots(q_len, kv_len, cores, split):
+    # A 56 by 56 tile grid gives each core exactly 98 key visits.
+    # Keep the third K/V load in flight across split boundaries.
+    if cores == 32 and split and (q_len, kv_len) == (7168, 7168):
+        return 3
+    if cores == 32 and not split and (q_len, kv_len) in _TRIPLE_BUFFER_SHAPES:
+        return 3
+    return 2
+
+
 @lru_cache(maxsize=32)
 def _compile_mha(q_len, kv_len, num_blocks):
     """Build a launcher with a direct path and a balanced split-KV path."""
@@ -82,12 +104,13 @@ def _compile_mha(q_len, kv_len, num_blocks):
 
     @lru_cache(maxsize=None)
     def compile_path(cores, split):
+        kv_slots = _kv_slots(q_len, kv_len, cores, split)
         program = flash_attention_fwd(
             q_dim,
             kv_dim,
             out_dtype="float32",
             num_blocks=cores,
-            tiling=FwdTiling(num_stages=2),
+            tiling=FwdTiling(num_stages=2, kv_slots=kv_slots),
             split_kv=split,
         )
         forward = tilelang.compile(

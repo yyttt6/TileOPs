@@ -95,6 +95,8 @@ if T is not None:
     @functools.lru_cache(maxsize=128)
     def build_decode(batch, heads, dk, dv, dtype, scale, initial, workers=1024):
         columns = min(128, tilelang.next_power_of_2(dv)) if batch * heads >= 32 else 32
+        if batch * heads == 256 and dk == dv == 128 and dtype == "bfloat16":
+            columns = 64
         keys = tilelang.next_power_of_2(dk)
         kp = (dk + 15) // 16 * 16
         tiles = (dv + columns - 1) // columns

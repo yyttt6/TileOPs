@@ -50,3 +50,30 @@ def test_ascend_mla_backward_rectangular_empty_rows(packed):
     for got, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(got.reshape_as(ref).cpu().float(), ref, rtol=0.01, atol=0.005)
     assert torch.count_nonzero(actual[0].reshape_as(q)[: qlens[0] - klens[0]]) == 0
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("batch", [1, 2])
+def test_ascend_mla_dense_backward_paired_heads(batch):
+    """The last query contributes a distinct uniform gradient to every value head."""
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend dense MLA backward")
+    length, heads = 4096, 128
+    q = torch.zeros((batch, length, heads, 192), device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros((batch, length, heads, 128), device=device, dtype=q.dtype)
+    out = torch.zeros_like(v)
+    do = torch.zeros_like(v)
+    # Each head receives only the final query's derivative. Its causal
+    # window spans every key. Opposite signs distinguish the two requests.
+    weights = torch.arange(1, heads + 1, dtype=torch.float32)
+    weights = torch.stack((weights, -weights))[:batch].to(device=device, dtype=q.dtype)
+    do[:, -1] = weights[:, :, None]
+    logs = torch.arange(1, length + 1, dtype=torch.float32).log()
+    lse = logs.expand(batch, heads, length).contiguous().to(device)
+    dq, dk, dv = MLADenseBwdOp(is_causal=True)(do, q, k, v, out, lse)
+    assert torch.count_nonzero(dq).item() == 0
+    assert torch.count_nonzero(dk).item() == 0
+    expected = (weights / length)[:, None, :, None].expand_as(dv)
+    torch.testing.assert_close(dv, expected, rtol=0, atol=0)

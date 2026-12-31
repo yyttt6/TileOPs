@@ -65,7 +65,7 @@ def boundaries(B, S, H, K, V, C, dtype, scale):
 def chunk_transforms(B, S, H, K, V, C, dtype, scale):
     # A reverse chunk maps its incoming adjoint x to shift + decay * x.
     N = S // C
-    cols = 16
+    cols = 64 if K == V == C == 64 and B * H >= 8 else 16
     tiles = V // cols
     jobs = B * N * H * tiles
     grid = min(64, jobs)
