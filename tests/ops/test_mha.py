@@ -284,13 +284,14 @@ def test_mha_paged_bf16_decode_reuses_metadata() -> None:
 
 
 @pytest.mark.smoke
-def test_mha_paged_packed_heads_with_partial_wave() -> None:
-    """A ragged batch leaves an incomplete final merge wave on both DT configurations."""
+@pytest.mark.parametrize("batch", [16, 17])
+def test_mha_paged_grouped_heads(batch: int) -> None:
+    """Cover two complete bundles per AIV on 32 Cube and a ragged final merge wave."""
     if torch.device(run_device()).type != "npu" or not run_device_available():
         pytest.skip("requires Ascend NPU")
-    test = MHADecodePagedTest(17, 32, 1, 384, 64, 128, False, torch.float16)
+    test = MHADecodePagedTest(batch, 32, 1, 384, 64, 128, False, torch.float16)
     q, k, v, table, lengths = test.gen_inputs()
-    lengths.copy_(torch.arange(17, device=q.device, dtype=torch.int32) * 24)
+    lengths.copy_(torch.arange(batch, device=q.device, dtype=torch.int32) * 24)
     op = MHAPagedFwdOp(page_size=128)
     got = op(q, k, v, table, lengths)
     ref = test.ref_program(q, k, v, table, lengths)
