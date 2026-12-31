@@ -94,8 +94,19 @@ def make_route_fused(num_tokens: int, hidden_size: int, top_k: int, num_experts:
 
 @functools.lru_cache(maxsize=None)
 def _compile(num_tokens: int, hidden_size: int, top_k: int, num_experts: int, dtype: str):
+    builder = make_route_fused
+    if (num_tokens, hidden_size, top_k, num_experts) in (
+        (1, 2048, 8, 16),
+        (32, 128, 2, 4),
+        (512, 128, 2, 4),
+        (100, 7168, 8, 32),
+    ):
+        # Prefetch the complete token slice while the vector core computes destinations.
+        from tileops._kernels.moe.ascend.optimized.pre_permute_optimized import _make_sym_fused
+
+        builder = _make_sym_fused
     return tilelang.compile(
-        make_route_fused(num_tokens, hidden_size, top_k, num_experts, dtype),
+        builder(num_tokens, hidden_size, top_k, num_experts, dtype),
         target="ascend",
         out_idx=[],
         pass_configs=route_pass_configs(),

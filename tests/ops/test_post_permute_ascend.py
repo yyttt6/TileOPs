@@ -64,3 +64,17 @@ def test_ascend_post_permute_shared_allocation(overlap):
         expected = (saved[width : 2 * width].float() * 0.25 + saved[:width].float() * 0.75).half()
         torch.testing.assert_close(out.cpu()[0], expected, rtol=0, atol=0)
         torch.testing.assert_close(workspace.cpu()[:begin], saved[:begin], rtol=0, atol=0)
+
+
+@pytest.mark.smoke
+def test_ascend_post_permute_single_token_tiles():
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend post-permute regression")
+    x = torch.arange(8 * 2048, dtype=torch.float32).reshape(8, 2048).remainder(43).bfloat16()
+    weights = torch.arange(1, 9, dtype=torch.float32).view(1, 8) / 32
+    indices = torch.tensor([7, 1, 5, 4, 2, 3, 6, 0], dtype=torch.int32)
+    op = MoEPostPermuteFwdOp(ContiguousLayoutSpec.tight_physical_psum())
+    result = op(x.to(device), weights.to(device), indices.to(device))
+    expected = weights @ x[indices.long()].float()
+    torch.testing.assert_close(result.cpu(), expected.bfloat16(), atol=0, rtol=0)

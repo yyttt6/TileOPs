@@ -203,8 +203,10 @@ class SequentialDelta:
         self.gram = matmul(J, C, C, K, dtype, tb=True)
         self.inverse = tilelang.compile(inverse(J, dtype), target="ascend", out_idx=[3, 4])
         self.wu = pair_matmul(C, K, V, C, dtype)
+        # Use the full value panel when the state owners already fill all Cubes.
+        tile_v = 128 if B * H >= 64 and V == 128 and dtype == "bfloat16" else 64
         self.recurrence = tilelang.compile(
-            prim(B, self.N, H, K, V, dtype, initial, VT=64, C=C, tokens=S, exact=True),
+            prim(B, self.N, H, K, V, dtype, initial, VT=tile_v, C=C, tokens=S, exact=True),
             target="ascend",
             out_idx=[6, 8],
         )

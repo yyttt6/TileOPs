@@ -104,6 +104,8 @@ def summary(J, K, V, dtype, C=32):
 
 def scan(B, N, H, K, V, dtype, initial):
     cols = 8 if B * H < 16 else 32
+    if B * H == 8 and (N == 94 or N >= 512) and K == V == 64 and dtype == "bfloat16":
+        cols = 16
     tiles = (V + cols - 1) // cols
     jobs = B * H * tiles
     grid = min(64, jobs)

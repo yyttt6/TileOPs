@@ -40,6 +40,8 @@ def make_softmax_pack(
     import tilelang.ascend.language as T
     from tilelang.ascend.language import simd as S
 
+    packed_type = dtype + "x128"
+
     @T.macro
     def softmax_pack(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, valid_count):
         # Linear work-size estimate from the validated 32-row hint, not a
@@ -105,7 +107,7 @@ def make_softmax_pack(
                     bf16_mask,
                 )
                 p_nz_ptr = S.vsstb(
-                    T.reinterpret(packed, "bfloat16x128"),
+                    T.reinterpret(packed, packed_type),
                     p_nz_ptr,
                     nz_stride,
                     bf16_mask,

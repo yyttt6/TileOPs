@@ -75,3 +75,33 @@ def test_ascend_mla_paged_fp8_reuses_live_lengths_and_pages():
         if previous is not None:
             assert (previous - outputs).abs().max() > 0.1
         previous = outputs
+
+
+@pytest.mark.smoke
+def test_ascend_mla_decode_half_wave_heads():
+    """Check all heads, both value halves and live keys in the 16-request 4K path."""
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend MLA decode regression")
+    batch, heads, length, dim = 16, 128, 4096, 512
+    opts = dict(device=device, dtype=torch.bfloat16)
+    q = torch.zeros((batch, heads, dim), **opts)
+    qr = torch.zeros((batch, heads, 64), **opts)
+    k = torch.zeros((batch, length, 1, dim), **opts)
+    kr = torch.zeros((batch, length, 1, 64), **opts)
+    qr[:, :64, 0] = 24
+    qr[:, 64:, 0] = -24
+    kr[:, : length // 2, :, 0] = 1
+    kr[:, length // 2 :, :, 0] = -1
+    amplitude = torch.arange(1, batch + 1, dtype=torch.float32).view(batch, 1, 1, 1)
+    k[:, : length // 2] = amplitude.to(**opts)
+    k[:, length // 2 :] = -amplitude.to(**opts)
+    op = MLADenseDecodeFwdOp()
+    # The two halves have logits +1 and -1 in opposite order for the two head groups.
+    signs = torch.ones((1, heads, 1))
+    signs[:, 64:] = -1
+    expected = amplitude.view(batch, 1, 1) * signs * torch.tanh(torch.tensor(1.0))
+    out = op(q, qr, k, kr)
+    torch.testing.assert_close(out.cpu().float(), expected.expand(out.shape), rtol=0.01, atol=0.002)
+    kr.zero_()
+    torch.testing.assert_close(op(q, qr, k, kr), torch.zeros_like(out), rtol=0, atol=0)

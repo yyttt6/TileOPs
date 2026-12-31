@@ -40,3 +40,23 @@ def test_ascend_indexer_small_normal_weights_and_mutable_grouped_windows():
         assert torch.isneginf(clean[~mask]).all()
         torch.testing.assert_close(clean[mask], expected[mask], rtol=2e-5, atol=0)
         torch.testing.assert_close(raw[mask], clean[mask], rtol=0, atol=0)
+
+
+@pytest.mark.smoke
+def test_indexer_paired_key_tiles():
+    """Pairs have disjoint ranges, partial tiles and an empty second interval."""
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend FP8 indexer regression")
+    rows, keys = 8192, 32768
+    q = torch.ones(1, rows, 32, 64, device=device, dtype=torch.bfloat16)
+    k = torch.ones(1, keys, 1, 64, device=device, dtype=torch.bfloat16)
+    w = torch.full((rows, 32), 1.0 / 32, device=device)
+    begin = torch.tensor([1, 257, 127, 512], dtype=torch.int32).repeat(rows // 4)
+    end = torch.tensor([129, 385, 260, 512], dtype=torch.int32).repeat(rows // 4)
+    actual = FP8LightningIndexerFwdOp(clean_logits=True)(q, k, w, begin.to(device), end.to(device))
+    positions = torch.arange(keys)
+    for i in (0, rows - 4):
+        live = (positions >= begin[i : i + 4, None]) & (positions < end[i : i + 4, None])
+        expected = torch.where(live, 64.0, -torch.inf)
+        torch.testing.assert_close(actual[0, i : i + 4, :, 0].cpu(), expected, rtol=0, atol=0)

@@ -81,7 +81,13 @@ def dense_attention_next(
         RECIPROCAL and heads == 128 and profile != "kv_double_buffer"
     )
     nd_versions, nz_versions, prob_versions = (1, 1, 1) if PAIRED else (2, 2, 1)
+    if profile == "kv_double_buffer":
+        nz_versions = 1
     QK_WIDTH = 256 if profile == "qk256" or wide_qk else 128
+    ROTATE_QK = profile == "kv_double_buffer" and not wide_qk
+    rotate64 = heads == 64 and profile == "reciprocal" and not wide_qk
+    if ROTATE_QK or rotate64:
+        QK_WIDTH = 64
     OUTPUT_CACHE = 4 if (batch * seq * (heads // M) + num_blocks - 1) // num_blocks > 128 else 0
     COALESCE_KV = profile == "kv_coalesced_dma"
     KV_CACHE_HINT = "NORMAL_PERS" if profile == "kv_l2_persistent" else "NORMAL_FV"
@@ -98,8 +104,17 @@ def dense_attention_next(
             # Full chunks overwrite every byte; only a tail/empty chunk needs
             # clearing. The adapter guarantees a sorted, unique valid prefix.
             if rows < 16:
-                with T.SimdVF():
-                    _fill_matrix(nd, T.bfloat16(0), 128)
+                if COALESCE_KV:
+                    with T.SimdVF():
+                        _fill_matrix(nd, T.bfloat16(0), 128)
+                else:
+                    with T.SimdVF():
+                        # Do not clear active rows while DMA fills a parallel slot.
+                        lanes = S.pset(16, "PAT_ALL")
+                        zero = T.reinterpret(S.vdup(T.uint32(0), "uint32"), "bfloat16x128")
+                        for r in T.serial(rows, 16):
+                            for col in T.unroll(4):
+                                S.vsts(nd[r, col * 128], zero, lanes, dist="NORM_B16", extent=128)
             if contiguous:
                 if rows > 0:
                     T.copy(
@@ -220,7 +235,18 @@ def dense_attention_next(
                     T.assume(index >= 0)
                     T.assume(index < kv_len)
                     T.copy(KV[batch_id, index, 0, :], nd[tail, :], l2_cache_ctrl=KV_CACHE_HINT)
-            T.copy(nd, nz[:16, :])
+            if rotate64:
+                # Four full vectors span a 512-element row. Each 16-column
+                # group has one padding block in the compact NZ tile.
+                with T.SimdVF():
+                    active = S.pset(16, "PAT_ALL")
+                    for row in T.serial(16):
+                        ptr = S.make_ubuf_ptr(T.access_ptr(nz[row, 0], "w", 1, 512), dtype)
+                        for segment in T.unroll(4, explicit=True):
+                            reg = S.vld(nd[row, segment * 128])
+                            ptr = S.vsstb(reg, ptr, T.int32((17 << 16) | 136), active, update=True)
+            else:
+                T.copy(nd, nz[:16, :])
             T.copy(nz[:16, :], l1[row_start : row_start + 16, :])
 
     from tileops._kernels.ascend.attention.dsa_attention_common import (
@@ -232,6 +258,83 @@ def dense_attention_next(
     softmax_pack = make_softmax_pack(
         HEADS_PER_AIV, BLOCK_TOP_K, VECTOR_LANES, SOFTMAX_SCALE, dtype, accum_dtype, FMA
     )
+
+    delayed_scale = scale == 512**-0.5
+
+    @T.macro
+    def head_softmax(su, pu, maxv, denom, alpha, count, masked):
+        with T.SimdVF():
+            full = T.simd.pset(32, "PAT_ALL")
+            active = T.simd.pset(16, "PAT_VL64")
+            neg = T.simd.vdup(T.float32(-3.402823e38), "float32", full)
+            zero = T.simd.vdup(T.float32(0), "float32", full)
+            prior = T.simd.vld(maxv[0])
+            probability_ptr = T.simd.make_ubuf_ptr(T.access_ptr(pu[0, 0], "w", 129, 64), dtype)
+            maxima = T.simd.alloc_local((4,), "float32")
+            for lane in T.unroll(4, explicit=True):
+                if delayed_scale and not masked:
+                    maxima[lane] = T.simd.vdup(-T.infinity("float32"), "float32", full)
+                else:
+                    maxima[lane] = T.simd.vdup(T.float32(-3.402823e38), "float32", full)
+            for k0 in range(0, 128, 4):
+                for lane in T.unroll(4, explicit=True):
+                    if delayed_scale and not masked:
+                        x = T.simd.vld(su[k0 + lane, 0])
+                    else:
+                        x = T.simd.vmuls(T.simd.vld(su[k0 + lane, 0]), T.float32(scale), full)
+                    if masked:
+                        hidden = T.simd.update_mask(
+                            64 * T.min(1, T.max(0, k0 + lane + 1 - count)), 32
+                        )
+                        maxima[lane] = T.simd.vmax(maxima[lane], T.simd.vsel(neg, x, hidden), full)
+                    else:
+                        maxima[lane] = T.simd.vmax(maxima[lane], x, full)
+            ab = T.simd.vmax(maxima[0], maxima[1], full)
+            cd = T.simd.vmax(maxima[2], maxima[3], full)
+            # A positive scale preserves the order of the full-tile logits.
+            if delayed_scale and not masked:
+                peak = T.simd.vmax(
+                    prior, T.simd.vmuls(T.simd.vmax(ab, cd, full), T.float32(scale), full), full
+                )
+            else:
+                peak = T.simd.vmax(prior, T.simd.vmax(ab, cd, full), full)
+            weight = T.simd.vexpdif(prior, peak, full)
+            T.simd.vsts(alpha[0], weight, full, dist="NORM_B32")
+            T.simd.vsts(maxv[0], peak, full, dist="NORM_B32")
+            sums = T.simd.alloc_local((4,), "float32")
+            for lane in T.unroll(4, explicit=True):
+                sums[lane] = T.simd.vdup(T.float32(0), "float32", full)
+            for k0 in range(0, 128, 4):
+                for lane in T.unroll(4, explicit=True):
+                    score = T.simd.vmuls(T.simd.vld(su[k0 + lane, 0]), T.float32(scale), full)
+                    prob = T.simd.alloc_var("float32")
+                    if masked:
+                        invisible = T.simd.update_mask(
+                            64 * T.min(1, T.max(0, k0 + lane + 1 - count)), 32
+                        )
+                        prob = T.simd.vsel(
+                            zero,
+                            T.simd.vexpdif(T.simd.vsel(neg, score, invisible), peak, full),
+                            invisible,
+                        )
+                    else:
+                        prob = T.simd.vexpdif(score, peak, full)
+                    sums[lane] = T.simd.vadd(sums[lane], prob, full)
+                    rounded = T.simd.vcvt(prob, dtype, full, round="ROUND_R", sat=False, part=0)
+                    packed = T.simd.vpack(T.reinterpret(rounded, "uint32x64"), part=0)
+                    probability_ptr = T.simd.vsstb(
+                        T.reinterpret(packed, dtype + "x128"),
+                        probability_ptr,
+                        T.int32((129 << 16) | 1),
+                        active,
+                        update=True,
+                    )
+            lo = T.simd.vadd(sums[0], sums[1], full)
+            hi = T.simd.vadd(sums[2], sums[3], full)
+            total = T.simd.vadd(
+                T.simd.vmul(T.simd.vld(denom[0]), weight, full), T.simd.vadd(lo, hi, full), full
+            )
+            T.simd.vsts(denom[0], total, full, dist="NORM_B32")
 
     @T.macro
     def softmax_registers(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, valid_count):
@@ -326,7 +429,7 @@ def dense_attention_next(
             # Separate ordinary 2D tiles retain the validated MAD interface;
             # no nonzero-origin trailing C slice or higher-rank C is required.
             values_c = T.alloc_l0c((M, 128), accum_dtype)
-            if WIDE or PAIRED:
+            if WIDE or PAIRED or profile == "kv_double_buffer":
                 values_c1 = T.alloc_l0c((M, 128), accum_dtype)
             if WIDE:
                 values_c2 = T.alloc_l0c((M, 128), accum_dtype)
@@ -339,10 +442,17 @@ def dense_attention_next(
             if SHARE:
                 # Views preserve the entire allocation; only the first half
                 # is a score tile when paired PV uses a 256-column scratch.
-                scores = T.view(partial, (HEADS_PER_AIV * (2 if PAIRED else 1), 128))
+                scores = T.view(
+                    partial,
+                    (128, HEADS_PER_AIV)
+                    if ROTATE_QK
+                    else (HEADS_PER_AIV * (2 if PAIRED else 1), 128),
+                )
             else:
                 scores = T.alloc_shared((HEADS_PER_AIV, 128), accum_dtype)
-            prob = T.alloc_shared((HEADS_PER_AIV + 1, 128), dtype)
+            prob = T.alloc_shared(
+                (129, HEADS_PER_AIV) if ROTATE_QK else (HEADS_PER_AIV + 1, 128), dtype
+            )
             accum = T.alloc_shared((HEADS_PER_AIV, 512), accum_dtype)
             output = T.view(accum, (HEADS_PER_AIV * 2, 512), dtype=dtype)
             maxima = T.alloc_shared((64,), accum_dtype)
@@ -363,8 +473,8 @@ def dense_attention_next(
                     q_l1: 1,
                     kv_l1: 2,
                     p_l1: 2,
-                    qa: 1,
-                    kb: 1,
+                    qa: 2 if ROTATE_QK or rotate64 else 1,
+                    kb: 2 if ROTATE_QK or rotate64 else 1,
                     pa: 1,
                     vb: 1,
                     score_c: 1,
@@ -383,7 +493,7 @@ def dense_attention_next(
                     idx: 2,
                 }
             )
-            if WIDE or PAIRED:
+            if WIDE or PAIRED or profile == "kv_double_buffer":
                 T.annotate_buffer_versions({values_c1: 1})
             if WIDE:
                 T.annotate_buffer_versions({values_c2: 1, values_c3: 1})
@@ -407,13 +517,34 @@ def dense_attention_next(
                 count = T.max(T.min(Lengths[b, t, 0] - tile * 128, 128), 0)
                 T.copy(Indices[b, t, 0, tile * 128 : (tile + 1) * 128], idx)
                 gather(b, tile * 128, count, sid, KV, idx, kv_nd, kv_nz, kv_l1)
-                qk_blocks(q_l1, kv_l1, qa, kb, score_c)
-                T.dual_copy(score_c, scores[:HEADS_PER_AIV, :])
-                if profile == "registers":
-                    softmax_registers(scores, prob, maxima, denom, alpha, count)
+                if ROTATE_QK:
+                    for kd in T.Serial(8, annotations={"multi_buffer_eligible": [qa, kb]}):
+                        first = kd * 64
+                        T.copy(kv_l1[:, first : first + 64], qa)
+                        T.copy(q_l1[:, first : first + 64], kb)
+                        T.gemm(qa, kb, score_c, transpose_B=True, clear_accum=kd == 0)
+                elif rotate64:
+                    for kd in T.Serial(8, annotations={"multi_buffer_eligible": [qa, kb]}):
+                        first = kd * 64
+                        T.copy(q_l1[:, first : first + 64], qa)
+                        T.copy(kv_l1[:, first : first + 64], kb)
+                        T.gemm(qa, kb, score_c, transpose_B=True, clear_accum=kd == 0)
                 else:
-                    softmax_pack(scores, prob, maxima, denom, alpha, old_m, count)
-                T.dual_copy(prob[:HEADS_PER_AIV, :], p_l1)
+                    qk_blocks(q_l1, kv_l1, qa, kb, score_c)
+                if ROTATE_QK:
+                    T.dual_copy(score_c, scores)
+                    if count == 128:
+                        head_softmax(scores, prob, maxima, denom, alpha, count, False)
+                    else:
+                        head_softmax(scores, prob, maxima, denom, alpha, count, True)
+                    T.dual_copy(prob[:128, :], p_l1)
+                else:
+                    T.dual_copy(score_c, scores[:HEADS_PER_AIV, :])
+                    if profile == "registers":
+                        softmax_registers(scores, prob, maxima, denom, alpha, count)
+                    else:
+                        softmax_pack(scores, prob, maxima, denom, alpha, old_m, count)
+                    T.dual_copy(prob[:HEADS_PER_AIV, :], p_l1)
                 if wide_qk:
                     T.copy(p_l1, pa[:128, :])
                 else:
@@ -467,6 +598,78 @@ def dense_attention_next(
                                             S.vmul(previous, factor, mask), contribution, mask
                                         )
                                     S.vsts(accum[r, pair * 256 + col], updated, mask, "NORM_B32")
+                elif profile == "kv_double_buffer":
+                    # FIX can drain one 128-column result while Cube is
+                    # producing the other. The UB scratch remains shared.
+                    for pair in T.serial(2):
+                        T.copy(kv_l1[:, (2 * pair) * 128 : ((2 * pair) + 1) * 128], vb[:128, :])
+                        T.gemm(
+                            pa,
+                            vb[:128, :],
+                            values_c,
+                            transpose_A=ROTATE_QK,
+                            transpose_B=False,
+                            clear_accum=True,
+                        )
+                        T.dual_copy(values_c, partial)
+                        with T.SimdVF():
+                            mask = S.pset(32, "PAT_ALL")
+                            for r in range(HEADS_PER_AIV):
+                                factor = S.vld(alpha[r], "BRC_B32")
+                                for col in range(0, 128, 64):
+                                    previous = S.vld(accum[r, (2 * pair) * 128 + col], "NORM")
+                                    contribution = S.vld(partial[r, col], "NORM")
+                                    if FMA:
+                                        updated = S.alloc_var("float32")
+                                        updated = previous
+                                        S.vmadd(updated, factor, contribution, mask)
+                                    else:
+                                        updated = S.vadd(
+                                            S.vmul(previous, factor, mask),
+                                            contribution,
+                                            mask,
+                                        )
+                                    S.vsts(
+                                        accum[r, (2 * pair) * 128 + col],
+                                        updated,
+                                        mask,
+                                        "NORM_B32",
+                                    )
+                        T.copy(
+                            kv_l1[:, (2 * pair + 1) * 128 : ((2 * pair + 1) + 1) * 128], vb[:128, :]
+                        )
+                        T.gemm(
+                            pa,
+                            vb[:128, :],
+                            values_c1,
+                            transpose_A=ROTATE_QK,
+                            transpose_B=False,
+                            clear_accum=True,
+                        )
+                        T.dual_copy(values_c1, partial)
+                        with T.SimdVF():
+                            mask = S.pset(32, "PAT_ALL")
+                            for r in range(HEADS_PER_AIV):
+                                factor = S.vld(alpha[r], "BRC_B32")
+                                for col in range(0, 128, 64):
+                                    previous = S.vld(accum[r, (2 * pair + 1) * 128 + col], "NORM")
+                                    contribution = S.vld(partial[r, col], "NORM")
+                                    if FMA:
+                                        updated = S.alloc_var("float32")
+                                        updated = previous
+                                        S.vmadd(updated, factor, contribution, mask)
+                                    else:
+                                        updated = S.vadd(
+                                            S.vmul(previous, factor, mask),
+                                            contribution,
+                                            mask,
+                                        )
+                                    S.vsts(
+                                        accum[r, (2 * pair + 1) * 128 + col],
+                                        updated,
+                                        mask,
+                                        "NORM_B32",
+                                    )
                 else:
                     for vd in T.unroll(4):
                         T.copy(kv_l1[:, vd * 128 : (vd + 1) * 128], vb[:128, :])
@@ -497,7 +700,7 @@ def dense_attention_next(
                                     )
                 if WIDE:
                     # All PV chunks are ready: one VF updates the full numerator.
-                    with T.SimdVF():
+                    with T.SimdVF(latency=1720):
                         mask = S.pset(32, "PAT_ALL")
                         for r in range(HEADS_PER_AIV):
                             factor = S.vld(alpha[r], "BRC_B32")
@@ -601,22 +804,23 @@ def _copy_kv_rows(dst, src, rows, stride, cache_hint=0):
     )
 
 
-def build(rows, seq, width, kv_len, start, cores):
+def build(rows, seq, width, kv_len, start, cores, float_ids=False):
     import tilelang.ascend.language as T
     from tilelang.ascend.language import simd as S
 
+    input_dtype = "float32" if float_ids else "int32"
     row_tile = 8
     jobs = rows // row_tile
     blocks = min(jobs, cores)
 
     @T.prim_func
     def main(
-        Ordered: T.Tensor((rows, width), "int32"),
+        Ordered: T.Tensor((rows, width), input_dtype),
         Selected: T.Tensor((rows, width), "int32"),
         Lengths: T.Tensor((rows,), "int32"),
     ):
         with T.Kernel(blocks) as bx:
-            ids = T.alloc_shared((row_tile, width), "int32")
+            ids = T.alloc_shared((row_tile, width), input_dtype)
             packed = T.alloc_shared((row_tile, width), "int32")
             counts = T.alloc_shared((row_tile,), "int32")
             for task in T.Serial(T.ceildiv(jobs - bx, blocks)):
@@ -641,7 +845,15 @@ def build(rows, seq, width, kv_len, start, cores):
                         lanes = S.vci(T.int32(0), "int32")
                         preceding = S.vmaxs(S.vadds(lanes, T.int32(-1), full), T.int32(0), full)
                         for group in range(width // 64):
-                            values = S.vld(ids[r, group * 64], "NORM")
+                            if float_ids:
+                                raw = S.vld(ids[r, group * 64], "NORM")
+                                # Clamp invalid IDs before narrowing, including INT_MAX
+                                # which rounds to 2**31 in the FP32 sort input.
+                                lo = S.vmaxs(raw, T.float32(-1), full)
+                                hi = S.vmins(lo, T.float32(kv_len), full)
+                                values = S.vcvt(hi, "int32", mask=full, round="ROUND_R")
+                            else:
+                                values = S.vld(ids[r, group * 64], "NORM")
                             neighbors = S.vselr(values, T.reinterpret(preceding, "uint32x64"))
                             neighbors = S.vsel(previous, neighbors, first_lane)
                             distinct = S.vcmp(values, neighbors, full, "gt")
@@ -658,7 +870,10 @@ def build(rows, seq, width, kv_len, start, cores):
                                 T.reinterpret(ranks, "uint32x64"),
                                 keep,
                             )
-                            subtotal = S.vcadd(S.vsel(one, zero, keep), full)
+                            if float_ids and width == 2048:
+                                subtotal = S.vcadd(one, keep)
+                            else:
+                                subtotal = S.vcadd(S.vsel(one, zero, keep), full)
                             count = S.vadd(count, S.vdupv(subtotal, full, pos="POS_LOWEST"), full)
                             previous = S.vdupv(values, full, pos="POS_HIGHEST")
                         S.vsts(counts[r], count, first_lane, "ONEPT_B32")
@@ -669,27 +884,39 @@ def build(rows, seq, width, kv_len, start, cores):
 
 
 @functools.lru_cache(maxsize=32)
-def compile_program(rows, seq, width, kv_len, start, cores, device):
+def compile_program(rows, seq, width, kv_len, start, cores, device, float_ids=False):
     import tilelang
 
     target = tilelang.tvm.target.Target("ascend")
     with target:
         return tilelang.compile(
-            build(rows, seq, width, kv_len, start, cores), target=target, out_idx=[]
+            build(rows, seq, width, kv_len, start, cores, float_ids),
+            target=target,
+            out_idx=[],
         )
 
 
-def compact(indices, kv_len, start, cores):
+def compact(indices, kv_len, start, cores, *, fuse_wide=False):
     batch, seq, groups, width = indices.shape
     rows = batch * seq
-    if groups != 1 or rows % 8 or width not in (1024, 2048):
+    if groups != 1 or rows % 8 or width not in (512, 1024, 2048):
         raise ValueError(
-            "vector compaction requires one KV head, aligned rows, and TopK 1024 or 2048"
+            "vector compaction requires one KV head, aligned rows, and TopK 512, 1024 or 2048"
         )
-    ordered = indices.reshape(rows, width).sort(dim=-1).values
-    selected = torch.empty_like(ordered)
+    flat = indices.reshape(rows, width)
+    sort_fp32 = rows >= 2048 and 0 < kv_len <= 1 << 24 and indices.dtype == torch.int32
+    float_ids = sort_fp32 and (width == 512 or (fuse_wide and width == 2048))
+    if float_ids:
+        # Valid IDs stay exact and invalid values sort outside their range.
+        # Convert in the compactor to avoid two full intermediate passes.
+        ordered = flat.float().sort(dim=-1).values
+    elif sort_fp32:
+        ordered = flat.float().clamp_(-1, kv_len).sort(dim=-1).values.to(torch.int32)
+    else:
+        ordered = flat.sort(dim=-1).values
+    selected = torch.empty_like(ordered, dtype=indices.dtype)
     lengths = indices.new_empty((rows,))
-    fn = compile_program(rows, seq, width, kv_len, start, cores, indices.device.index)
+    fn = compile_program(rows, seq, width, kv_len, start, cores, indices.device.index, float_ids)
     fn(ordered, selected, lengths)
     return selected.reshape_as(indices), lengths.reshape(batch, seq, 1)
 
@@ -794,6 +1021,11 @@ def compile_attention(batch, seq, heads, kv_len, topk, scale, cores, device):
 
     target = tilelang.tvm.target.Target("ascend")
     with target:
+        # Coalescing adjacent indices wins for short KV. With more
+        # scattered reads overlap the next gather with matrix work.
+        profile = "reciprocal"
+        if heads == 128 and topk == 1024:
+            profile = "kv_double_buffer"
         program = dense_attention_next(
             batch,
             seq,
@@ -802,7 +1034,7 @@ def compile_attention(batch, seq, heads, kv_len, topk, scale, cores, device):
             topk,
             scale,
             cores,
-            "kv_coalesced_dma" if heads == 128 and topk == 1024 else "reciprocal",
+            profile,
             wide_qk=False,
         )
         return tilelang.compile(program, target=target, out_idx=[])
@@ -811,7 +1043,9 @@ def compile_attention(batch, seq, heads, kv_len, topk, scale, cores, device):
 def forward_d512(q, kv, indices, start, scale, cube_cores, vector_cores):
     batch, seq, heads, _ = q.shape
     kv_len = kv.shape[1]
-    if heads == 128 and indices.shape[-1] == 1024 and (batch * seq) % 8 == 0:
+    # Eight rows per vector core. A 512-entry row uses eight complete
+    # 64-lane groups and needs no scan scratch or length repacking.
+    if (heads, indices.shape[-1]) in ((64, 512), (128, 1024)) and (batch * seq) % 8 == 0:
         selected, lengths = compact(indices.contiguous(), kv_len, start, vector_cores)
     else:
         selected, lengths = compact_indices(indices, kv_len, start, vector_cores)

@@ -64,6 +64,25 @@ def select_decode(call, cube_cores):
     softcap = (
         call.softcap == 50.0 and shape == (32, 4096, 32, 8, 128) and call.dtype == torch.float16
     )
+    if (
+        aligned_decode
+        and not call.softcap
+        and call.dtype == torch.float16
+        and cube_cores == 32
+        and call.max_seqlen_q == 1
+        and shape in ((1, 1024, 32, 4, 128), (1, 4096, 32, 4, 128))
+    ):
+        # Four KV heads leave most cores idle. Keep partial outputs and
+        # normalization in the same launch, with at least two tiles per split.
+        return "decode-multibuffer", dict(
+            query_block=32,
+            kv_block=128,
+            l0_k=128,
+            splits=4 if call.seqlen_kv == 1024 else 8,
+            grid_fuse=True,
+            fuse_output=False,
+            cores=32,
+        )
     if aligned_decode and (not call.softcap or softcap):
         options = None
         if shape in {(4, 32768, 64, 8, 128), (8, 32768, 32, 8, 128)}:

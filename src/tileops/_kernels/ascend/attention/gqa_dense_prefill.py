@@ -52,10 +52,16 @@ def select_kernel(call, cube_cores):
     if not (call.batch and call.max_seqlen_q and call.heads):
         return "empty", {}
     if call.return_lse:
-        if (call.is_causal and not call.softcap and call.dim in (64, 128)
-                and call.max_seqlen_q % 128 == 0 and call.seqlen_kv % 128 == 0
-                and call.seqlen_kv >= call.max_seqlen_q and call.window_size_left in (-1,127)
-                and call.window_size_right == -1):
+        if (
+            call.is_causal
+            and not call.softcap
+            and call.dim in (64, 128)
+            and call.max_seqlen_q % 128 == 0
+            and call.seqlen_kv % 128 == 0
+            and call.seqlen_kv >= call.max_seqlen_q
+            and call.window_size_left in (-1, 127)
+            and call.window_size_right == -1
+        ):
             return "prefill-query-major", dict(num_cores=cube_cores)
         # The general packing path handles ragged lengths, windows and softcap.
         return "packed-attention", dict(kv_view=False)
@@ -747,10 +753,20 @@ def prefill_query_major(call, num_cores, packed=False):
     assert num_cores > 0
     BR, BC, ROWS, VL, D, D0 = 128, 128, 64, 64, call.dim, call.dim
     M_TILES = q_len // BR
-    # Interleave heads so causal Q positions are balanced across cores.
-    # Preserve the existing non-sink specializations exactly.
-    TILE_STRIDE = num_heads if call.has_sinks else 1
-    HEAD_STRIDE = 1 if call.has_sinks else M_TILES
+    # With one or more whole head groups per grid, each core can
+    # visit every causal query tile instead of repeating a fixed prefix.
+    balance_lse = (
+        not packed
+        and call.return_lse
+        and window_left < 0
+        and D == 128
+        and q_len == kv_len
+        and num_heads % num_cores == 0
+    )
+    balance_packed = packed and D == 128 and num_heads % num_cores == 0
+    interleave_heads = call.has_sinks or balance_lse or balance_packed
+    TILE_STRIDE = num_heads if interleave_heads else 1
+    HEAD_STRIDE = 1 if interleave_heads else M_TILES
     TASKS = batch_size * num_heads * M_TILES
     # Every launched block must own a Q tile: the bounds assumptions below
     # allow lowering to remove the zero-task path for otherwise idle blocks.
@@ -1058,8 +1074,23 @@ def prefill_query_major(call, num_cores, packed=False):
     window_blocks = (1 + (window_left + BC - 1) // BC) if packed and window_left >= 0 else 2
 
     @T.macro
-    def execute(Q, K, V, Sinks, O, LSE, cid, q_origin, kv_origin,
-                q_len, kv_len, M_TILES, HEAD_STRIDE, TASKS, PREFIX):
+    def execute(
+        Q,
+        K,
+        V,
+        Sinks,
+        O,
+        LSE,
+        cid,
+        q_origin,
+        kv_origin,
+        q_len,
+        kv_len,
+        M_TILES,
+        HEAD_STRIDE,
+        TASKS,
+        PREFIX,
+    ):
         T.assume(q_len > 0)
         T.assume(kv_len > 0)
         T.assume(batch_size > 0)
@@ -1098,7 +1129,10 @@ def prefill_query_major(call, num_cores, packed=False):
                 (task * num_cores + cid) // TILE_STRIDE % M_TILES
                 + PREFIX
                 - (
-                    T.max(0, (task * num_cores + cid) // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                    T.max(
+                        0,
+                        (task * num_cores + cid) // TILE_STRIDE % M_TILES + PREFIX - window_blocks,
+                    )
                     if window_left >= 0
                     else 0
                 )
@@ -1139,24 +1173,40 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.copy(
                             V[
                                 batch,
-                                kv_origin + ((
-                                    kv
-                                    + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                kv_origin
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0,
+                                                tile // TILE_STRIDE % M_TILES
+                                                + PREFIX
+                                                - window_blocks,
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
                                     )
-                                )
-                                * BC) : kv_origin + ((
-                                    kv
-                                    + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                    * BC
+                                ) : kv_origin
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0,
+                                                tile // TILE_STRIDE % M_TILES
+                                                + PREFIX
+                                                - window_blocks,
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
+                                        + 1
                                     )
-                                    + 1
-                                )
-                                * BC),
+                                    * BC
+                                ),
                                 head // group,
                                 :,
                             ],
@@ -1189,30 +1239,45 @@ def prefill_query_major(call, num_cores, packed=False):
                     mt = tile // TILE_STRIDE % M_TILES
                     if kk == 0:
                         T.ascend_wait_flag("MTE1_MTE2", 6 + tk % 2)
-                        T.copy(Q[batch, q_origin + (mt * BR) : q_origin + ((mt + 1) * BR), head, :], q_l1[tk % 2, :, :])
+                        T.copy(
+                            Q[batch, q_origin + (mt * BR) : q_origin + ((mt + 1) * BR), head, :],
+                            q_l1[tk % 2, :, :],
+                        )
                         T.ascend_set_flag("MTE2_MTE1", 6 + tk % 2)
                     T.ascend_wait_flag("MTE1_MTE2", 3 + step % 3)
                     T.copy(
                         K[
                             batch,
-                            kv_origin + ((
-                                kk
-                                + (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
+                            kv_origin
+                            + (
+                                (
+                                    kk
+                                    + (
+                                        T.max(
+                                            0,
+                                            tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks,
+                                        )
+                                        if window_left >= 0
+                                        else 0
+                                    )
                                 )
-                            )
-                            * BC) : kv_origin + ((
-                                kk
-                                + (
-                                    T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                    if window_left >= 0
-                                    else 0
+                                * BC
+                            ) : kv_origin
+                            + (
+                                (
+                                    kk
+                                    + (
+                                        T.max(
+                                            0,
+                                            tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks,
+                                        )
+                                        if window_left >= 0
+                                        else 0
+                                    )
+                                    + 1
                                 )
-                                + 1
-                            )
-                            * BC),
+                                * BC
+                            ),
                             head // group,
                             :,
                         ],
@@ -1284,24 +1349,40 @@ def prefill_query_major(call, num_cores, packed=False):
                         T.copy(
                             V[
                                 batch,
-                                kv_origin + ((
-                                    kv
-                                    + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                kv_origin
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0,
+                                                tile // TILE_STRIDE % M_TILES
+                                                + PREFIX
+                                                - window_blocks,
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
                                     )
-                                )
-                                * BC) : kv_origin + ((
-                                    kv
-                                    + (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
-                                        if window_left >= 0
-                                        else 0
+                                    * BC
+                                ) : kv_origin
+                                + (
+                                    (
+                                        kv
+                                        + (
+                                            T.max(
+                                                0,
+                                                tile // TILE_STRIDE % M_TILES
+                                                + PREFIX
+                                                - window_blocks,
+                                            )
+                                            if window_left >= 0
+                                            else 0
+                                        )
+                                        + 1
                                     )
-                                    + 1
-                                )
-                                * BC),
+                                    * BC
+                                ),
                                 head // group,
                                 :,
                             ],
@@ -1512,21 +1593,32 @@ def prefill_query_major(call, num_cores, packed=False):
                                 full = S.pset(32)
                                 m = S.vld(maximum[output_task % 3, 0], "NORM")
                                 d = S.vld(denominator[output_task % 3, 0], "NORM")
-                                S.vsts(row_lse[0], S.vadd(m, S.vln(d, full), full), full, "NORM_B32")
+                                S.vsts(
+                                    row_lse[0], S.vadd(m, S.vln(d, full), full), full, "NORM_B32"
+                                )
                         T.ascend_set_flag("V_MTE3", 2)
                         T.ascend_wait_flag("V_MTE3", 2)
                         T.copy(
                             output,
                             O[
                                 batch,
-                                q_origin + (mt * BR + sid * ROWS) : q_origin + (mt * BR + (sid + 1) * ROWS),
+                                q_origin + (mt * BR + sid * ROWS) : q_origin
+                                + (mt * BR + (sid + 1) * ROWS),
                                 head,
                                 :,
                             ],
                             l2_cache_ctrl=0,
                         )
                         if call.return_lse:
-                            T.copy(row_lse, LSE[batch, head, q_origin + (mt*BR+sid*ROWS):q_origin + (mt*BR+(sid+1)*ROWS)])
+                            T.copy(
+                                row_lse,
+                                LSE[
+                                    batch,
+                                    head,
+                                    q_origin + (mt * BR + sid * ROWS) : q_origin
+                                    + (mt * BR + (sid + 1) * ROWS),
+                                ],
+                            )
                         T.ascend_set_flag("MTE3_V", 2)
                         okv = 0
                         output_task += 1
@@ -1571,7 +1663,10 @@ def prefill_query_major(call, num_cores, packed=False):
                                     - 1
                                     - skv
                                     - (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(
+                                            0,
+                                            tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks,
+                                        )
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1598,7 +1693,10 @@ def prefill_query_major(call, num_cores, packed=False):
                                     - 1
                                     - skv
                                     - (
-                                        T.max(0, tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks)
+                                        T.max(
+                                            0,
+                                            tile // TILE_STRIDE % M_TILES + PREFIX - window_blocks,
+                                        )
                                         if window_left >= 0
                                         else 0
                                     )
@@ -1705,8 +1803,24 @@ def prefill_query_major(call, num_cores, packed=False):
                 mt = sq // BR
                 jobs = num_heads * mt
                 if sq > 0 and sk >= sq and sq % BR == 0 and sk % BC == 0 and cid < jobs:
-                    execute(Q, K, V, Sinks, O, None, cid, qstart, kstart, sq, sk,
-                            mt, 1 if call.has_sinks else mt, jobs, (sk - sq) // BC + 1)
+                    execute(
+                        Q,
+                        K,
+                        V,
+                        Sinks,
+                        O,
+                        None,
+                        cid,
+                        qstart,
+                        kstart,
+                        sq,
+                        sk,
+                        mt,
+                        1 if interleave_heads else mt,
+                        jobs,
+                        (sk - sq) // BC + 1,
+                    )
+
         return ragged
 
     @T.prim_func
@@ -1719,8 +1833,23 @@ def prefill_query_major(call, num_cores, packed=False):
         LSE: T.Tensor((batch_size, num_heads, q_len), "float32") if call.return_lse else None,
     ):
         with T.Kernel(num_cores) as cid:
-            execute(Q, K, V, Sinks, O, LSE, cid, 0, 0, q_len, kv_len, M_TILES,
-                    HEAD_STRIDE, TASKS, PREFIX)
+            execute(
+                Q,
+                K,
+                V,
+                Sinks,
+                O,
+                LSE,
+                cid,
+                0,
+                0,
+                q_len,
+                kv_len,
+                M_TILES,
+                HEAD_STRIDE,
+                TASKS,
+                PREFIX,
+            )
 
     return main
 
@@ -1971,10 +2100,14 @@ def attention_merge(call, cube_cores, splits):
                                     Sinks[h] == T.infinity("float32"), 0, numerator / denominator
                                 )
                             elif call.return_lse:
-                                O[b, q, h, d] = T.if_then_else(denominator > 0, numerator / denominator, 0)
+                                O[b, q, h, d] = T.if_then_else(
+                                    denominator > 0, numerator / denominator, 0
+                                )
                                 if d == 0:
                                     LSE[b, h, q] = T.if_then_else(
-                                        denominator > 0, m + T.log(denominator), -T.infinity("float32")
+                                        denominator > 0,
+                                        m + T.log(denominator),
+                                        -T.infinity("float32"),
                                     )
                             else:
                                 O[b, q, h, d] = numerator / denominator
@@ -2039,7 +2172,7 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
             self.fused = tilelang.compile(
                 prefill_query_major(call, **options),
                 target="ascend",
-                out_idx=[4,5] if call.return_lse else -1,
+                out_idx=[4, 5] if call.return_lse else -1,
                 pass_configs=pass_configs(),
             )
             return
@@ -2086,7 +2219,9 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
         if variant == "empty":
             output = torch.empty_like(q, dtype=call.dtype)
             if call.return_lse:
-                return output, q.new_empty((q.shape[0], call.heads, q.shape[1]), dtype=torch.float32)
+                return output, q.new_empty(
+                    (q.shape[0], call.heads, q.shape[1]), dtype=torch.float32
+                )
             return output
         if variant == "decode-multibuffer":
             if call.has_sinks:

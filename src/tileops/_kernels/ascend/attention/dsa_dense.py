@@ -297,10 +297,21 @@ def uses_d512_schedule(call, q, kv, indices):
 
 
 def uses_d576_schedule(call, q, kv, indices):
-    """Select the fused H128 DMA path for aligned BF16 calls with a RoPE tail."""
+    """Select H128 DMA for BF16 and compact causal FP16 prefixes."""
     topk = indices.shape[-1]
+    # FP16 uses the compacting kernel for complete causal prefixes.
+    compact_fp16 = (
+        q.dtype == torch.float16
+        and topk in (1024, 2048)
+        and q.shape[0] == 1
+        and q.shape[1] % 256 == 0
+        and isinstance(call.q_start_index_s, int)
+        and call.q_start_index_s >= 0
+        and call.q_start_index_s % 128 == 0
+        and call.q_start_index_s + q.shape[1] <= topk
+    )
     return (
-        q.dtype == torch.bfloat16
+        (q.dtype == torch.bfloat16 or compact_fp16)
         and kv.dtype == q.dtype
         and q.shape[2] == 128
         and call.kv_group == 1

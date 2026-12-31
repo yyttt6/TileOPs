@@ -12,7 +12,7 @@ from tileops._kernels.kernel_base import Kernel
 
 
 @functools.lru_cache(maxsize=64)
-def build(width, physical_rows, dtype, quantized):
+def build(width, physical_rows, dtype, quantized, *, prefill=False):
     tokens = T.dynamic("tokens")
     tile = min(1024, (width + 63) // 64 * 64)
     columns = (width + tile - 1) // tile
@@ -104,7 +104,7 @@ def build(width, physical_rows, dtype, quantized):
                             T.copy(qk[:count], KP[slot, col : col + count])
                             T.copy(qv[:count], VP[slot, col : col + count])
     elif columns == 1 and width == tile and dtype in ("float16", "bfloat16"):
-        batch_rows = min(16, max(1, 32768 // (tile * 2)))
+        batch_rows = 8 if prefill else min(16, max(1, 32768 // (tile * 2)))
 
         @T.prim_func
         def main(
@@ -213,7 +213,10 @@ class AscendPagedKVCacheWriteKernel(Kernel, PagedKVCacheWriteFwdInterface):
         ]
         if self.call.quantized:
             args.extend([k_scale, v_scale])
-        self.compiled(*args)
+        if not self.call.quantized and n >= 4096 and width == 1024 and k.dtype == torch.bfloat16:
+            build(width, physical, "bfloat16", False, prefill=True)(*args)
+        else:
+            self.compiled(*args)
         return None
 
 

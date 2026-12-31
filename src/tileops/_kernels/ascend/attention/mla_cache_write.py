@@ -12,10 +12,9 @@ from tileops._kernels.kernel_base import Kernel
 
 
 @functools.lru_cache(maxsize=64)
-def build_plain_batch(dc, pe, physical_rows, dtype):
+def build_plain_batch(dc, pe, physical_rows, dtype, batch=8):
     tokens = T.dynamic("tokens")
     width = dc + pe
-    batch = 8
     stride = (width + 31) // 32 * 32
 
     @T.prim_func
@@ -192,7 +191,22 @@ class AscendMLAKVCacheWriteKernel(Kernel, MLAKVCacheWriteFwdInterface):
             and self.call.latent_dim % 16 == 0
             and self.call.rope_dim % 16 == 0
         ):
-            self.compiled(
+            kernel = self.compiled
+            # The cache entry can serve decode and prefill. Select per launch
+            # so short calls retain their smaller row groups.
+            if (
+                self.call.latent_dim == 512
+                and self.call.rope_dim == 64
+                and kv_c.shape[0] >= 64 * 64
+            ):
+                kernel = build_plain_batch(
+                    512,
+                    64,
+                    self.call.physical_tokens,
+                    str(self.call.dtype).removeprefix("torch."),
+                    batch=64,
+                )
+            kernel(
                 kv_c,
                 k_pe,
                 cache.reshape(self.call.physical_tokens, self.call.row_width),
