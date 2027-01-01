@@ -101,7 +101,19 @@ def normalize(call, x, weight, residual=None):
         fused,
         call.round_before_norm,
     )
-    program = _program(*args, _GROUP_THREADS.get(args, _threads(columns)))
+    if (
+        rows in (65536, 98304)
+        and columns == 256
+        and groups == 1
+        and args[3] == "bfloat16"
+        and call.eps == 1e-6
+        and weighted
+        and call.zero_centered
+        and not fused
+    ):
+        program = _qnorm_rows(rows, columns, args[3], call.eps, 32)
+    else:
+        program = _program(*args, _GROUP_THREADS.get(args, _threads(columns)))
     args = (x.view(rows, columns),)
     if weighted:
         args = (*args, weight.view(groups, columns))
@@ -109,3 +121,65 @@ def normalize(call, x, weight, residual=None):
         y, updated = program(*args, residual.view(rows, columns))
         return y.view_as(x), updated.view_as(x)
     return program(*args).view_as(x)
+
+
+@lru_cache(maxsize=16)
+def _qnorm_rows(rows, columns, dtype, eps, group):
+    assert columns == 256 and rows % (64 * group) == 0
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((rows, columns), dtype),
+        w: T.Tensor((1, columns), dtype),
+        y: T.Tensor((rows, columns), dtype),
+    ):
+        with T.Kernel(64) as block:
+            data = T.alloc_shared((group, columns), dtype)
+            out = T.alloc_shared((group, columns), dtype)
+            scale = T.alloc_shared((columns,), dtype)
+            T.annotate_buffer_versions({data: 2, out: 2})
+            T.copy(w[0, :], scale)
+            for j in T.Pipelined(rows // (64 * group), num_stages=2):
+                first = (j * 64 + block) * group
+                T.copy(x[first : first + group, :], data)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    for r in T.serial(group):
+                        total = T.simd.alloc_local(1, "float32")
+                        total[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                        for i in T.unroll(4, explicit=True):
+                            v = T.simd.vcvt(
+                                T.simd.vld(data[r, i * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            total[0] = T.simd.vadd(total[0], T.simd.vmul(v, v, mask), mask)
+                        mean = T.simd.vmuls(
+                            T.simd.vdupv(T.simd.vcadd(total[0], mask), mask),
+                            T.float32(1 / 256),
+                            mask,
+                        )
+                        inverse = T.simd.vdiv(
+                            T.simd.vdup(T.float32(1), "float32"),
+                            T.simd.vsqrt(T.simd.vadds(mean, T.float32(eps), mask), mask),
+                            mask,
+                        )
+                        for i in T.unroll(4, explicit=True):
+                            value = T.simd.vcvt(
+                                T.simd.vld(data[r, i * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            weight = T.simd.vcvt(
+                                T.simd.vld(scale[i * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            output = T.simd.vmul(
+                                T.simd.vmul(value, inverse, mask),
+                                T.simd.vadds(weight, T.float32(1), mask),
+                                mask,
+                            )
+                            T.simd.vsts(
+                                out[r, i * 64],
+                                T.simd.vcvt(output, dtype, round="ROUND_R", sat=False, part=0),
+                                mask,
+                                dist="PK_B32",
+                            )
+                T.copy(out, y[first : first + group, :], l2_cache_ctrl=0)
+
+    return tilelang.compile(main, target="ascend", out_idx=[2])
