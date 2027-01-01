@@ -116,12 +116,9 @@ def comparisons(op_name, case):
             "torch-index-copy": private_inputs(write, case.inputs, 2),
         }
     if op_name == "NSAVarlenFwdOp":
-        from benchmarks.ops.bench_nsa import _fla_nsa_fwd
+        from benchmarks.ascend.nsa_selection import comparisons as nsa_comparisons
 
-        return {
-            "torch-ref": Implementation(case.reference),
-            "fla": fla_toolkit(Implementation(_fla_nsa_fwd(case.workload))),
-        }
+        return nsa_comparisons(case)
     if op_name == "MoEGroupedGEMMFP8FwdOp":
         from workloads.fp8_experts import grouped_torch
 

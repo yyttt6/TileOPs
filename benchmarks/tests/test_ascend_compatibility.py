@@ -298,3 +298,33 @@ def test_mx_graph_uses_the_same_input_bytes_and_runtime_values(monkeypatch):
         b.fill_(code)
         got = ops["torch-compile-npugraph-ex"].run(*args)
         torch.testing.assert_close(got, ops["torch"].run(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_packed_selected_blocks_mixed_requests(causal):
+    from types import SimpleNamespace
+
+    from benchmarks.ascend.nsa_selection import selected_blocks
+    from workloads.attention.nsa import NSASelectedCall
+
+    w = SimpleNamespace(scale=0.25, is_causal=causal, block_size=4)
+    rng = torch.Generator().manual_seed(234)
+    q = torch.randn(38, 4, 16, generator=rng)
+    k = torch.randn(51, 2, 16, generator=rng)
+    v = torch.randn(51, 2, 16, generator=rng)
+    blocks = torch.randint(-2, 12, (38, 2, 5), generator=rng, dtype=torch.int32)
+    blocks[..., 0] = 0
+    blocks[6, 0, :3] = 1
+    blocks[-1, :, -1] = 2**31 - 1
+    counts = torch.full((38, 2), 5, dtype=torch.int32)
+    counts[2] = 0
+    counts[4] = 1
+    q_ptr = torch.tensor([0, 3, 38], dtype=torch.int32)
+    kv_ptr = torch.tensor([0, 9, 51], dtype=torch.int32)
+    tokens = torch.tensor(
+        [(i, j) for i, n in enumerate([3, 35]) for j in range(n)], dtype=torch.int32
+    )
+    args = (q, k, v, blocks, counts, q_ptr, tokens, kv_ptr)
+    got = selected_blocks(w)(*args)
+    ref = NSASelectedCall.ref_program(w, *args)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)

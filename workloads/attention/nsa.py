@@ -613,7 +613,14 @@ class NSASelectedCall(NSAFwdCall):
                 )
                 pos = pos.flatten(2)
                 # Out-of-range positions are masked below; clamping keeps the gather legal.
-                k_slc, v_slc = (x[pos.clamp(0, n_key - 1), head] for x in (k_b, v_b))
+                if device.type == "npu":
+                    rows = pos.clamp(0, n_key - 1) * heads_kv + head
+                    k_slc, v_slc = (
+                        x.flatten(0, 1).index_select(0, rows.flatten()).unflatten(0, rows.shape)
+                        for x in (k_b, v_b)
+                    )
+                else:
+                    k_slc, v_slc = (x[pos.clamp(0, n_key - 1), head] for x in (k_b, v_b))
                 # A causal token sees keys up to itself, a non-causal one up to the sequence
                 # end; the queries are the last n_token of the n_key keys.
                 i_q = torch.arange(lo - bos, hi - bos, device=device) + n_key - n_token
