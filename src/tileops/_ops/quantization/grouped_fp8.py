@@ -16,7 +16,10 @@ __all__ = ["FP8QuantPerTokenGroupFwdOp"]
 
 def _exponent_bytes(parts):
     # Use byte arithmetic to avoid an int32 left shift on the host CPU.
-    return parts[..., 3] * 2 + (parts[..., 2] >> 7)
+    upper = parts[..., 3].contiguous()
+    # The top bit of the next byte is the exponent's low bit.
+    low = (parts[..., 2].contiguous() >= 128).to(torch.uint8)
+    return upper * 2 + low
 
 
 class FP8QuantPerTokenGroupFwdOp(Op):
