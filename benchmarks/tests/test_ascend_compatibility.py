@@ -107,7 +107,13 @@ def test_mxfp4_comparisons_include_per_expert_reference(monkeypatch):
 
     def pair(c, *, program, backend):
         assert c is case and callable(program) and backend == "npugraph_ex"
-        return {"torch": object(), "torch-compile-npugraph-ex": object()}
+        from benchmarks.api import Implementation
+
+        program.evidence = None
+        return {
+            "torch": Implementation(program),
+            "torch-compile-npugraph-ex": Implementation(program),
+        }
 
     monkeypatch.setattr(mxfp4, "torch_pair", pair)
     entries = comparisons(op, case)
@@ -262,3 +268,33 @@ def test_paged_dsa_keeps_repeated_slots_and_uses_logical_page_order():
     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     assert torch.equal(actual[0][0, 0, 0], actual[0][0, 0, 2])
     assert torch.equal(actual[0][1, 0, 0], cache[2, 0, :4].float())
+
+
+def test_mx_graph_uses_the_same_input_bytes_and_runtime_values(monkeypatch):
+    from types import SimpleNamespace
+
+    from benchmarks.api import Implementation
+    from benchmarks.ascend import mxfp4
+
+    x = torch.ones(2, 128).to(torch.float8_e4m3fn)
+    sa = torch.full((2, 1), 124, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    b = torch.full((1, 32, 64), 34, dtype=torch.uint8)
+    sb = torch.full((1, 32, 4), 122, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    args = (x, sa, b, sb, torch.tensor([2]))
+    case = SimpleNamespace(inputs=args)
+
+    def pair(c, *, program, backend):
+        def graph(*inputs):
+            assert all(x.data_ptr() == y.data_ptr() for x, y in zip(args, inputs, strict=True))
+            assert all(y.dtype == torch.uint8 for y in inputs[:-1])
+            return program(*inputs)
+
+        graph.evidence = object()
+        return {"torch-compile-npugraph-ex": Implementation(graph)}
+
+    monkeypatch.setattr(mxfp4, "torch_pair", pair)
+    ops = mxfp4._packed_pair(case, _program(_segments([2])))
+    for code in (34, 17, 136):
+        b.fill_(code)
+        got = ops["torch-compile-npugraph-ex"].run(*args)
+        torch.testing.assert_close(got, ops["torch"].run(*args), rtol=0, atol=0)

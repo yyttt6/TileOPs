@@ -63,6 +63,25 @@ def _program(bounds):
     return grouped
 
 
+def _packed_pair(case, product):
+    # Mixed E8M0/E4M3 replay on Ascend 950 showed an
+    # unprofiled TensorMoveAiCpu. Expose the same storage as uniform bytes
+    # to graph replay. No allocation, repacking or numerical conversion.
+    a_dtype, scale_dtype = (x.dtype for x in case.inputs[:2])
+
+    def from_bytes(a, sa, b, sb, ends):
+        return product(a.view(a_dtype), sa.view(scale_dtype), b, sb.view(scale_dtype), ends)
+
+    pair = torch_pair(case, program=from_bytes, backend="npugraph_ex")
+    compiled = pair["torch-compile-npugraph-ex"].run
+
+    def replay(a, sa, b, sb, ends):
+        return compiled(a.view(torch.uint8), sa.view(torch.uint8), b, sb.view(torch.uint8), ends)
+
+    replay.evidence = compiled.evidence
+    return {"torch": Implementation(product), "torch-compile-npugraph-ex": Implementation(replay)}
+
+
 def comparisons(case):
     a, sa, b, sb, ends = case.inputs
     layout = case._call.params["layout"]
@@ -78,6 +97,6 @@ def comparisons(case):
     if len(edges) != b.size(0) or edges[-1] != len(a) or not len(a):
         raise ValueError("Expected a nonempty packed activation bank")
     bounds = _segments(edges)
-    pair = torch_pair(case, program=_program(bounds), backend="npugraph_ex")
+    pair = _packed_pair(case, _program(bounds))
     pair["torch-ref"] = Implementation(case.reference)
     return pair
