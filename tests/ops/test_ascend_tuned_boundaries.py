@@ -131,3 +131,39 @@ def test_nsa_decode_reuses_live_block_ids_and_counts(device):
     out = op(q, k, v, ids, count, qptr, tokens, cu_seqlens_k=kptr)
     assert torch.equal(out[:, :12], torch.full_like(out[:, :12], 2))
     assert torch.equal(out[:, 12:], torch.full_like(out[:, 12:], 4))
+
+
+@pytest.mark.parametrize("name", ["flash-next-decode", "decode-h24-g3", "decode-h32-g2"])
+def test_gdn_decode_four_updates_from_benchmark_seed(device, name):
+    """Seed before the binder materializes either of the two persistent states."""
+    import hashlib
+
+    from benchmarks._cases import entry
+    from benchmarks.api import cases
+    from benchmarks.ascend.torch_pair import npu_baselines
+    from tileops.sequence_modeling import FusedGatedDeltaNetDecodeFwdOp
+    from workloads.numerics import compare_outputs
+
+    op = FusedGatedDeltaNetDecodeFwdOp.__name__
+    case = next(item for item in cases(op) if item.id == name)
+    seed = int.from_bytes(hashlib.sha256(f"{op}::{name}".encode()).digest()[:4], "little")
+    torch.manual_seed(seed)
+    args = case.inputs
+    kernel = entry(op).binder(FusedGatedDeltaNetDecodeFwdOp(**case.arguments), case)
+    pair = npu_baselines(op, case)
+    for implementation in (kernel, *pair.values()):
+        implementation.reset()
+        inputs = list(args)
+        states = implementation.args[3:5]
+        for step in range(4):
+            inputs[0] = args[0] if step % 2 == 0 else -args[0]
+            expected = case.reference(*inputs)
+            live = list(inputs)
+            live[3:5] = states
+            actual = implementation.run(*live)
+            compare_outputs(actual, expected, case.workload.verification(*inputs))
+            for state, written in zip(states, actual[1:], strict=True):
+                assert state.data_ptr() == written.data_ptr()
+            inputs[3:5] = expected[1:]
+    evidence = pair["torch-compile-npugraph-ex"].run.evidence
+    assert len(evidence.graphs) == 1 and evidence.executions == 4
