@@ -42,7 +42,14 @@ def _inject_gated(branch, residual, logits):
 
 
 def gated_residual_projection(call, branch, weight, residual, logits):
-    return _inject_gated(_linear(branch, weight), residual, logits)
+    projected = _linear(branch, weight)
+    if (
+        tuple(branch.shape) == (1, 3072)
+        and tuple(logits.shape) == (1, 2)
+        and tuple(projected.shape) == (1, 2048)
+    ):
+        return _merge_logits(1, 2, 2048, False, 128)(projected, residual, logits)
+    return _inject_gated(projected, residual, logits)
 
 
 def gated_residual_mix(call, residual, norm_weight, joint_weight, up_weight):
