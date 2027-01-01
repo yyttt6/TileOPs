@@ -44,12 +44,9 @@ def test_gdn_fwd_bench(case) -> None:
         return chunk_gated_delta_rule(q, k, v, g=g, beta=beta, cu_seqlens_cpu=cu_cpu, **arguments)
 
     if "state_indices" in case._call.signature.inputs:
-        from benchmarks._cases.linear_attention import private_pool
-        from tileops._ops.linear_attention.state_pool import run_pooled
+        from benchmarks.ascend.pooled_delta import fla_comparison
 
-        bench.Runner(op, case).compare(
-            {"fla": private_pool(lambda *args: run_pooled(fla_fn, *args), case)}
-        )
+        bench.Runner(op, case).compare(fla_comparison("GDNFwdOp", case))
         return
 
     prefill = flashinfer_op("gdn_prefill.chunk_gated_delta_rule")

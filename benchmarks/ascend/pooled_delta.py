@@ -35,7 +35,10 @@ def _gdn(params):
             use_qk_l2norm_in_kernel=params["use_qk_l2norm_in_kernel"],
             state_v_first=params["state_v_first"],
         )
-        if q.shape[1] == 1:
+        # For a packed state pool keep the live recurrence in FP32. FLA's
+        # chunked prefill failed the normalized-error check on ragged groups
+        # with three value heads sharing each query head.
+        if q.shape[1] == 1 or (cu is not None and v.shape[2] == 3 * q.shape[2]):
             return fused_recurrent_gated_delta_rule(q, k, v, g=g, beta=beta, **arguments)
         return chunk_gated_delta_rule(q, k, v, g=g, beta=beta, cu_seqlens_cpu=cu_cpu, **arguments)
 
