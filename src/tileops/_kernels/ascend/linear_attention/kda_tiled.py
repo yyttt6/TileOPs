@@ -54,7 +54,10 @@ def _kda_kernel(
     )
     if VECTOR:
         VPW = 1
-    VPW = values_per_warp or (8 if vfirst else VPW)
+    # A whole 128-column head fits the long value-major scan. Retain
+    # two owners per head on single-token decode.
+    v_columns = 16 if S == 4096 and B == 1 and N == 3 and HV == 64 and DK == DV == 128 else 8
+    VPW = values_per_warp or (v_columns if vfirst else VPW)
     BV = 8 * VPW
     PV = max(BV, 16)
     VT = (DV + BV - 1) // BV
