@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.compile_contract import assert_op_owns_graph_nodes, register_compile_contract
+from tests.compile_contract import operator_overload, register_compile_contract
 from tileops.attention import (
     BlockIndexPrepareFwdOp,
     FP8LightningIndexQueryFwdOp,
@@ -55,6 +55,63 @@ for cls, _ in _EXAMPLES:
     register_compile_contract(cls)
 
 
+class _Graph:
+    """Capture a cold, complete TileOPs graph and replay it on one fixed set of buffers.
+
+    Use the native NPU capture API for the operator-boundary tests. The
+    benchmark's PyTorch baselines separately use npugraph_ex fullgraph.
+    """
+
+    def __init__(self, op):
+        self.expected = {operator_overload(name) for name in type(op).compile_op_names}
+        self.replays = 0
+
+    def compile(self, gm, example_inputs):
+        import operator
+
+        nodes = {
+            node.target
+            for node in gm.graph.nodes
+            if node.op == "call_function" and node.target is not operator.getitem
+        }
+        assert nodes and nodes <= self.expected
+        graph = None
+        addresses = None
+        outputs = None
+
+        def execute(*args):
+            nonlocal graph, addresses, outputs
+            pointers = tuple(a.data_ptr() for a in args if isinstance(a, torch.Tensor))
+            if graph is None:
+                addresses = pointers
+                # Warm compilation and allocator pools outside capture. Use
+                # the real addresses, but undo any writes before every call.
+                saved = [
+                    (a, a.clone())
+                    for a in args
+                    if isinstance(a, torch.Tensor) and a.data_ptr() in self.written
+                ]
+                stream = torch.npu.Stream()
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
+                    gm(*args)
+                    for x, backup in saved:
+                        x.copy_(backup)
+                stream.synchronize()
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, stream=stream):
+                    outputs = gm(*args)
+                for x, backup in saved:
+                    x.copy_(backup)
+            assert pointers == addresses
+            graph.replay()
+            torch.npu.synchronize()
+            self.replays += 1
+            return outputs
+
+        return execute
+
+
 @pytest.mark.smoke
 @pytest.mark.parametrize("op_type,case_id", _EXAMPLES)
 def test_ascend_operator_boundary(op_type, case_id):
@@ -75,10 +132,19 @@ def test_ascend_operator_boundary(op_type, case_id):
 
         torch._dynamo.reset()
         op = op_type(**case.arguments)
-        compiled = torch.compile(op, backend="npugraph_ex", fullgraph=True, dynamic=False)
-        for fn in (compiled, op):
-            values = inputs()
-            args, kw = call.signature.forward_arguments(values)
+        values = inputs()
+        backend = _Graph(op)
+        backend.written = {
+            x.data_ptr()
+            for key, x in zip(call.signature.inputs, values, strict=True)
+            if key in call.written
+        }
+        compiled = torch.compile(op, backend=backend.compile, fullgraph=True, dynamic=False)
+        args, kw = call.signature.forward_arguments(values)
+        for fn in (compiled, compiled, op):
+            for key, x, initial in zip(call.signature.inputs, values, case.inputs, strict=True):
+                if key in call.written:
+                    x.copy_(initial)
             output = fn(*args, **kw)
             if call.written:
                 states = tuple(
@@ -88,7 +154,7 @@ def test_ascend_operator_boundary(op_type, case_id):
                 )
                 output = (*(output if isinstance(output, tuple) else (output,)), *states)
             compare_outputs(output, ref, case.verification)
-        assert_op_owns_graph_nodes(op, *args, **kw)
+        assert backend.replays == 2
     finally:
         case._release()
         torch._dynamo.reset()
