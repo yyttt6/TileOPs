@@ -1154,6 +1154,20 @@ def ref_moe_grouped_gemm_mxfp4(
         return power.masked_fill(exponent == 255, float("nan"))
 
     a_f = a.float() * fp32(a_scale).repeat_interleave(128, dim=-1)
+    if layout.kind == "contiguous" and layout.metadata_kind == "physical_psum":
+        # The largest expert bank has 2**32 logical E2M1 elements. Decode
+        # live experts individually so no full-size integer index is needed.
+        edges = layout_metadata.tolist()
+        output = torch.zeros((a.size(0), b.size(1)), device=a.device, dtype=torch.bfloat16)
+        start = 0
+        for expert, end in enumerate(edges):
+            start = (start + layout.alignment - 1) // layout.alignment * layout.alignment
+            if end > start:
+                scales = fp32(b_scale[expert]).repeat_interleave(32, dim=-1)
+                weight = unpack_e2m1(b[expert]) * scales
+                output[start:end] = (a_f[start:end] @ weight.T).bfloat16()
+            start = end
+        return output
     b_f = unpack_e2m1(b) * fp32(b_scale).repeat_interleave(32, dim=-1)
     return ref_moe_grouped_gemm(a_f, b_f, layout_metadata, layout, torch.bfloat16)
 

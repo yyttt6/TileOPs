@@ -7,7 +7,7 @@ import tilelang.ascend.language as T
 
 
 @functools.lru_cache(maxsize=256)
-def build(m, n, dtype, eps, gated):
+def build(m, n, dtype, eps, gated, lanes=256):
     assert 0 < n <= 4096
     width = tilelang.next_power_of_2(n)
     pitch = max(16, (n + 15) // 16 * 16)
@@ -35,7 +35,7 @@ def build(m, n, dtype, eps, gated):
                     T.copy(B[row, :n], b[:n])
                     if gated:
                         T.copy(G[row, :n], g[:n])
-                    with T.SimtVF(threads=min(256, width)):
+                    with T.SimtVF(threads=min(lanes, width)):
                         total = T.alloc_reducer((1,), "float32", op="sum")
                         T.reducer_init(total)
                         for i in T.Parallel(width):

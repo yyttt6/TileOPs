@@ -39,6 +39,7 @@ def recurrent(
     offsets,
     lower_bound,
     has_bias,
+    column_tile=0,
 ):
     packed = bool(offsets)
     N = len(offsets) - 1 if packed else B
@@ -47,6 +48,7 @@ def recurrent(
         cols = min(tilelang.next_power_of_2(V), 64 if N * HV < 64 else 128)
     if S == 1 and not packed:
         cols = max(64, cols)
+    cols = column_tile or cols
     kp = tilelang.next_power_of_2(K)
     tiles = (V + cols - 1) // cols
     jobs = N * HV * tiles

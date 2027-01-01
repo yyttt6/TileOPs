@@ -44,6 +44,23 @@ def comparisons(op_name, case):
     call = case._call
     if op_name != call.signature.name:
         raise ValueError("Mismatched workload")
+    if op_name in ("AdaLayerNormFwdOp", "AdaLayerNormZeroFwdOp"):
+        # Native 16-bit layer_norm would round before modulation. Promote
+        # until the final store to match the operator's single rounding.
+        import torch
+
+        def modulated(x, scale, shift, gate=None):
+            rows = torch.nn.functional.layer_norm(
+                x.float(), (x.size(-1),), eps=case.arguments["eps"]
+            )
+            out = scale.float() * rows + shift.float()
+            if gate is not None:
+                out = out * gate.float()
+            return out.to(x.dtype)
+
+        return torch_pair(case, backend="npugraph_ex", program=modulated)
+    if op_name in ("GroupNormFwdOp", "FusedAddLayerNormFwdOp"):
+        return torch_pair(case, backend="npugraph_ex")
     if op_name == "GQADenseFwdOp":
         from workloads.attention.gqa.dense import GQADensePrefillCall
 
@@ -75,6 +92,17 @@ def comparisons(op_name, case):
             "torch-ref": Implementation(case.reference),
             "fla": Implementation(_fla_nsa_fwd(case.workload)),
         }
+    if op_name == "MoEGroupedGEMMFP8FwdOp":
+        from workloads.fp8_experts import grouped_torch
+
+        layout = call.params["layout"]
+
+        def product(*a):
+            return grouped_torch(*a, layout).bfloat16()
+
+        return {"torch-grouped": Implementation(product)}
+    if op_name in ("MoEGroupedGEMMMXFP4FwdOp", "MoEPostPermuteFwdOp"):
+        return {"torch-ref": Implementation(case.reference)}
     if op_name == "BMMFwdOp":
         return {"torch-bmm": Implementation(case.torch)}
     if op_name == "GroupedGEMMFwdOp":
@@ -98,6 +126,10 @@ def comparisons(op_name, case):
         pair = torch_pair(case, backend="npugraph_ex", program=loop)
         pair["torch"] = Implementation(case.torch)
         return pair
+    if op_name in ("GDNFwdOp", "KDAFwdOp") and "state_indices" in call.signature.inputs:
+        from benchmarks.ascend.pooled_delta import fla_comparison
+
+        return fla_comparison(op_name, case)
     if op_name == "GEMMFP8FwdOp":
         return {"torch-fp32-ref": Implementation(case.reference)}
     if op_name == "GEMMINT8W8A8FwdOp":
@@ -130,12 +162,24 @@ def comparisons(op_name, case):
     if op_name == "FusedTopKFwdOp":
         return {"torch-ref": Implementation(case.torch)}
     if op_name in {
+        "DivFwdOp",
+        "WhereFwdOp",
+        "SiLUAndMulFwdOp",
+        "ArgmaxFwdOp",
+        "ArgminFwdOp",
+        "CumprodFwdOp",
+        "CumsumFwdOp",
+        "StdFwdOp",
+        "VarFwdOp",
+        "VarMeanFwdOp",
+        "VectorNormFwdOp",
         "FP8QuantPerTokenGroupFwdOp",
         "TopKTopPMaskFwdOp",
         "TopKSelectFwdOp",
         "RMSNormFwdOp",
         "FusedAddRMSNormFwdOp",
         "Mamba2FwdOp",
+        "RoPECosSinFwdOp",
         "RoPEFwdOp",
         "RoPELlama31FwdOp",
         "LongRoPEFwdOp",

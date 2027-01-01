@@ -50,7 +50,7 @@ def make_fused_topk(
     routed_scaling_factor: float = 1.0,
 ):
     """Build ``main(logits_gm, bias_gm, weights_gm, ids_gm)`` for one routing call."""
-    if scoring_func not in ("softmax", "sigmoid", "scores"):
+    if scoring_func not in ("softmax", "sigmoid", "scores", "sqrtsoftplus"):
         raise ValueError(f"unknown scoring_func: {scoring_func!r}")
     if with_bias and scoring_func == "softmax":
         raise ValueError("with_bias requires scoring_func='sigmoid'")
@@ -153,6 +153,17 @@ def make_fused_topk(
                             else:
                                 inv_row_sum = T.alloc_var(T.float32)
                                 inv_row_sum = T.float32(1) / l_sum
+                    elif scoring_func == "sqrtsoftplus":
+                        for j in T.serial(elems_per_thread):
+                            value = my_scores[j]
+                            numerator = T.exp(-T.abs(value))
+                            log_term = T.if_then_else(
+                                numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                            )
+                            my_scores[j] = T.sqrt(T.max(value, T.float32(0)) + log_term)
+                        if not renormalize:
+                            inv_row_sum = T.alloc_var(T.float32)
+                            inv_row_sum = T.float32(routed_scaling_factor if scaled else 1.0)
                     elif scoring_func == "scores":
                         if not renormalize:
                             inv_row_sum = T.alloc_var(T.float32)
@@ -283,6 +294,12 @@ def make_fused_topk(
                             logit = T.cast(x_ub[warp_id, idx_vals[lane_id]], "float32")
                             if scoring_func == "softmax":
                                 orig = T.exp(logit - l_max)
+                            elif scoring_func == "sqrtsoftplus":
+                                numerator = T.exp(-T.abs(logit))
+                                log_term = T.if_then_else(
+                                    numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                                )
+                                orig = T.sqrt(T.max(logit, T.float32(0)) + log_term)
                             elif scoring_func == "scores":
                                 orig = logit
                             else:
@@ -304,6 +321,12 @@ def make_fused_topk(
                                 logit = T.cast(x_ub[warp_id, idx_vals[k]], "float32")
                                 if scoring_func == "softmax":
                                     orig = T.exp(logit - l_max)
+                                elif scoring_func == "sqrtsoftplus":
+                                    numerator = T.exp(-T.abs(logit))
+                                    log_term = T.if_then_else(
+                                        numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                                    )
+                                    orig = T.sqrt(T.max(logit, T.float32(0)) + log_term)
                                 elif scoring_func == "scores":
                                     orig = logit
                                 else:

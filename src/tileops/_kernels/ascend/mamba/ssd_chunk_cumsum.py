@@ -76,10 +76,10 @@ def _preprocess(
 
 
 @functools.lru_cache(maxsize=128)
-def build(b, s, h, q, dtype, bias, softplus, lower, upper):
+def build(b, s, h, q, dtype, bias, softplus, lower, upper, head_tile=16):
     chunks = s // q
     rows = b * h * chunks
-    heads = min(16, h)
+    heads = min(head_tile, h)
     head_tiles = (h + heads - 1) // heads
     groups = b * head_tiles * chunks
     pitch = (q + 63) // 64 * 64

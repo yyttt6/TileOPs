@@ -17,7 +17,7 @@ else:
     from tileops.backend._registry import register_kernel_type
 
     @functools.lru_cache(maxsize=256)
-    def build_resident(m, n, dtype, eps, weighted, biased):
+    def build_resident(m, n, dtype, eps, weighted, biased, lanes=256):
         assert 0 < n <= 8192
         width = tilelang.next_power_of_2(n)
         pitch = max(16, (n + 15) // 16 * 16)
@@ -47,11 +47,11 @@ else:
                     if row < m:
                         T.copy(X[row, :n], x[:n])
                         T.copy(R[row, :n], residual[:n])
-                        with T.SimtVF(threads=256):
+                        with T.SimtVF(threads=lanes):
                             for i in T.Parallel(width):
                                 if i < n:
                                     x[i] = T.cast(x[i], "float32") + T.cast(residual[i], "float32")
-                        with T.SimtVF(threads=256):
+                        with T.SimtVF(threads=lanes):
                             total = T.alloc_reducer((1,), "float32", op="sum")
                             T.reducer_init(total)
                             for i in T.Parallel(width):

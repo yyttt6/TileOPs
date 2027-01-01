@@ -62,11 +62,21 @@ def _rotate(tokens, heads, dim, half, positions, dtype, cos_type, sin_type, inte
 
 @lru_cache(maxsize=128)
 def _staged(
-    tokens, heads, dim, half, positions, dtype, cos_type, sin_type, interleaved, dense_period
+    tokens,
+    heads,
+    dim,
+    half,
+    positions,
+    dtype,
+    cos_type,
+    sin_type,
+    interleaved,
+    dense_period,
+    max_group=8192,
 ):
     # A block loads both members of each pair before storing the output; the
     # contiguous in-place specialization can therefore use the input as its destination.
-    group = min(heads, 8192 // dim)
+    group = min(heads, max_group, 8192 // dim)
     while heads % group:
         group -= 1
     groups = heads // group

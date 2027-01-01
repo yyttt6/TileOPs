@@ -272,6 +272,27 @@ class GatedDeltaCall(CallWorkload):
         state_indices=None,
         num_accepted_tokens=None,
     ):
+        if q.device.type == "npu":
+            # FP64 triangular solves must keep their precision on this host.
+            # Hold the oracle outside the reported NPU invocation.
+            inputs = (
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state,
+                cu_seqlens,
+                cu_seqlens_cpu,
+                a_log,
+                dt_bias,
+                state_indices,
+                num_accepted_tokens,
+            )
+            result = self.ref_program(
+                *(z.cpu() if isinstance(z, torch.Tensor) else z for z in inputs)
+            )
+            return tuple(z.to(q.device) for z in result)
         p = self.call.indices
         flags = dict(
             scale=p["scale"],

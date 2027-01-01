@@ -48,4 +48,9 @@ def _deepgemm_masked(case) -> bench.Implementation:
 @pytest.mark.parametrize("case", bench.cases(MoEGroupedGEMMFP8FwdOp), ids=lambda case: case.id)
 def test_moe_grouped_gemm_fp8_bench(case) -> None:
     op = MoEGroupedGEMMFP8FwdOp(**case.arguments)
+    if case._call.params["layout"].kind == "contiguous":
+        from benchmarks.ascend.extensions import comparisons
+
+        bench.Runner(op, case).compare(comparisons("MoEGroupedGEMMFP8FwdOp", case))
+        return
     bench.Runner(op, case).compare({DEEPGEMM_TAG: _deepgemm_masked(case)})

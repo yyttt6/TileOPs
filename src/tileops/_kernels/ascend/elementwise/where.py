@@ -48,10 +48,10 @@ if T is not None:
                     y[i] = T.if_then_else(c[i] != 0, x[i], z[i])
 
     @functools.lru_cache(maxsize=256)
-    def build(cs, xs, zs, shape, dtype, itemsize):
+    def build(cs, xs, zs, shape, dtype, itemsize, tile_bytes=16384):
         n = math.prod(shape)
         nc, nx, nz = math.prod(cs), math.prod(xs), math.prod(zs)
-        tile, stages = 16384 // itemsize, 3
+        tile, stages = tile_bytes // itemsize, 3
         full, tail = divmod(n, tile)
         grid = min(64, full) if full else 1
         padded = (tail + 127) // 128 * 128

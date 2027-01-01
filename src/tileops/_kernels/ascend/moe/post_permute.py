@@ -14,9 +14,9 @@ from tileops.backend._registry import register_kernel_type
 
 
 @functools.lru_cache(maxsize=32)
-def _build(tokens, top_k, hidden, rows, dtype, out_dtype, scale):
+def _build(tokens, top_k, hidden, rows, dtype, out_dtype, scale, max_width=1024):
     # Bound tile storage even for large top-k. Split single-token decode across cores.
-    channels = min(1024, max(64, ((hidden + 63) // 64) * 64))
+    channels = min(max_width, max(64, ((hidden + 63) // 64) * 64))
     if tokens < 32:
         channels = min(channels, max(64, ((hidden * tokens + 4095) // 4096) * 64))
     channels = min(channels, max(64, (32768 // max(1, top_k) // 64) * 64))
@@ -247,8 +247,8 @@ register_kernel_type("MoEPostPermuteFwdOp", "ascend", AscendMoEPostPermuteKernel
 
 
 @functools.lru_cache(maxsize=64)
-def _merge_residual(tokens, top_k, hidden, rows, dtype, out_dtype, scale):
-    tiles = (hidden + 127) // 128
+def _merge_residual(tokens, top_k, hidden, rows, dtype, out_dtype, scale, width=128):
+    tiles = (hidden + width - 1) // width
     tasks = tokens * tiles
     grid = min(64, tasks)
 
@@ -264,8 +264,8 @@ def _merge_residual(tokens, top_k, hidden, rows, dtype, out_dtype, scale):
             for task in T.serial(core, tasks, grid):
                 token = task // tiles
                 with T.SimtVF(threads=128):
-                    for lane in T.Parallel(128):
-                        col = task % tiles * 128 + lane
+                    for lane in T.Parallel(width):
+                        col = task % tiles * width + lane
                         if col < hidden:
                             total = T.alloc_local((1,), "float32")
                             total[0] = 0

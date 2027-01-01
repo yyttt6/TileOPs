@@ -60,8 +60,8 @@ def _scan(x, y, state, rows, count, dtype: str):
 
 
 @functools.lru_cache(maxsize=256)
-def build(m, n, dtype):
-    width = min(8192, max(64, tilelang.next_power_of_2(n)))
+def build(m, n, dtype, max_width=8192):
+    width = min(max_width, max(64, tilelang.next_power_of_2(n)))
     rows = 1
     groups = (m + rows - 1) // rows
     blocks = min(64, groups)

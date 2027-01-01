@@ -236,8 +236,8 @@ if T is not None:
                 T.simd.vsts(output_bits[r, 0], bits, two, extent=2)
 
     @functools.lru_cache(maxsize=256)
-    def build(m, n, dtype):
-        width = max(32, min(8192, tilelang.next_power_of_2(n)))
+    def build(m, n, dtype, max_width=8192):
+        width = max(32, min(max_width, tilelang.next_power_of_2(n)))
         chunks = (n + width - 1) // width
         pitch = min(width, (n + 15) // 16 * 16)
         rows = 1 if chunks > 1 else min(4, m)

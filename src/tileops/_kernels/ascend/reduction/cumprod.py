@@ -174,8 +174,8 @@ def _logscan(x, y, state, count, dtype: str):
 
 
 @functools.lru_cache(maxsize=256)
-def build(m, n, dtype):
-    width = min(8192, max(64, tilelang.next_power_of_2(n)))
+def build(m, n, dtype, max_width=8192):
+    width = min(max_width, max(64, tilelang.next_power_of_2(n)))
     blocks = min(64, m)
     parts = (n + width - 1) // width
 

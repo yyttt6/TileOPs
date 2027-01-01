@@ -27,6 +27,7 @@ def _kda_kernel(
     beta_sigmoid,
     neg_eigval,
     scale,
+    values_per_warp=0,
 ):
     BK = (DK + 31) // 32 * 32
     RD = BK // 32
@@ -53,6 +54,7 @@ def _kda_kernel(
     )
     if VECTOR:
         VPW = 1
+    VPW = values_per_warp or VPW
     BV = 8 * VPW
     PV = max(BV, 16)
     VT = (DV + BV - 1) // BV
