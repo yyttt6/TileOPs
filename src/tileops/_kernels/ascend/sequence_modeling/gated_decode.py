@@ -164,7 +164,8 @@ def fused_gated_delta_net_decode(
     geometry = _DELTA_TILES.get((b, x.shape[1], in_weight.shape[0]))
     # A few BF16 projection ties at this width can change the fourth
     # recurrent state beyond its FP32 tolerance. Accumulate before rounding.
-    if (b, heads, d, x.shape[1], in_weight.shape[0]) == (1, 48, 128, 2560, 16480):
+    full_width = (b, heads, d, x.shape[1], in_weight.shape[0]) == (1, 48, 128, 2560, 16480)
+    if full_width:
         projected = torch.mm(x.float(), in_weight.float().T).bfloat16()
     else:
         projected = _linear(x, in_weight, geometry)
@@ -180,10 +181,18 @@ def fused_gated_delta_net_decode(
         return y.repeat_interleave(heads // keys, dim=1).reshape(b * heads, d)
 
     decay = torch.exp(-a_log.exp() * F.softplus(gate.float() + dt_bias))
-    if (b, heads, d, x.shape[1], in_weight.shape[0]) == (1, 48, 128, 2560, 16480):
-        program = _simd_update(b * heads, d)
-    else:
-        program = _update(b * heads, d, 64)
+    if full_width and channels == 10240 and norm_weight.is_contiguous():
+        query, key = _unit_vectors(16, 128)(mixed[:, :4096].view(2, 16, 128))
+        out = _simd_update(48, 128)(
+            state.view(-1, 128, 128),
+            query,
+            key,
+            v.view(48, 128),
+            decay.flatten(),
+            beta.float().sigmoid().flatten(),
+        )
+        return _post_gate(call.eps)(out, norm_weight.view(48, 128), z.view(48, 128)).view(1, 6144)
+    program = _simd_update(b * heads, d) if full_width else _update(b * heads, d, 64)
     out = program(
         state.view(-1, d, d),
         normalized(q) * d**-0.5,
@@ -484,3 +493,108 @@ def _simd_update(rows, width):
             T.copy(result, out[h, :])
 
     return tilelang.compile(main, target="ascend", out_idx=[6])
+
+
+@lru_cache(maxsize=4)
+def _unit_vectors(heads, width):
+    dtype = "bfloat16"
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((2, heads, width), dtype),
+        q: T.Tensor((heads * 3, width), "float32"),
+        k: T.Tensor((heads * 3, width), "float32"),
+    ):
+        with T.Kernel(heads) as h:
+            raw = T.alloc_shared((2, 128), dtype)
+            out = T.alloc_shared((2, 3, 128), "float32")
+            T.copy(x[0, h, :], raw[0, :])
+            T.copy(x[1, h, :], raw[1, :])
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                for i in T.unroll(2, explicit=True):
+                    left = T.simd.vcvt(T.simd.vld(raw[i, 0], "UNPK_B16"), "float32", part=0)
+                    right = T.simd.vcvt(T.simd.vld(raw[i, 64], "UNPK_B16"), "float32", part=0)
+                    sq = T.simd.vadd(
+                        T.simd.vmul(left, left, mask), T.simd.vmul(right, right, mask), mask
+                    )
+                    total = T.simd.vadds(
+                        T.simd.vdupv(T.simd.vcadd(sq, mask), mask), T.float32(1e-6), mask
+                    )
+                    inv = T.simd.vdiv(
+                        T.simd.vdup(T.float32(1), "float32"), T.simd.vsqrt(total, mask), mask
+                    )
+                    for j in T.unroll(3, explicit=True):
+                        if i == 0:
+                            T.simd.vsts(
+                                out[i, j, 0],
+                                T.simd.vmuls(
+                                    T.simd.vmul(left, inv, mask), T.float32(128**-0.5), mask
+                                ),
+                                mask,
+                            )
+                            T.simd.vsts(
+                                out[i, j, 64],
+                                T.simd.vmuls(
+                                    T.simd.vmul(right, inv, mask), T.float32(128**-0.5), mask
+                                ),
+                                mask,
+                            )
+                        else:
+                            T.simd.vsts(out[i, j, 0], T.simd.vmul(left, inv, mask), mask)
+                            T.simd.vsts(out[i, j, 64], T.simd.vmul(right, inv, mask), mask)
+            T.copy(out[0, :, :], q[h * 3 : h * 3 + 3, :])
+            T.copy(out[1, :, :], k[h * 3 : h * 3 + 3, :])
+
+    return tilelang.compile(main, target="ascend", out_idx=[1, 2])
+
+
+@lru_cache(maxsize=4)
+def _post_gate(eps):
+    dtype = "bfloat16"
+
+    @T.prim_func
+    def main(
+        v: T.Tensor((48, 128), dtype),
+        w: T.Tensor((48, 128), dtype),
+        z: T.Tensor((48, 128), dtype),
+        y: T.Tensor((48, 128), dtype),
+    ):
+        with T.Kernel(48) as h:
+            x = T.alloc_shared((128,), dtype)
+            weight = T.alloc_shared((128,), dtype)
+            gate = T.alloc_shared((128,), dtype)
+            out = T.alloc_shared((128,), dtype)
+            T.copy(v[h, :], x)
+            T.copy(w[h, :], weight)
+            T.copy(z[h, :], gate)
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                a = T.simd.vcvt(T.simd.vld(x[0], "UNPK_B16"), "float32", part=0)
+                b = T.simd.vcvt(T.simd.vld(x[64], "UNPK_B16"), "float32", part=0)
+                sq = T.simd.vadd(T.simd.vmul(a, a, mask), T.simd.vmul(b, b, mask), mask)
+                mean = T.simd.vmuls(
+                    T.simd.vdupv(T.simd.vcadd(sq, mask), mask), T.float32(1 / 128), mask
+                )
+                one = T.simd.vdup(T.float32(1), "float32")
+                inv = T.simd.vdiv(
+                    one, T.simd.vsqrt(T.simd.vadds(mean, T.float32(eps), mask), mask), mask
+                )
+                for j in T.unroll(2, explicit=True):
+                    xj = T.simd.vcvt(T.simd.vld(x[j * 64], "UNPK_B16"), "float32", part=0)
+                    wj = T.simd.vcvt(T.simd.vld(weight[j * 64], "UNPK_B16"), "float32", part=0)
+                    zj = T.simd.vcvt(T.simd.vld(gate[j * 64], "UNPK_B16"), "float32", part=0)
+                    sig = T.simd.vdiv(
+                        one, T.simd.vadd(one, T.simd.vexp(T.simd.vneg(zj, mask), mask), mask), mask
+                    )
+                    norm = T.simd.vmul(T.simd.vmul(xj, inv, mask), wj, mask)
+                    result = T.simd.vmul(norm, sig, mask)
+                    T.simd.vsts(
+                        out[j * 64],
+                        T.simd.vcvt(result, dtype, round="ROUND_R", sat=False, part=0),
+                        mask,
+                        dist="PK_B32",
+                    )
+            T.copy(out, y[h, :])
+
+    return tilelang.compile(main, target="ascend", out_idx=[3])
