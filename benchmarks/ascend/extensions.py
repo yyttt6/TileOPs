@@ -39,6 +39,23 @@ def _qk(case):
     return torch_pair(case, program=update, backend="npugraph_ex", written=(0,))
 
 
+def _prefix_products(x, dim, dtype):
+    """Compute every inclusive prefix by merging disjoint consecutive spans."""
+    import torch
+
+    current = x.movedim(dim, -1).float()
+    count = current.shape[-1]
+    distance = 1
+    while distance < count:
+        # Each lane merges the preceding span with its own, doubling the
+        # covered length on each pass. No logarithms or sign assumptions.
+        current = torch.cat(
+            (current[..., :distance], current[..., :-distance] * current[..., distance:]), dim=-1
+        )
+        distance *= 2
+    return current.movedim(-1, dim).to(dtype or x.dtype)
+
+
 def comparisons(op_name, case):
     """Use a case's own call contract, including optional inputs and mutations."""
     call = case._call
@@ -107,6 +124,15 @@ def comparisons(op_name, case):
         return mx_pair(case)
     if op_name == "MoEPostPermuteFwdOp":
         return {"torch-ref": Implementation(case.reference)}
+    if op_name == "CumprodFwdOp":
+        # The native cumulative-product op can emit only STARS records on
+        # Ascend 950. Keep it as the oracle and time this PyTorch device scan.
+        dim, dtype = case.workload.dim, case.workload.out_dtype
+
+        def scan(x):
+            return _prefix_products(x, dim, dtype)
+
+        return torch_pair(case, backend="npugraph_ex", program=scan)
     if op_name == "BMMFwdOp":
         return {"torch-bmm": Implementation(case.torch)}
     if op_name == "GroupedGEMMFwdOp":
@@ -171,7 +197,6 @@ def comparisons(op_name, case):
         "SiLUAndMulFwdOp",
         "ArgmaxFwdOp",
         "ArgminFwdOp",
-        "CumprodFwdOp",
         "CumsumFwdOp",
         "StdFwdOp",
         "VarFwdOp",

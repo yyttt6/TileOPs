@@ -72,3 +72,21 @@ def test_grouped_mx_keeps_empty_and_uneven_groups():
     ).bfloat16()
     got = _program(_segments(ends.tolist()))(a, sa, b, sb, ends)
     torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape,dt",
+    [((8, 65536), torch.float32), ((2048, 4096), torch.bfloat16), ((2, 29), torch.float32)],
+)
+def test_inclusive_product_device_expression(shape, dt):
+    from benchmarks.ascend.extensions import _prefix_products
+    from workloads.numerics import compare_outputs
+    from workloads.reduction import reduction_verification
+
+    rng = torch.Generator().manual_seed(84)
+    x = torch.rand(shape, generator=rng, dtype=dt) * 0.01 + 0.99
+    x[0, ::3] *= -1
+    x[0, 15] = 0
+    ref = torch.cumprod(x.float(), -1)
+    actual = _prefix_products(x, -1, torch.float32)
+    compare_outputs(actual, ref, reduction_verification(dt, product=True))
