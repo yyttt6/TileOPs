@@ -47,6 +47,8 @@ def gated_residual_projection(call, branch, weight, residual, logits):
 
 def gated_residual_mix(call, residual, norm_weight, joint_weight, up_weight):
     b, s, d = call.batch, call.streams, call.hidden
+    if (b, s, d, call.rank) == (1, 4, 3072, 448):
+        return _mix_step(call, residual, norm_weight, joint_weight, up_weight)
     x = residual.float().view(b, s, d)
     inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + call.eps)
     norm = (x * inv * (1 + norm_weight.float())).bfloat16()
@@ -279,3 +281,61 @@ def _block_read(b, slots, capacity, heads, dim):
                         mask[row, slot * 4 + i] = T.cast(i < count, "int32")
 
     return tilelang.compile(main, target="ascend", out_idx=[4, 5, 6])
+
+
+@lru_cache(maxsize=8)
+def _mix_rms(streams, dim, eps):
+    dtype = "bfloat16"
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((1, streams * dim), dtype),
+        w: T.Tensor((streams, dim), dtype),
+        y: T.Tensor((1, streams * dim), dtype),
+    ):
+        with T.Kernel(streams) as core:
+            row = T.alloc_shared((dim,), dtype)
+            weight = T.alloc_shared((dim,), dtype)
+            out = T.alloc_shared((dim,), dtype)
+            T.copy(x[0, core * dim : (core + 1) * dim], row)
+            T.copy(w[core, :], weight)
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                total = T.simd.alloc_local(1, "float32")
+                total[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                for i in T.serial(dim // 64):
+                    v = T.simd.vcvt(T.simd.vld(row[i * 64], dist="UNPK_B16"), "float32", part=0)
+                    total[0] = T.simd.vadd(total[0], T.simd.vmul(v, v, mask), mask)
+                mean = T.simd.vmuls(
+                    T.simd.vdupv(T.simd.vcadd(total[0], mask), mask), T.float32(1 / dim), mask
+                )
+                inv = T.simd.vdiv(
+                    T.simd.vdup(T.float32(1), "float32"),
+                    T.simd.vsqrt(T.simd.vadds(mean, T.float32(eps), mask), mask),
+                    mask,
+                )
+                for i in T.serial(dim // 64):
+                    v = T.simd.vcvt(T.simd.vld(row[i * 64], dist="UNPK_B16"), "float32", part=0)
+                    f = T.simd.vcvt(T.simd.vld(weight[i * 64], dist="UNPK_B16"), "float32", part=0)
+                    z = T.simd.vmul(
+                        T.simd.vmul(v, inv, mask), T.simd.vadds(f, T.float32(1), mask), mask
+                    )
+                    T.simd.vsts(
+                        out[i * 64],
+                        T.simd.vcvt(z, dtype, round="ROUND_R", sat=False, part=0),
+                        mask,
+                        dist="PK_B32",
+                    )
+            T.copy(out, y[0, core * dim : (core + 1) * dim])
+
+    return tilelang.compile(main, target="ascend", out_idx=[2])
+
+
+def _mix_step(call, residual, norm_weight, joint_weight, up_weight):
+    b, s, d = call.batch, call.streams, call.hidden
+    norm = _mix_rms(s, d, call.eps)(residual, norm_weight)
+    joint = _linear(norm, joint_weight, (16, 128))
+    low = F.silu(joint[:, : call.rank].float()).bfloat16()
+    logits = _linear(low, up_weight)
+    kernel = _four_stream(b, d, 1024, False)
+    return kernel(logits.view(b, s, d), norm.view(b, s, d)), joint[:, call.rank :].contiguous()
