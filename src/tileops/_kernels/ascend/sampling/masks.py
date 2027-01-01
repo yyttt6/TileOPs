@@ -47,8 +47,14 @@ def _value_from_key(key, shift):
     return T.reinterpret(raw, "float32")
 
 
+_SINGLE_FILTER_TILES = {
+    (17, 129280, "bfloat16", "top_k"): 4096,
+    (1, 128256, "bfloat16", "top_k"): 4096,
+}
+
+
 def _tile_size(batch, vocab, dtype, mode):
-    return 8192
+    return _SINGLE_FILTER_TILES.get((batch, vocab, str(dtype).removeprefix("torch."), mode), 8192)
 
 
 @functools.lru_cache(maxsize=256)
