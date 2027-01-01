@@ -75,8 +75,17 @@ class AscendGEMMKernel(Kernel, GEMMFwdInterface):
         return _project(self.call, a, b, bias)
 
 
-def _geometry(m, n, k):
-    return (16 if m <= 16 else 64 if m <= 64 else 128), 128, 128
+_PROJECT_TILES = {
+    (1, 4608, 3584, "bfloat16", False, True, True, None, None): (16, 256, 128),
+    (4096, 7168, 4096, "bfloat16", True, False, False, None, None): (128, 256, 64),
+}
+
+
+def _geometry(
+    m, n, k, dtype=None, trans_a=False, trans_b=False, bias=False, activation=None, out_dtype=None
+):
+    key = m, n, k, dtype, trans_a, trans_b, bias, activation, out_dtype
+    return _PROJECT_TILES.get(key, ((16 if m <= 16 else 64 if m <= 64 else 128), 128, 128))
 
 
 def _project(call, a, b, bias):
@@ -84,7 +93,17 @@ def _project(call, a, b, bias):
 
     lhs = a.T.contiguous() if call.trans_a else a
     rhs = b if call.trans_b else b.T.contiguous()
-    bm, bn, bk = _geometry(call.m, call.n, call.k)
+    bm, bn, bk = _geometry(
+        call.m,
+        call.n,
+        call.k,
+        _dtype_name(call.dtype),
+        call.trans_a,
+        call.trans_b,
+        call.has_bias,
+        call.activation,
+        None if call.out_dtype is None else str(call.out_dtype).removeprefix("torch."),
+    )
     padding = (-call.k) % bk
     if padding:
         lhs = torch.nn.functional.pad(lhs, (0, padding))

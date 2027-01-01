@@ -704,10 +704,6 @@ def instantiate(
         for p in sig.params
         if sig.kind(p).payload().tag == "DType" and isinstance(scope[p], str)
     ]
-    # Four-dimensional index calls predate selectable scales. Their stable IDs
-    # contain only the input dtype. Grouped calls also include the scale dtype.
-    if sig.name == "FP8QuantPerTokenGroupFwdOp" and scope["group_size"] is None:
-        dtype_params = []
     label = row.get("label", "")
     case_id = "-".join(
         [

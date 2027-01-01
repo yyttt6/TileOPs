@@ -19,6 +19,7 @@ class HyperConnectionPostPreKernel(Kernel, HyperConnectionPostPreFwdInterface):
         self.call = call
         self.post = AscendHyperConnectionPostKernel(call)
         self.pre = AscendHyperConnectionPreKernel(call)
+        self.pre.post_pre_dtype = self.dtype_to_str(call.mix_dtype)
 
     def forward(
         self, x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base, norm_weight

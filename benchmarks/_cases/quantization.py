@@ -37,6 +37,8 @@ ENTRIES = {
 def _quantize_binder(op: Any, case: Any) -> Implementation:
     """The op on private copies of what it writes: ``x`` where it fake-quantizes ``x`` in
     place, otherwise any ``out_q`` the call passes after ``x``."""
+    if "inplace" not in case.arguments:
+        return default_binder(op, case)
     positions = (0,) if case.arguments["inplace"] else range(1, len(case.inputs))
     return private_inputs(default_binder(op, case).run, case.inputs, *positions)
 

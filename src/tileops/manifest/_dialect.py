@@ -27,7 +27,6 @@ TYPED_OPS = frozenset(
         "TopKSelectFwdOp",
         "SiLUAndMulFwdOp",
         "MoEPostPermuteFwdOp",
-        "FP8QuantPerTokenGroupFwdOp",
         "TopKTopPMaskFwdOp",
         "FusedTopKFwdOp",
         "Mamba2FwdOp",

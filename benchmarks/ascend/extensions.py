@@ -101,7 +101,11 @@ def comparisons(op_name, case):
             return grouped_torch(*a, layout).bfloat16()
 
         return {"torch-grouped": Implementation(product)}
-    if op_name in ("MoEGroupedGEMMMXFP4FwdOp", "MoEPostPermuteFwdOp"):
+    if op_name == "MoEGroupedGEMMMXFP4FwdOp":
+        from benchmarks.ascend.mxfp4 import comparisons as mx_pair
+
+        return mx_pair(case)
+    if op_name == "MoEPostPermuteFwdOp":
         return {"torch-ref": Implementation(case.reference)}
     if op_name == "BMMFwdOp":
         return {"torch-bmm": Implementation(case.torch)}

@@ -542,6 +542,11 @@ def validate_manifest(
                 )
                 if entry.get("status") == "implemented":
                     impl = None
+                    if op_name == "FP8QuantPerTokenGroupFwdOp":
+                        impl = getattr(
+                            importlib.import_module("tileops._ops.quantization.grouped_fp8"),
+                            op_name,
+                        )
                     if entry["family"] == "rope":
                         impl = getattr(
                             importlib.import_module("tileops._ops.positioned_rope"), op_name

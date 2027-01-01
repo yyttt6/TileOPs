@@ -26,7 +26,7 @@ def test_fp8_quant_bench(case) -> None:
         "per_token_group_quant_fp8", "model_executor.layers.quantization.utils.fp8_utils"
     )
 
-    if case.arguments["group_size"] is not None:
+    if case.arguments.get("group_size") is not None:
         params = case.arguments
 
         def grouped(x, out_q=None):

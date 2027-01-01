@@ -23,6 +23,11 @@ from tileops._ops.elementwise import (
 # takes the same concatenated input, so a key here doubles as its entry-point name.
 def _profile_fused_gated(op_cls, case: bench.Case, library: str) -> None:
     op = op_cls(**case.arguments)
+    if case.arguments.get("swiglu_limit") or len(case.inputs) > 1 and case.inputs[1] is not None:
+        bench.Runner(op, case).compare(
+            {"torch-ref": case.torch, TORCH_COMPILE_TAG: compiled_reference(case.torch)}
+        )
+        return
     flashinfer_fn = flashinfer_op(library)
     bench.Runner(op, case).compare(
         {

@@ -1,0 +1,67 @@
+"""Exercise the original and extended signatures together in one process."""
+
+import pytest
+import torch
+
+from benchmarks.ascend.mxfp4 import _decode, _program, _segments
+from workloads.quantization.quantize import unpack_e2m1
+
+
+def test_fp8_index_and_grouped_calls_coexist():
+    from tileops.quantization import FP8QuantPerTokenGroupFwdOp
+
+    x = torch.empty((1, 32, 4, 128), dtype=torch.bfloat16, device="meta")
+    current = FP8QuantPerTokenGroupFwdOp(group_size=64)
+    classic = FP8QuantPerTokenGroupFwdOp(target=None)
+    assert set(classic.compile_op_names).isdisjoint(current.compile_op_names)
+    assert "tileops::quantization_fp8_quant_per_token_group_fwd" in classic.compile_op_names
+    q, scale = classic(x)
+    assert q.shape == x.shape and scale.shape == x.shape[:-1]
+    packed, blocks, reconstruction = current(x)
+    assert packed.shape == x.shape and blocks.shape == (*x.shape[:-1], 2)
+    assert reconstruction is None
+    assert len(classic(x)) == 2
+
+
+def test_distinct_rotary_schemas():
+    from tileops.rope import RoPEFwdOp
+
+    legacy = RoPEFwdOp()
+    selected = RoPEFwdOp(128, 64, 512, 10000.0, True, torch.bfloat16)
+    assert set(legacy.compile_op_names).isdisjoint(selected.compile_op_names)
+    x = torch.empty((3, 128), dtype=torch.bfloat16, device="meta")
+    ids = torch.empty(3, dtype=torch.long, device="meta")
+    assert legacy(x).shape == x.shape
+    result, key = selected(ids, x)
+    assert result.shape == x.shape and key is None
+    assert legacy(x).shape == x.shape
+
+
+@pytest.mark.parametrize("exponent", range(120, 127))
+def test_all_e2m1_bytes(exponent):
+    packed = torch.arange(256, dtype=torch.int32).byte()
+    scale = torch.full((16,), exponent, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    expected = unpack_e2m1(packed) * 2.0 ** (exponent - 127)
+    assert torch.equal(_decode(packed, scale).view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_grouped_mx_keeps_empty_and_uneven_groups():
+    sizes = [0, 2, 2, 0, 3, 1, 0]
+    rng = torch.Generator().manual_seed(3120)
+    rows = sum(sizes)
+    a = torch.randn(rows, 128, generator=rng).to(torch.float8_e4m3fn)
+    sa = torch.randint(120, 126, (rows, 1), dtype=torch.uint8, generator=rng).view(
+        torch.float8_e8m0fnu
+    )
+    b = torch.randint(0, 256, (len(sizes), 32, 64), dtype=torch.uint8, generator=rng)
+    sb = torch.randint(121, 127, (len(sizes), 32, 4), dtype=torch.uint8, generator=rng).view(
+        torch.float8_e8m0fnu
+    )
+    ends = torch.tensor(sizes).cumsum(0)
+    x = a.float() * sa.float()
+    w = unpack_e2m1(b) * sb.float().repeat_interleave(32, -1)
+    ref = torch.cat(
+        [left @ right.T for left, right in zip(x.split(sizes), w, strict=True)]
+    ).bfloat16()
+    got = _program(_segments(ends.tolist()))(a, sa, b, sb, ends)
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)

@@ -67,6 +67,11 @@ def _program(rows, columns, groups, dtype, eps, weighted, centered, fused, round
     return tilelang.compile(main, target="ascend", out_idx=[-2, -1] if fused else [-1])
 
 
+_GROUP_THREADS = {
+    (256, 2560, 4, "bfloat16", 1e-06, True, True, False, True): 256,
+}
+
+
 def _threads(columns):
     return 128 if columns < 4096 else 256
 
@@ -79,7 +84,7 @@ def normalize(call, x, weight, residual=None):
     fused = residual is not None
     if columns > 16384:
         raise ValueError("The Ascend grouped RMSNorm path supports groups up to 16384 columns")
-    program = _program(
+    args = (
         rows,
         columns,
         groups,
@@ -89,8 +94,8 @@ def normalize(call, x, weight, residual=None):
         call.zero_centered,
         fused,
         call.round_before_norm,
-        _threads(columns),
     )
+    program = _program(*args, _GROUP_THREADS.get(args, _threads(columns)))
     args = (x.view(rows, columns),)
     if weighted:
         args = (*args, weight.view(groups, columns))
