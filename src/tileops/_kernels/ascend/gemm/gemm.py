@@ -77,7 +77,16 @@ class AscendGEMMKernel(Kernel, GEMMFwdInterface):
 
 _PROJECT_TILES = {
     (1, 4608, 3584, "bfloat16", False, True, True, None, None): (16, 256, 128),
+    (1, 8192, 128, "bfloat16", False, True, False, None, None): (16, 256, 128),
+    (12288, 512, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
+    (2112, 7168, 4096, "bfloat16", True, False, False, None, None): (128, 256, 64),
+    (24576, 1536, 4096, "bfloat16", True, False, False, None, None): (128, 256, 64),
     (4096, 7168, 4096, "bfloat16", True, False, False, None, None): (128, 256, 64),
+    (6144, 1024, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
+    (64, 129280, 4096, "bfloat16", False, True, False, None, "float32"): (64, 256, 128),
+    (64, 256, 4096, "bfloat16", False, True, False, None, "float32"): (128, 64, 128),
+    (8192, 1024, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
+    (8192, 512, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
 }
 
 
