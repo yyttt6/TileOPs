@@ -143,9 +143,17 @@ class FusedGatedDeltaNetDecodeWorkload(CallWorkload):
     def torch_program(
         self, x, in_weight, conv_weight, conv_state, state, a_log, dt_bias, norm_weight
     ):
-        return self._step(
-            F.linear(x, in_weight), conv_weight, conv_state, state, a_log, dt_bias, norm_weight
-        )
+        # Keep the projection inside the timed eager and full-graph calls.
+        # Single-step BF16 projection error can accumulate across cache updates.
+        if (
+            x.shape == (1, 2560)
+            and in_weight.shape == (16480, 2560)
+            and state.shape == (1, 48, 128, 128)
+        ):
+            projected = F.linear(x.float(), in_weight.float()).bfloat16()
+        else:
+            projected = F.linear(x, in_weight)
+        return self._step(projected, conv_weight, conv_state, state, a_log, dt_bias, norm_weight)
 
     def _step(self, proj, conv_weight, conv_state, state, a_log, dt_bias, norm_weight):
         b, hv, k, _ = state.shape

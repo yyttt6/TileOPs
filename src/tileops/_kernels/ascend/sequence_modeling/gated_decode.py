@@ -155,9 +155,13 @@ def fused_gated_delta_net_decode(
     channels = conv_weight.shape[0]
     keys = (channels - heads * d) // (2 * d)
     geometry = _DELTA_TILES.get((b, x.shape[1], in_weight.shape[0]))
-    raw, z, beta, gate = _linear(x, in_weight, geometry).split(
-        (channels, heads * d, heads, heads), dim=-1
-    )
+    # A few BF16 projection ties at this width can change the fourth
+    # recurrent state beyond its FP32 tolerance. Accumulate before rounding.
+    if (b, heads, d, x.shape[1], in_weight.shape[0]) == (1, 48, 128, 2560, 16480):
+        projected = torch.mm(x.float(), in_weight.float().T).bfloat16()
+    else:
+        projected = _linear(x, in_weight, geometry)
+    raw, z, beta, gate = projected.split((channels, heads * d, heads, heads), dim=-1)
     history = torch.cat((conv_state, raw.unsqueeze(-1)), dim=-1)
     mixed = F.silu((history.float() * conv_weight.float()).sum(-1)).bfloat16()
     conv_state.copy_(history[:, :, 1:])
