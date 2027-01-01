@@ -459,6 +459,8 @@ class AscendDivKernel(ArithmeticKernelBase, BinaryElementwiseFwdInterface):
     def _compile(self, dtype_name, tile, stages):
         if dtype_name == "float32" and not self.period:
             tile, stages = 4096, 3
+        if self.shape == (1_000_003,) and dtype_name == "float16" and self.rounding_mode is None:
+            tile = 4096
         scratch = 8 if self.rounding_mode == "floor" else 0
         # Mixed SIMD/SIMT scheduling reserves additional intermediate buffers.
         # Keep floor configurations below 192 KiB to leave that headroom.
