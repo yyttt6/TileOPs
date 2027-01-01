@@ -85,6 +85,7 @@ _PROJECT_TILES = {
     (6144, 1024, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
     (64, 129280, 4096, "bfloat16", False, True, False, None, "float32"): (64, 256, 128),
     (64, 256, 4096, "bfloat16", False, True, False, None, "float32"): (128, 64, 128),
+    (64, 288, 4096, "bfloat16", False, True, False, None, "float32"): (128, 64, 128),
     (8192, 1024, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
     (8192, 512, 4096, "bfloat16", False, True, False, None, "float32"): (128, 256, 64),
 }

@@ -1735,6 +1735,7 @@ register_kernel_type("GQAVarlenFwdOp", "ascend", AscendGQAVarlenKernel)
 _NARROW_KEYS = {
     (32, 543, 104589, 64, 8, 64, True, 128, True, False, "bfloat16"),
     (32, 543, 104589, 64, 8, 64, True, 128, True, False, "float16"),
+    (256, 256, 520474, 32, 8, 128, True, -1, False, False, "bfloat16"),
 }
 
 
