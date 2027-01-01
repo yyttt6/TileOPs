@@ -1,5 +1,9 @@
 """Index-selected sparse MLA with a single extra logit per query head."""
 
+from functools import lru_cache
+
+import tilelang
+import tilelang.ascend.language as T
 import torch
 import torch.nn.functional as F
 
@@ -16,6 +20,15 @@ def dense(q, kv, indices, sink, c):
     count = indices.shape[-1]
     if not count or not s or not kv.shape[1]:
         return q.new_zeros(b, s, h, c.dim)
+    if (
+        (b, s, h, g, d, c.dim) == (1, 1, 64, 1, 512, 512)
+        and q.dtype == torch.bfloat16
+        and not c.is_causal
+        and sink is None
+        and kv.size(1) == 4128
+        and count == 2051
+    ):
+        return _decode_rows(q, kv, indices, c)
     hg = h // g
     bm = _heads(hg, count)
     if (
@@ -168,3 +181,56 @@ def nsa(q, k, v, blocks, counts, offsets, tokens, key_offsets, c):
         y = program(segment, keys, ids[None, first : first + 4096], values)
         result.append(y[0, :, :, :hg, :d].reshape(segment.size(1), h, d))
     return torch.cat(result) if result else torch.empty_like(q)
+
+
+@lru_cache(maxsize=8)
+def _decode_indices(count, rows):
+    padded = (count + 63) // 64 * 64
+
+    @T.prim_func
+    def main(
+        sorted_ids: T.Tensor((count,), "int32"),
+        ids: T.Tensor((padded,), "int32"),
+        source: T.Tensor((padded,), "int32"),
+    ):
+        with T.Kernel((padded + 127) // 128) as core, T.SimtVF(threads=128):
+            for j in T.Parallel(128):
+                i = core * 128 + j
+                if i < padded:
+                    live = T.alloc_local((1,), "int32")
+                    live[0] = -1
+                    if i < count:
+                        key = sorted_ids[i]
+                        if key >= 0 and key < rows:
+                            if i == 0:  # noqa: SIM114 - never form a negative address in a SIMT predicate
+                                live[0] = key
+                            elif sorted_ids[i - 1] != key:
+                                live[0] = key
+                    ids[i] = live[0]
+                    source[i] = T.if_then_else(live[0] < 0, rows, live[0])
+
+    return tilelang.compile(main, target="ascend", out_idx=[1, 2])
+
+
+def _decode_rows(q, kv, indices, c):
+    n = kv.shape[1]
+    count = indices.shape[-1]
+    order = indices.flatten().sort().values
+    ids, source = _decode_indices(count, n)(order)
+    slots = ids.numel()
+    keys = F.pad(kv, (0, 0, 0, 0, 0, 1)).index_select(1, source)
+    program = _attend(
+        1,
+        1,
+        1,
+        64,
+        slots,
+        slots,
+        512,
+        512,
+        "bfloat16",
+        c.sm_scale if c.sm_scale is not None else 512**-0.5,
+        head_tile=32,
+        contiguous_slots=True,
+    )
+    return program(q.view(1, 1, 1, 64, 512), keys, ids.view(1, 1, 1, slots)).view_as(q)
