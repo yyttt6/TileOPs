@@ -138,6 +138,20 @@ else:
         n = channels // groups * spatial
         pitch = max(16, (n + 15) // 16 * 16)
         if (
+            groups == 32
+            and spatial == 4096
+            and weighted
+            and biased
+            and eps == 1e-5
+            and (batch, channels, dtype)
+            in ((1, 512, "bfloat16"), (8, 320, "bfloat16"), (8, 320, "float16"))
+        ):
+            from tileops._kernels.ascend.norm._group_lowprecision_simd import build_simd as resident
+
+            return resident(
+                batch, channels, spatial, groups, dtype, eps, weighted, biased, resident=True
+            )
+        if (
             dtype in ("float16", "bfloat16")
             and 0 < n <= 32768
             and 8 * pitch + 4 * channels < 208 * 1024
