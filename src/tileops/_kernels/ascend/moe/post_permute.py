@@ -221,7 +221,10 @@ class AscendMoEPostPermuteKernel(Kernel, PostPermuteFwdInterface):
                 )
                 else 128
             )
-            program = _merge_residual(*self._args, width=width)
+            if width == 256:
+                program = _residual_rows(*self._args, 2)
+            else:
+                program = _merge_residual(*self._args, width=width)
             program(
                 expert_output.view(-1, self.shape[1]), inverse_indices, topk_weights, residual, out
             )
@@ -288,3 +291,62 @@ def _merge_residual(tokens, top_k, hidden, rows, dtype, out_dtype, scale, width=
                             )
 
     return tilelang.compile(main, target="ascend", out_idx=[])
+
+
+@functools.lru_cache(maxsize=32)
+def _residual_rows(tokens, top_k, hidden, rows, dtype, out_dtype, scale, batch):
+    # Gather one block of route metadata per core and write the reduced tokens together.
+    width = hidden
+    cores = tokens // batch
+
+    @T.prim_func
+    def main(
+        experts: T.Tensor((rows, hidden), dtype),
+        inverse: T.Tensor((tokens * top_k,), "int32"),
+        weights: T.Tensor((tokens, top_k), "float32"),
+        residual: T.Tensor((tokens, hidden), dtype),
+        output: T.Tensor((tokens, hidden), out_dtype),
+    ):
+        with T.Kernel(cores) as bx:
+            ids = T.alloc_shared((batch * top_k,), "int32")
+            ws = T.alloc_shared((batch, top_k), "float32")
+            x = T.alloc_shared((batch, top_k, width), dtype)
+            addend = T.alloc_shared((batch, width), dtype)
+            y = T.alloc_shared((batch, width), out_dtype)
+            first = bx * batch
+            T.copy(inverse[first * top_k : (first + batch) * top_k], ids)
+            T.copy(weights[first : first + batch, :], ws)
+            T.copy(residual[first : first + batch, :], addend)
+            T.ascend_set_flag("MTE2_S", 0)
+            T.ascend_wait_flag("MTE2_S", 0)
+            for i, route in T.grid(batch, top_k):
+                row = ids[i * top_k + route]
+                T.copy(experts[row, :], x[i, route, :])
+            T.ascend_set_flag("MTE2_V", 0)
+            T.ascend_wait_flag("MTE2_V", 0)
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                for i in T.serial(batch):
+                    for v in T.serial(width // 64):
+                        acc = T.simd.alloc_local((1,), "float32")
+                        acc[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                        for route in T.unroll(top_k, explicit=True):
+                            weight = T.simd.vld(ws[i, route], dist="BRC_B32")
+                            value = T.simd.vcvt(
+                                T.simd.vld(x[i, route, v * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            acc[0] = T.simd.vadd(acc[0], T.simd.vmul(weight, value, mask), mask)
+                        scaled = T.simd.vmuls(acc[0], T.float32(scale), mask)
+                        skip = T.simd.vcvt(
+                            T.simd.vld(addend[i, v * 64], dist="UNPK_B16"), "float32", part=0
+                        )
+                        scaled_sum = T.simd.vadd(scaled, skip, mask)
+                        narrowed = T.simd.vcvt(
+                            scaled_sum, out_dtype, round="ROUND_R", sat=False, part=0
+                        )
+                        T.simd.vsts(y[i, v * 64], narrowed, mask, dist="PK_B32")
+            T.ascend_set_flag("V_MTE3", 0)
+            T.ascend_wait_flag("V_MTE3", 0)
+            T.copy(y, output[first : first + batch, :])
+
+    return tilelang.compile(main, target="ascend", out_idx=[], pass_configs=route_pass_configs())
