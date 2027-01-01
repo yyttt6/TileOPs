@@ -82,6 +82,10 @@ _PIPELINED_ROWS = {
     (2048, 16, 16, 256, 64, 2048, "float16", "int64", True, False, False),
     (2048, 16, 16, 256, 64, 2048, "float16", "int64", True, True, False),
     (2048, 32, 32, 96, 96, 4096, "float16", "int32", False, False, False),
+    (3000, 64, 0, 128, 128, 131072, "float32", "int64", False, False, False),
+    (4096, 32, 8, 128, 128, 8192, "bfloat16", "int64", False, False, False),
+    (4096, 32, 8, 128, 128, 8192, "bfloat16", "int64", False, True, False),
+    (4096, 32, 8, 128, 128, 8192, "float16", "int32", False, False, False),
     (4096, 32, 8, 128, 128, 8192, "float32", "int64", False, False, False),
     (4096, 32, 32, 96, 96, 131072, "bfloat16", "int64", False, False, False),
 }
