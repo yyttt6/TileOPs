@@ -15,6 +15,114 @@ else:
     from tileops._kernels.norm.fused_extended_call_spec import QKNormRoPEFwdInterface
     from tileops.backend._registry import register_kernel_type
 
+    @functools.lru_cache(maxsize=16)
+    def _centered_qk(tokens, heads, kv_heads, cache_rows, eps):
+        """One token per transfer. Only the first quarter of a normalized head rotates."""
+        dim = 256
+        active = heads + kv_heads
+        packed = (heads + 2 * kv_heads) * dim
+        dtype = "bfloat16"
+
+        @T.prim_func
+        def main(
+            QKV: T.Tensor((tokens, packed), dtype),
+            QW: T.Tensor((dim,), dtype),
+            KW: T.Tensor((dim,), dtype),
+            Cache: T.Tensor((cache_rows, 64), dtype),
+            Positions: T.Tensor((3, tokens), "int64"),
+        ):
+            with T.Kernel(64) as bx:
+                x = T.alloc_shared((active * dim,), dtype)
+                y = T.alloc_shared((active * dim,), dtype)
+                qw = T.alloc_shared((dim,), dtype)
+                kw = T.alloc_shared((dim,), dtype)
+                cache = T.alloc_shared((64,), dtype)
+                indices = T.alloc_shared((3, 64), "uint32")
+                T.annotate_buffer_versions({x: 2, y: 2, cache: 2})
+                T.copy(QW[:], qw)
+                T.copy(KW[:], kw)
+                with T.SimtVF(threads=64):
+                    for j in T.Parallel(64):
+                        indices[0, j] = (j + 32) % 64
+                        indices[1, j] = j % 32
+                        indices[2, j] = j % 32 + 32
+                for step in T.Pipelined(tokens // 64, num_stages=2):
+                    token = step * 64 + bx
+                    T.copy(QKV[token, : active * dim], x)
+                    with T.SimtVF(threads=64):
+                        for j in T.Parallel(64):
+                            cache[j] = Cache[Positions[(j % 32) % 3, token], j]
+                    with T.SimdVF():
+                        mask = T.simd.pset(32)
+                        partial = T.simd.update_mask(32, 32)
+                        ab = T.simd.vcvt(T.simd.vld(cache[0], dist="UNPK_B16"), "float32", part=0)
+                        cos = T.simd.vselr(ab, T.simd.vld(indices[1, 0]))
+                        sin = T.simd.vselr(ab, T.simd.vld(indices[2, 0]))
+                        for h in T.serial(active):
+                            total = T.simd.alloc_local(1, "float32")
+                            total[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                            for i in T.unroll(4, explicit=True):
+                                v = T.simd.vcvt(
+                                    T.simd.vld(x[h * dim + i * 64], dist="UNPK_B16"),
+                                    "float32",
+                                    part=0,
+                                )
+                                total[0] = T.simd.vadd(total[0], T.simd.vmul(v, v, mask), mask)
+                            mean = T.simd.vmuls(
+                                T.simd.vdupv(T.simd.vcadd(total[0], mask), mask),
+                                T.float32(1 / 256),
+                                mask,
+                            )
+                            inv = T.simd.vdiv(
+                                T.simd.vdup(T.float32(1), "float32"),
+                                T.simd.vsqrt(T.simd.vadds(mean, T.float32(eps), mask), mask),
+                                mask,
+                            )
+                            for i in T.unroll(4, explicit=True):
+                                xv = T.simd.vcvt(
+                                    T.simd.vld(x[h * dim + i * 64], dist="UNPK_B16"),
+                                    "float32",
+                                    part=0,
+                                )
+                                w = T.simd.alloc_local(1, "float32")
+                                if h < heads:
+                                    w[0] = T.simd.vcvt(
+                                        T.simd.vld(qw[i * 64], dist="UNPK_B16"), "float32", part=0
+                                    )
+                                else:
+                                    w[0] = T.simd.vcvt(
+                                        T.simd.vld(kw[i * 64], dist="UNPK_B16"), "float32", part=0
+                                    )
+                                norm = T.simd.vmul(
+                                    T.simd.vmul(xv, inv, mask),
+                                    T.simd.vadds(w[0], T.float32(1), mask),
+                                    mask,
+                                )
+                                result = T.simd.alloc_local(1, "float32")
+                                if i == 0:
+                                    peer = T.simd.vselr(norm, T.simd.vld(indices[0, 0]))
+                                    signed_peer = T.simd.vsel(
+                                        T.simd.vneg(peer, mask), peer, partial
+                                    )
+                                    result[0] = T.simd.vadd(
+                                        T.simd.vmul(norm, cos, mask),
+                                        T.simd.vmul(signed_peer, sin, mask),
+                                        mask,
+                                    )
+                                else:
+                                    result[0] = norm
+                                T.simd.vsts(
+                                    y[h * dim + i * 64],
+                                    T.simd.vcvt(
+                                        result[0], dtype, round="ROUND_R", sat=False, part=0
+                                    ),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                    T.copy(y, QKV[token, : active * dim])
+
+        return tilelang.compile(main, target="ascend", out_idx=[])
+
     @functools.lru_cache(maxsize=128)
     def build(
         tokens,
@@ -32,6 +140,21 @@ else:
         interleaved=False,
         threads=256,
     ):
+        if (
+            tokens == 4096
+            and (heads, kv_heads) in ((24, 4), (16, 2), (24, 2))
+            and dim == 256
+            and cache_rows == 65536
+            and rotary == 64
+            and eps == 1e-6
+            and dtype == cache_dtype == "bfloat16"
+            and layout == "neox"
+            and centered
+            and sections is not None
+            and tuple(sections) == (11, 11, 10)
+            and interleaved
+        ):
+            return _centered_qk(tokens, heads, kv_heads, cache_rows, eps)
         active = heads + kv_heads
         cache_pitch = max(16, (rotary + 15) // 16 * 16)
         if (
