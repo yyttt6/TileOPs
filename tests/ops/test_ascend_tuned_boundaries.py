@@ -167,3 +167,50 @@ def test_gdn_decode_four_updates_from_benchmark_seed(device, name):
             inputs[3:5] = expected[1:]
     evidence = pair["torch-compile-npugraph-ex"].run.evidence
     assert len(evidence.graphs) == 1 and evidence.executions == 4
+
+
+def test_scaled_gqa_uses_live_per_group_query_key_and_value_scales(device):
+    """Two equal, opposite populations of keys give a closed-form softmax."""
+    from tileops.attention import GQADenseFwdOp
+
+    op = GQADenseFwdOp(is_causal=True, out_dtype=torch.bfloat16)
+    dtype = torch.float8_e4m3fn
+    query = torch.ones((1, 1, 32, 128)).to(dtype).to(device)
+    signs = torch.ones((1, 4096, 8, 128))
+    signs[:, 2048:] = -1
+    key = signs.to(dtype).to(device)
+    value = key.clone()
+    heads = torch.arange(1, 9, dtype=torch.float32).view(1, 8)
+    q, k, v = (a.to(device) for a in (heads / 32, (9 - heads) / 16, heads / 8))
+    for shift in (0, 3):
+        rates = heads.roll(shift, dims=1)
+        q.copy_((rates / 32).to(device))
+        actual = op(query, key, value, q, k, v)
+        expected = (rates / 32 * ((9 - heads) / 16) * (128**0.5)).tanh() * (heads / 8)
+        by_query = expected.repeat_interleave(4, dim=1).view(1, 1, 32, 1)
+        torch.testing.assert_close(
+            actual.float().cpu(), by_query.expand(1, 1, 32, 128), rtol=0.01, atol=0.002
+        )
+
+
+@pytest.mark.parametrize("activation", [None, "silu_and_mul"])
+def test_wide_gate_up_final_wave_covers_both_row_tiles(device, activation):
+    """Distinct live rows and columns exercise the 16 output tiles left after eight waves."""
+    from tileops.gemm import GEMMFwdOp
+
+    m, n, k = 512, 34816, 5120
+    left = torch.zeros((m, k), device=device, dtype=torch.bfloat16)
+    right = torch.zeros((n, k), device=device, dtype=torch.bfloat16)
+    row = (torch.arange(m) % 17 - 8).float() / 8
+    col = (torch.arange(n) % 23 - 11).float() / 16
+    left[:, -1].copy_(row.to(device))
+    right[:, -1].copy_(col.to(device))
+    op = GEMMFwdOp(activation=activation)
+    actual = op(left, right)
+    mat = (row[:, None] * col[None, :]).bfloat16()
+    if activation is None:
+        assert torch.equal(actual.cpu(), mat)
+    else:
+        gate, up = mat.float().chunk(2, dim=1)
+        expected = (torch.nn.functional.silu(gate) * up).bfloat16()
+        torch.testing.assert_close(actual.cpu(), expected, atol=1e-4, rtol=0.008)
