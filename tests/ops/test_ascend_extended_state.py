@@ -115,3 +115,20 @@ def test_given_routes_keep_repeated_experts(device):
     torch.testing.assert_close(
         actual.cpu(), scores / scores.sum(1, keepdim=True) * 1.5, rtol=1e-4, atol=0
     )
+
+
+def test_sqrtsoftplus_decode_preserves_small_selected_weights(device):
+    from tileops.moe import FusedTopKFwdOp
+
+    # Expose cancellation when exp(logit) is near 1e-4. A selection bias
+    # deliberately retains the negative logits alongside a positive one.
+    x = torch.zeros((1, 256), dtype=torch.float32)
+    x[0, :6] = torch.tensor([-9.2, -9.1, -9.0, -8.92, -4.16, 1.0])
+    bias = torch.zeros(256, dtype=torch.float32)
+    bias[:6] = 4
+    op = FusedTopKFwdOp(6, scoring_func="sqrtsoftplus", renormalize=True, routed_scaling_factor=1.5)
+    weights, ids = op(x.to(device), bias.to(device))
+    ids = ids.cpu().long()
+    assert torch.equal(ids.sort().values, torch.arange(6).view(1, 6))
+    scores = torch.nn.functional.softplus(x).sqrt().gather(1, ids)
+    torch.testing.assert_close(weights.cpu(), scores * (1.5 / scores.sum()), rtol=1e-4, atol=0)

@@ -155,10 +155,14 @@ def make_fused_topk(
                                 inv_row_sum = T.float32(1) / l_sum
                     elif scoring_func == "sqrtsoftplus":
                         for j in T.serial(elems_per_thread):
+                            # Below 1/64 use the cubic log1p expansion. Rounding
+                            # 1 + exp(-abs(x)) first can corrupt small expert weights.
                             value = my_scores[j]
                             numerator = T.exp(-T.abs(value))
                             log_term = T.if_then_else(
-                                numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                                numerator < 0.015625,
+                                numerator * (1.0 + numerator * (numerator * (1.0 / 3.0) - 0.5)),
+                                T.log(T.float32(1) + numerator),
                             )
                             my_scores[j] = T.sqrt(T.max(value, T.float32(0)) + log_term)
                         if not renormalize:
@@ -297,7 +301,9 @@ def make_fused_topk(
                             elif scoring_func == "sqrtsoftplus":
                                 numerator = T.exp(-T.abs(logit))
                                 log_term = T.if_then_else(
-                                    numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                                    numerator < 0.015625,
+                                    numerator * (1.0 + numerator * (numerator * (1.0 / 3.0) - 0.5)),
+                                    T.log(T.float32(1) + numerator),
                                 )
                                 orig = T.sqrt(T.max(logit, T.float32(0)) + log_term)
                             elif scoring_func == "scores":
@@ -324,7 +330,10 @@ def make_fused_topk(
                                 elif scoring_func == "sqrtsoftplus":
                                     numerator = T.exp(-T.abs(logit))
                                     log_term = T.if_then_else(
-                                        numerator < 1e-4, numerator, T.log(T.float32(1) + numerator)
+                                        numerator < 0.015625,
+                                        numerator
+                                        * (1.0 + numerator * (numerator * (1.0 / 3.0) - 0.5)),
+                                        T.log(T.float32(1) + numerator),
                                     )
                                     orig = T.sqrt(T.max(logit, T.float32(0)) + log_term)
                                 elif scoring_func == "scores":

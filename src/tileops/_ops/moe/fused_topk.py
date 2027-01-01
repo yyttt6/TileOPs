@@ -19,7 +19,7 @@ class FusedTopKFwdOp(Op):
     ``TopKSelectFwdOp`` returns key positions inside a per-row attention window and
     ``TopKMaskFwdOp`` returns the logits with every entry outside the top k set to ``-inf``.
 
-    Applies scoring (softmax or sigmoid) to router logits and selects the
+    Applies scoring (softmax, sigmoid or sqrtsoftplus) to router logits and selects the
     top-k experts per token. Scoring and selection run in float32 whatever the
     logits dtype, with fast-math transcendentals, so a score can differ from
     torch's float32 score by a few ulp: an expert, or a group, whose selection
@@ -67,10 +67,9 @@ class FusedTopKFwdOp(Op):
 
         Args:
             top_k: Number of experts to select per token K.
-            scoring_func: "softmax" (Qwen3/Qwen2) or "sigmoid" (DeepSeek-V3/GLM-4/Kimi K2).
-                Passing ``correction_bias`` to ``forward`` requires ``"sigmoid"``: the
-                bias is added to sigmoid scores for selection only, and the output
-                weights stay the original scores.
+            scoring_func: "softmax", "sigmoid", or on Ascend "sqrtsoftplus"
+                for the square root of softplus. A correction bias affects selection
+                only. The weights come from the unbiased scores.
             renormalize: If True, normalize top-k weights to sum to 1.
             num_expert_group: Groups of consecutive experts the selection is restricted
                 by; must divide E. 1 (the default) selects over all experts. DeepSeek-V3: 8.
@@ -101,8 +100,8 @@ class FusedTopKFwdOp(Op):
         Args:
             gating_output: [T, E] router logits (bf16, fp16, or float32).
             expert_ids: Optional caller-selected experts in routing order, shape [T,K].
-            correction_bias: [E] float32 per-expert bias, or None. Passing it
-                requires scoring_func="sigmoid".
+            correction_bias: [E] float32 per-expert bias for selection, or None.
+                Ascend accepts biased routing with all three scores.
 
         Returns:
             topk_weights: [T, K] float32, times ``routed_scaling_factor``.
