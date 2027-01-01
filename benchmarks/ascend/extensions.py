@@ -56,6 +56,18 @@ def _prefix_products(x, dim, dtype):
     return current.movedim(-1, dim).to(dtype or x.dtype)
 
 
+def _w4a8_matmul(activation, packed, group, channel, token, group_size):
+    """Unpack low first with int32 masks on devices lacking uint8 bitwise-and."""
+    import torch
+
+    codes = torch.stack((packed.int() & 15, (packed >> 4).int()), dim=-1).flatten(1)
+    signed = torch.where(codes < 8, codes, codes - 16)
+    weight = signed.float() * group.float().repeat_interleave(group_size, dim=1)
+    weight = weight.to(torch.float8_e4m3fn).float()
+    product = activation.float() @ weight.T
+    return (product * token[:, None] * channel[None, :]).bfloat16()
+
+
 def comparisons(op_name, case):
     """Use a case's own call contract, including optional inputs and mutations."""
     call = case._call
@@ -178,7 +190,11 @@ def comparisons(op_name, case):
 
         return {"npu-quant-matmul": Implementation(quant)}
     if op_name == "GEMMW4A8FwdOp":
-        return {"torch-unpack-matmul": Implementation(case.reference)}
+
+        def matmul(*args):
+            return _w4a8_matmul(*args, case.workload.group_size)
+
+        return {"torch-unpack-matmul": Implementation(matmul)}
     if op_name == "GEMMW4A16FwdOp":
         return w4a16_baselines(op_name, case)
     if op_name == "GEMMFwdOp":

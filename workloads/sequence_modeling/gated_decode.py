@@ -212,7 +212,7 @@ class IndexedMoEResidualWorkload(CallWorkload):
 class IndexedAttentionDecodeWorkload(CallWorkload):
     """Append one row and gather the selected keys in slot order."""
 
-    def _select(self, k, v, blocks, position, k_cache, v_cache):
+    def _select(self, k, v, blocks, position, k_cache, v_cache, *, flat=False):
         batch = torch.arange(k.shape[0], device=k.device)
         k_cache[batch, position] = k
         v_cache[batch, position] = v
@@ -222,7 +222,14 @@ class IndexedAttentionDecodeWorkload(CallWorkload):
         rows = rows.masked_fill(~live, 0)
 
         def gather(cache):
-            selected = cache[batch[:, None], rows]
+            if flat:
+                # Flatten only the batch and cache axes. Rows retain caller
+                # order, including duplicates and the newly appended slot.
+                offsets = rows + batch[:, None] * cache.shape[1]
+                selected = cache.flatten(0, 1).index_select(0, offsets.flatten())
+                selected = selected.unflatten(0, rows.shape)
+            else:
+                selected = cache[batch[:, None], rows]
             return selected.masked_fill(~live[..., None, None], 0).transpose(1, 2)
 
         return gather(k_cache), gather(v_cache), live[:, None, None, :]
@@ -238,7 +245,7 @@ class IndexedAttentionDecodeWorkload(CallWorkload):
         return attended * _bf(torch.sigmoid(gate.float())), keys, values
 
     def torch_program(self, q, k, v, gate, blocks, position, k_cache, v_cache):
-        key, value, live = self._select(k, v, blocks, position, k_cache, v_cache)
+        key, value, live = self._select(k, v, blocks, position, k_cache, v_cache, flat=True)
         repeats = q.shape[1] // k.shape[1]
         tiled_keys = key.repeat_interleave(repeats, dim=1)
         tiled_values = value.repeat_interleave(repeats, dim=1)

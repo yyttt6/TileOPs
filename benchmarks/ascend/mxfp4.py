@@ -34,16 +34,18 @@ def _segments(ends):
 
 def _power(scales):
     # All benchmark exponents are normal, in [120,126].
-    return (scales.view(torch.uint8).int() << 23).view(torch.float32)
+    return (scales.view(torch.uint8).int() * (1 << 23)).view(torch.float32)
 
 
 def _decode(packed, scale):
     # E2M1 magnitudes 1 through 7 map to E4M3 bytes 48,56,60,64,68,72,76.
-    code = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
+    # The uint8 mask and variable-width left shift can run as host CPU
+    # tasks outside the accelerator profile. Keep both in int32 arithmetic.
+    code = torch.stack((packed.int() & 15, (packed >> 4).int()), -1).flatten(-2)
     magnitude = code & 7
     regular = magnitude * 4 + 48
     value = torch.where(magnitude < 2, magnitude * 48, regular)
-    fp8 = (value | ((code & 8) << 4)).view(torch.float8_e4m3fn)
+    fp8 = (value + (code & 8) * 16).byte().view(torch.float8_e4m3fn)
     return (fp8.float().unflatten(-1, (-1, 32)) * _power(scale).unsqueeze(-1)).flatten(-2)
 
 

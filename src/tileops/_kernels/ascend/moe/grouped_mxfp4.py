@@ -67,7 +67,7 @@ def _activation_scales(t):
     if t.dtype == torch.float32:
         return t
     exponent = t.view(torch.uint8).to(torch.int32)
-    bits = torch.where(exponent == 0, 0x00400000, exponent << 23)
+    bits = torch.where(exponent == 0, 0x00400000, exponent * (1 << 23))
     return torch.where(exponent == 255, 0x7FC00000, bits).view(torch.float32)
 
 

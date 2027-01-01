@@ -1164,7 +1164,18 @@ def ref_moe_grouped_gemm_mxfp4(
             start = (start + layout.alignment - 1) // layout.alignment * layout.alignment
             if end > start:
                 scales = fp32(b_scale[expert]).repeat_interleave(32, dim=-1)
-                weight = unpack_e2m1(b[expert]) * scales
+                bank = b[expert]
+                if bank.device.type == "npu":
+                    from workloads.quantization.quantize import _e2m1_values
+
+                    # Use the same lookup-table reference with a device-resident
+                    # int32 mask. uint8 bitwise-and is a CPU task on Ascend 950.
+                    low = bank.int() & 15
+                    high = (bank >> 4).int()
+                    codes = torch.stack((low, high), dim=-1).flatten(-2)
+                    weight = _e2m1_values(codes) * scales
+                else:
+                    weight = unpack_e2m1(bank) * scales
                 output[start:end] = (a_f[start:end] @ weight.T).bfloat16()
             start = end
         return output

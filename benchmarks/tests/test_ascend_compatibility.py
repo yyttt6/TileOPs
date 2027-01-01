@@ -113,3 +113,36 @@ def test_mxfp4_comparisons_include_per_expert_reference(monkeypatch):
     entries = comparisons(op, case)
     assert set(entries) == {"torch", "torch-compile-npugraph-ex", "torch-ref"}
     assert entries["torch-ref"].run is case.reference
+
+
+def test_w4a8_all_bytes_and_per_group_scaling():
+    from benchmarks.ascend.extensions import _w4a8_matmul
+    from workloads.gemm import gemm_w4a8_reference
+
+    x = torch.eye(256).to(torch.float8_e4m3fn)
+    packed = torch.arange(256).byte().reshape(2, 128)
+    group = torch.tensor([[0.125, 0.5], [2.0, 0.25]])
+    channel = torch.tensor([2.0, 0.25])
+    token = torch.linspace(0.25, 1.0, 256)
+    args = (x, packed, group, channel, token)
+    got = _w4a8_matmul(*args, 128)
+    torch.testing.assert_close(got, gemm_w4a8_reference(*args, group_size=128), rtol=0, atol=0)
+
+
+def test_indexed_cache_gather_repeats_and_mask():
+    from workloads.sequence_modeling.gated_decode import IndexedAttentionDecodeWorkload
+
+    blocks = torch.tensor([[0, 0, -1], [2, 1, 0]])
+    position = torch.tensor([3, 6])
+    k = torch.arange(16).reshape(2, 2, 4).bfloat16()
+    v = -k
+    cache = torch.arange(128).reshape(2, 8, 2, 4).bfloat16()
+
+    def gather(flat):
+        left, right = cache.clone(), -cache
+        outputs = IndexedAttentionDecodeWorkload._select(
+            None, k, v, blocks, position, left, right, flat=flat
+        )
+        return (*outputs, left, right)
+
+    torch.testing.assert_close(gather(True), gather(False), rtol=0, atol=0)
