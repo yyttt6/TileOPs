@@ -1,5 +1,8 @@
 """KDA chunk-local triangular solve and mixed Cube/Vector state scan."""
 
+# Target operator anchor for CI operator scope selection.
+TARGET_OPERATOR = "KDAFwdOp"
+
 import functools
 
 import tilelang
@@ -45,13 +48,14 @@ def prepare(
     negative,
     lower_bound,
     has_bias,
+    vector_cores,
     offsets=(),
     C=32,
 ):
     starts, ends, counts, cumulative = _geometry(B, S, C, offsets)
     N = (S + C - 1) // C
     J = cumulative[-1] * HV
-    grid = min(64, J)
+    grid = min(vector_cores, J)
     packed = bool(offsets)
 
     @T.prim_func
@@ -244,13 +248,13 @@ def prepare(
 # Two vector subcores split each Cube tile. C=32 gives 16 rows per subcore,
 # meeting the ND-to-NZ copy alignment required by this toolchain.
 @functools.lru_cache(maxsize=64)
-def scan(B, S, H, K, V, dtype, initial, offsets=(), C=32, VT=64):
+def scan(B, S, H, K, V, dtype, initial, cube_cores, offsets=(), C=32, VT=64):
     starts, ends, counts, cumulative = _geometry(B, S, C, offsets)
     NS = len(starts)
     J = cumulative[-1] * H
     tiles = V // VT
     jobs = NS * H * tiles
-    grid = min(32, jobs)
+    grid = min(cube_cores, jobs)
     R = K // 2
     RC = C // 2
     packed = bool(offsets)
@@ -358,7 +362,7 @@ def scan(B, S, H, K, V, dtype, initial, offsets=(), C=32, VT=64):
     return tilelang.compile(main, target="ascend", out_idx=[7, 8])
 
 
-def run(c, q, k, v, g, beta, state, alog, bias, offsets=()):
+def run(c, q, k, v, g, beta, state, alog, bias, offsets, vector_cores, cube_cores):
     dtype = str(c.dtype).removeprefix("torch.")
     prep = prepare(
         c.batch,
@@ -375,9 +379,18 @@ def run(c, q, k, v, g, beta, state, alog, bias, offsets=()):
         c.allow_neg_eigval,
         c.lower_bound,
         c.has_dt_bias,
+        vector_cores,
         offsets,
     )
     parts = prep(q, k, v, g, beta, alog, bias)
     return scan(
-        c.batch, c.seq_len, c.value_heads, c.dim_k, c.dim_v, dtype, c.has_initial_state, offsets
+        c.batch,
+        c.seq_len,
+        c.value_heads,
+        c.dim_k,
+        c.dim_v,
+        dtype,
+        c.has_initial_state,
+        cube_cores,
+        offsets,
     )(*parts, state)
