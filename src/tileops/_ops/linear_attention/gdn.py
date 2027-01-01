@@ -168,6 +168,27 @@ class GDNFwdOp(Op):
                 dt_bias,
                 state_indices,
                 num_accepted_tokens,
+                direct_state_io=(
+                    q.device.type == "npu"
+                    and q.dtype == torch.bfloat16
+                    and self.state_v_first
+                    and initial_state is not None
+                    and initial_state.dtype == torch.float32
+                    and initial_state.is_contiguous()
+                    and initial_state.shape[1:] == (32, 128, 128)
+                    and (
+                        (
+                            initial_state.size(0) == 256
+                            and state_indices.shape == (64,)
+                            and num_accepted_tokens is None
+                        )
+                        or (
+                            initial_state.size(0) == 512
+                            and state_indices.shape == (64, 4)
+                            and num_accepted_tokens is not None
+                        )
+                    )
+                ),
             )
         return self._dense(
             q, k, v, g, beta, initial_state, cu_seqlens, cu_seqlens_cpu, A_log, dt_bias
