@@ -261,6 +261,14 @@ if _ASCEND_IMPORT_ERROR is None:
                 input = input.contiguous()
             if scale is not None or limit != 0:
                 tile = min(2048, tilelang.next_power_of_2(self.n))
+                if (
+                    self.dtype == torch.bfloat16
+                    and self.n == 2048
+                    and limit == 10.0
+                    and (self.m, scale is not None)
+                    in ((4096, False), (24576, True), (196608, True))
+                ):
+                    tile = 1024
                 program = _scaled(self.m, self.n, self._dtype_str, limit, scale is not None, tile)
                 return program(input) if scale is None else program(input, scale.contiguous())
             return self.kernel(input)
