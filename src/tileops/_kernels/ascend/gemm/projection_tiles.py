@@ -12,6 +12,8 @@ def project(c, a, b, bias, family, tiles):
         return _pipeline(c.m, c.n, c.k, c.trans_a, c.trans_b, *tiles, "bfloat16")(a, b)
     if family == "bias":
         return _qkv_bias(c.m, *tiles)(a, b, bias)
+    if family == "swizzled":
+        return _persistent_nt(c.m, c.n, c.k, *tiles, "bfloat16")(a, b)
     raise ValueError(f"Unknown projection schedule {family}")
 
 
@@ -150,4 +152,16 @@ def _qkv_bias(m, bm, bk, stages):
 
     return tilelang.compile(
         main, target="ascend", out_idx=[3], pass_configs={"tl.enable_fast_math": False}
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _persistent_nt(m, n, k, bm, bn, bk, stages, out):
+    from tileops._kernels.ascend.gemm.persistent import swizzled_persistent
+
+    return tilelang.compile(
+        swizzled_persistent.build(m, n, k, True, "bfloat16", bm, bn, bk, stages, out_dtype=out),
+        target="ascend",
+        out_idx=-1,
+        pass_configs={"tl.enable_fast_math": False},
     )
