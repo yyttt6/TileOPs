@@ -179,7 +179,9 @@ def _persistent_nt(m, n, k, bm, bn, bk, stages, out):
     )
 
 
-_CUBE = r"""
+# Compose the fixed prologue and drain with the measured first and last
+# K-step schedule. Preserve each exact prelude in the TileLang cache key.
+_PANEL_HEAD = r"""
 // Overlap half of a completed tile with the next matrix operation. All cores
 // cover short final waves by splitting their output columns in half.
 template<int M, int N, int K, int R, int C, int D, int Depth,
@@ -231,7 +233,75 @@ __aicore__ inline void stream_projection(
             else asc_copy_gm2l1_dn2nz(rhs,b+i*D*N+col,2*N,(asc_load_l2_cache_mode)0,live,D,0,0);
             asc_sync_notify(PIPE_MTE2,PIPE_MTE1,(event_t)z);
             asc_sync_wait(PIPE_MTE2,PIPE_MTE1,(event_t)z);
+"""
 
+_PANEL_DRAIN = r"""            asc_sync_notify(PIPE_MTE1,PIPE_MTE2,(event_t)z);
+        }
+
+
+    }
+    for (int h=0;h<2;h++) asc_sync_wait(PIPE_FIX,PIPE_M,(event_t)h);
+    for (int j=0;j<Depth;j++) asc_sync_wait(PIPE_MTE1,PIPE_MTE2,(event_t)j);
+
+}
+"""
+
+_PANEL_SCHEDULES = {
+    "stream_store": r"""
+            // Complete the first column panel early on the last K step.
+            // The matching wait is delayed until the same panel is reused.
+            if (i==0 || i==Steps-1) {
+                int part=live/2;
+                #pragma unroll
+                for (int h=0;h<2;h++) {
+                    auto result=out+h*R*part;
+                    #pragma unroll
+                    for(int p=0;p<D/BlockK;p++) {
+                        int slot=p%2;
+                        auto l=left+slot*R*BlockK;
+                        auto r=right+slot*C*BlockK;
+                        asc_lock(PIPE_MTE1,slot,ASC_LOCK_BLOCK);
+                        if constexpr(Bias) {
+                            if(i==0 && p==0 && h==0) asc_copy_l12bt(0,offsets+col,1,1,C/16,0,0);
+                        }
+                        asc_copy_l12l0a(l,lhs,0,p*(BlockK/16),R/16,BlockK/16,R/16,R/16);
+                        asc_copy_l12l0b(r,rhs,h*part/16,p*(BlockK/16),part/16,BlockK/16,live/16,part/16);
+                        asc_unlock(PIPE_MTE1,slot,ASC_LOCK_BLOCK);
+                        asc_lock(PIPE_M,slot,ASC_LOCK_BLOCK);
+                        bool first=i==0 && p==0;
+                        if(first) asc_sync_wait(PIPE_FIX,PIPE_M,(event_t)h);
+                        if(first && Bias)
+                            asc_mmad(result,l,r,(uint64_t)(h*part*4),R,BlockK,part,(asc_unit_flag_mode)0,true);
+                        else
+                            asc_mmad(result,l,r,R,BlockK,part,(asc_unit_flag_mode)0,true,false,first);
+                        asc_unlock(PIPE_M,slot,ASC_LOCK_BLOCK);
+                    }
+                    if (i==Steps-1) {
+                        asc_sync_notify(PIPE_M,PIPE_FIX,(event_t)h);
+                        asc_sync_wait(PIPE_M,PIPE_FIX,(event_t)h);
+                        asc_copy_l0c2gm(dst+row*N+col+h*part,result,part,R,N,R,
+                            (asc_store_l2_cache_mode)4,(asc_unit_flag_mode)0,
+                            (asc_quant_mode)16,(asc_relu_pre_mode)0,0,1,0,0);
+                        asc_sync_notify(PIPE_FIX,PIPE_M,(event_t)h);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for(int p=0;p<D/BlockK;p++) {
+                    int slot=p%2;
+                    auto l=left+slot*R*BlockK;
+                    auto r=right+slot*C*BlockK;
+                    asc_lock(PIPE_MTE1,slot,ASC_LOCK_BLOCK);
+                    asc_copy_l12l0a(l,lhs,0,p*(BlockK/16),R/16,BlockK/16,R/16,R/16);
+                    asc_copy_l12l0b(r,rhs,0,p*(BlockK/16),live/16,BlockK/16,live/16,live/16);
+                    asc_unlock(PIPE_MTE1,slot,ASC_LOCK_BLOCK);
+                    asc_lock(PIPE_M,slot,ASC_LOCK_BLOCK);
+                    asc_mmad(out,l,r,R,BlockK,live,(asc_unit_flag_mode)0,true,false,false);
+                    asc_unlock(PIPE_M,slot,ASC_LOCK_BLOCK);
+                }
+            }
+""",
+    "edge_slice": r"""
             #pragma unroll
             for (int p=0;p<D/BlockK;p++) {
                 int slot=(i*(D/BlockK)+p)%2;
@@ -283,20 +353,13 @@ __aicore__ inline void stream_projection(
                 }
                 asc_unlock(PIPE_M,slot,ASC_LOCK_BLOCK);
             }
-            asc_sync_notify(PIPE_MTE1,PIPE_MTE2,(event_t)z);
-        }
-
-
-    }
-    for (int h=0;h<2;h++) asc_sync_wait(PIPE_FIX,PIPE_M,(event_t)h);
-    for (int j=0;j<Depth;j++) asc_sync_wait(PIPE_MTE1,PIPE_MTE2,(event_t)j);
-
+""",
 }
-"""
 
 
 @functools.lru_cache(maxsize=24)
-def _stream(m, n, k, ta, tb, bias, r, c, d, depth, window):
+def _stream(m, n, k, ta, tb, bias, r, c, d, depth, window, schedule="edge_slice"):
+    prelude = _PANEL_HEAD + _PANEL_SCHEDULES[schedule] + _PANEL_DRAIN
     assert m % r == n % c == k % d == 0
     args = (m, n, k, r, c, d, depth, int(ta), int(tb), int(bias), window)
     name = "stream_projection<" + ",".join(map(str, args)) + ">"
@@ -313,7 +376,7 @@ def _stream(m, n, k, ta, tb, bias, r, c, d, depth, window):
         offset: T.Tensor((n,), dt) if bias else None,
         y: T.Tensor((m, n), dt),
     ):
-        with T.Kernel(32, prelude=_CUBE) as core:
+        with T.Kernel(32, prelude=prelude) as core:
             work = T.alloc_l1((capacity,), dt)
             acc = T.alloc_l0c((banks, r, c), "float32")
             T.call_extern(

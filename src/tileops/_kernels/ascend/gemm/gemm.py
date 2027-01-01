@@ -102,6 +102,14 @@ def _geometry(
 
 
 _BF16_PIPELINES = {
+    (4096, 7168, 4096, True, False, False, None): ("stream", (256, 256, 128, 4, 1, "stream_store")),
+    (24576, 1536, 4096, True, False, False, None): (
+        "stream",
+        (256, 256, 128, 4, 1, "stream_store"),
+    ),
+    (4096, 4608, 3584, False, True, True, None): ("stream", (256, 256, 128, 3, 1, "stream_store")),
+    (512, 34816, 5120, False, True, False, None): ("stream", (256, 256, 128, 4, 2, "stream_store")),
+    (4096, 4096, 4096, True, True, False, None): ("stream", (256, 256, 128, 4, 1, "stream_store")),
     (2112, 7168, 4096, True, False, False, None): ("stream", (192, 224, 128, 4, 1)),
     (512, 34816, 5120, False, True, False, "silu_and_mul"): ("stream", (256, 256, 128, 4, 2)),
     (4, 34816, 5120, False, True, False, None): ("column", (16, 272, 128, 4, 13)),
