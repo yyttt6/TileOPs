@@ -230,6 +230,10 @@ def comparisons(op_name, case):
         "LongRoPEFwdOp",
         "YaRNFwdOp",
     }:
+        if op_name == "FP8QuantPerTokenGroupFwdOp" and "inplace" in case.arguments:
+            # Match _quantize_binder, including a caller-supplied output buffer.
+            positions = (0,) if case.arguments["inplace"] else tuple(range(1, len(case.inputs)))
+            return torch_pair(case, backend="npugraph_ex", written=positions)
         writes = getattr(call, "written", ())
         positions = tuple(i for i, name in enumerate(call.signature.inputs) if name in writes)
         return torch_pair(case, backend="npugraph_ex", written=positions)

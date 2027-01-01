@@ -163,5 +163,7 @@ class GroupedFP8Workload(WorkloadBase):
             out_q.view(torch.uint8).copy_(q.view(torch.uint8))
             q = out_q
         if self.scale_dtype == torch.float8_e8m0fnu:
-            scale = (scale.view(torch.int32) >> 23).byte().view(self.scale_dtype)
+            # Each rounded bit pattern is exactly e * 2**23. The FP32 cast
+            # and power-of-two scaling retain all eight bits of e.
+            scale = (scale.view(torch.int32).float() * (2.0**-23)).byte().view(self.scale_dtype)
         return q, scale.view(*x.shape[:-1], x.shape[-1] // self.group_size), None

@@ -14,6 +14,11 @@ from tileops.backend import Target
 __all__ = ["FP8QuantPerTokenGroupFwdOp"]
 
 
+def _exponent_bytes(parts):
+    # Use byte arithmetic to avoid an int32 left shift on the host CPU.
+    return parts[..., 3] * 2 + (parts[..., 2] >> 7)
+
+
 class FP8QuantPerTokenGroupFwdOp(Op):
     """Quantize each group of columns to FP8, or fake-quantize ``x`` in place.
 
@@ -138,11 +143,7 @@ class FP8QuantPerTokenGroupFwdOp(Op):
         if self.scale_dtype == torch.float8_e8m0fnu:
             scale = scale.view(torch.uint8).view(*scale.shape, 4)
             # Extract the biased exponent from a positive, normal power of two.
-            scale = (
-                ((scale[..., 3].int() << 1) | (scale[..., 2].int() >> 7))
-                .byte()
-                .view(self.scale_dtype)
-            )
+            scale = _exponent_bytes(scale).view(self.scale_dtype)
         if self.column_major_scales:
             rows = scale.size(-2)
             padded = ((rows + 3) // 4) * 4 if self.tma_aligned_scales else rows

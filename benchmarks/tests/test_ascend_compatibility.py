@@ -341,3 +341,13 @@ def test_mxfp4_expert_panels_do_not_mix_groups(sizes):
     assert torch.equal(source[dest], torch.arange(len(expected)))
     assert torch.equal(expert[dest], expected)
     assert torch.all(expert.view(-1, 128) == expert.view(-1, 128)[:, :1])
+
+
+def test_normal_ue8m0_exponents_cover_all_storage_codes():
+    from tileops._ops.quantization.grouped_fp8 import _exponent_bytes
+
+    exp = torch.arange(1, 255, dtype=torch.int32)
+    scales = (exp * (1 << 23)).view(torch.float32)
+    actual = _exponent_bytes(scales.view(torch.uint8).view(-1, 4))
+    assert torch.equal(actual, exp.byte())
+    assert torch.equal((scales.view(torch.int32).float() * (2.0**-23)).byte(), exp.byte())
