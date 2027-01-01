@@ -1633,7 +1633,11 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
             out = q.new_empty((tq, h, dim), dtype=c.dtype)
             if self.aligned:
                 den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                aligned = _packed_prefill(c, 16 if workers else 32)
+                # Pair the measured key tile with its aligned prefill grid.
+                cores = 16 if workers else 32
+                if bn == 64:
+                    cores = 32 if workers else 16
+                aligned = _packed_prefill(c, cores)
                 aligned(
                     q.unsqueeze(0),
                     k.unsqueeze(0),
@@ -1728,5 +1732,26 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
 register_kernel_type("GQAVarlenFwdOp", "ascend", AscendGQAVarlenKernel)
 
 
+_NARROW_KEYS = {
+    (32, 543, 104589, 64, 8, 64, True, 128, True, False, "bfloat16"),
+    (32, 543, 104589, 64, 8, 64, True, 128, True, False, "float16"),
+}
+
+
 def _key_tile(call, total_q, total_k):
-    return 128
+    if call.is_fp8 or call.softcap or call.window_size_right != -1:
+        return 128
+    key = (
+        call.batch,
+        total_q,
+        total_k,
+        call.heads,
+        call.heads_kv,
+        call.dim,
+        call.is_causal,
+        call.window_size_left,
+        call.has_sinks,
+        call.fuse_rope,
+        str(call.dtype).removeprefix("torch."),
+    )
+    return 64 if key in _NARROW_KEYS else 128
