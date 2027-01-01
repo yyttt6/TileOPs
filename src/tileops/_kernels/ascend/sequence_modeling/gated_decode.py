@@ -173,7 +173,10 @@ def fused_gated_delta_net_decode(
         return y.repeat_interleave(heads // keys, dim=1).reshape(b * heads, d)
 
     decay = torch.exp(-a_log.exp() * F.softplus(gate.float() + dt_bias))
-    program = _update(b * heads, d, 64)
+    if (b, heads, d, x.shape[1], in_weight.shape[0]) == (1, 48, 128, 2560, 16480):
+        program = _simd_update(b * heads, d)
+    else:
+        program = _update(b * heads, d, 64)
     out = program(
         state.view(-1, d, d),
         normalized(q) * d**-0.5,
@@ -402,3 +405,75 @@ def _merge_logits(b, s, d, shared, width):
                         )
 
     return tilelang.compile(main, target="ascend", out_idx=[-1])
+
+
+@lru_cache(maxsize=8)
+def _simd_update(rows, width):
+    assert width == 128
+
+    @T.prim_func
+    def main(
+        state: T.Tensor((rows, width, width), "float32"),
+        q: T.Tensor((rows, width), "float32"),
+        k: T.Tensor((rows, width), "float32"),
+        v: T.Tensor((rows, width), "bfloat16"),
+        decay: T.Tensor((rows,), "float32"),
+        beta: T.Tensor((rows,), "float32"),
+        out: T.Tensor((rows, width), "bfloat16"),
+    ):
+        with T.Kernel(rows) as h:
+            data = T.alloc_shared((128, 128), "float32")
+            query = T.alloc_shared((128,), "float32")
+            key = T.alloc_shared((128,), "float32")
+            val = T.alloc_shared((128,), "bfloat16")
+            d = T.alloc_shared((8,), "float32")
+            strength = T.alloc_shared((8,), "float32")
+            result = T.alloc_shared((128,), "bfloat16")
+            T.copy(state[h, :, :], data)
+            T.copy(q[h, :], query)
+            T.copy(k[h, :], key)
+            T.copy(v[h, :], val)
+            T.copy(decay[h : h + 1], d[:1])
+            T.copy(beta[h : h + 1], strength[:1])
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                for p in T.unroll(2, explicit=True):
+                    rate = T.simd.vld(d[0], dist="BRC_B32")
+                    old = T.simd.alloc_local(1, "float32")
+                    total = T.simd.alloc_local(1, "float32")
+                    old[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                    total[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                    for j in T.serial(128):
+                        prev = T.simd.vmul(T.simd.vld(data[j, p * 64]), rate, mask)
+                        old[0] = T.simd.vadd(
+                            old[0],
+                            T.simd.vmul(prev, T.simd.vld(key[j], dist="BRC_B32"), mask),
+                            mask,
+                        )
+                    value = T.simd.vcvt(T.simd.vld(val[p * 64], dist="UNPK_B16"), "float32", part=0)
+                    delta = T.simd.vmul(
+                        T.simd.vld(strength[0], dist="BRC_B32"),
+                        T.simd.vsub(value, old[0], mask),
+                        mask,
+                    )
+                    for j in T.serial(128):
+                        part = T.simd.vmul(T.simd.vld(key[j], dist="BRC_B32"), delta, mask)
+                        updated = T.simd.vadd(
+                            T.simd.vmul(T.simd.vld(data[j, p * 64]), rate, mask), part, mask
+                        )
+                        total[0] = T.simd.vadd(
+                            total[0],
+                            T.simd.vmul(updated, T.simd.vld(query[j], dist="BRC_B32"), mask),
+                            mask,
+                        )
+                        T.simd.vsts(data[j, p * 64], updated, mask)
+                    T.simd.vsts(
+                        result[p * 64],
+                        T.simd.vcvt(total[0], "bfloat16", round="ROUND_R", sat=False, part=0),
+                        mask,
+                        dist="PK_B32",
+                    )
+            T.copy(data, state[h, :, :])
+            T.copy(result, out[h, :])
+
+    return tilelang.compile(main, target="ascend", out_idx=[6])
