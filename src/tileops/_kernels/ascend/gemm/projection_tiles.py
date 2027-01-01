@@ -14,11 +14,15 @@ def project(c, a, b, bias, family, tiles):
         return _qkv_bias(c.m, *tiles)(a, b, bias)
     if family == "swizzled":
         return _persistent_nt(c.m, c.n, c.k, *tiles, "bfloat16")(a, b)
+    if family == "column":
+        return _pipeline(c.m, c.n, c.k, c.trans_a, c.trans_b, *tiles[:4], "bfloat16", tiles[4])(
+            a, b
+        )
     raise ValueError(f"Unknown projection schedule {family}")
 
 
 @functools.lru_cache(maxsize=64)
-def _pipeline(m, n, k, ta, tb, bm, bn, bk, stages, out_dtype):
+def _pipeline(m, n, k, ta, tb, bm, bn, bk, stages, out_dtype, column_stride=0):
     mt = (m + bm - 1) // bm
     nt = n // bn
     nk = k // bk
@@ -43,8 +47,13 @@ def _pipeline(m, n, k, ta, tb, bm, bn, bk, stages, out_dtype):
             acc = T.alloc_l0c((bm, bn), "float32")
             T.annotate_buffer_versions({left: stages, right: stages})
             for task in T.Persistent([mt * nt], grid, core):
-                row = task // nt * bm
-                col = task % nt * bn
+                if column_stride:
+                    cell = task // 32 * 32 + task * column_stride % 32
+                    row = cell % mt * bm
+                    col = cell // mt * bn
+                else:
+                    row = task // nt * bm
+                    col = task % nt * bn
                 count = T.min(m - row, bm)
                 for step in T.Pipelined(nk, num_stages=stages):
                     start = step * bk
