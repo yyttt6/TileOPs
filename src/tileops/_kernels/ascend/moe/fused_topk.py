@@ -437,7 +437,20 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
         self.dtype = call.dtype
         # The kernel takes a bias tensor, which it ignores without a correction bias.
         self._zero_bias: Optional[torch.Tensor] = None
-        self._scores = call.scoring_func == "sqrtsoftplus" or (
+        # Fuse scoring and ranking for this single-token decode. Larger
+        # batches retain their measured vectorized score preparation.
+        fuse_decode = (
+            call.scoring_func == "sqrtsoftplus"
+            and call.num_tokens == 1
+            and call.dtype == torch.float32
+            and (call.num_experts, call.top_k) == (256, 6)
+            and call.with_correction_bias
+            and not call.given_ids
+            and call.renormalize
+            and call.num_expert_group == call.topk_group == 1
+            and call.routed_scaling_factor == 1.5
+        )
+        self._scores = (call.scoring_func == "sqrtsoftplus" and not fuse_decode) or (
             call.with_correction_bias and call.scoring_func == "softmax"
         )
         if call.given_ids:
