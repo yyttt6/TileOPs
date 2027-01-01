@@ -101,9 +101,36 @@ def _geometry(
     return _PROJECT_TILES.get(key, ((16 if m <= 16 else 64 if m <= 64 else 128), 128, 128))
 
 
+_BF16_PIPELINES = {
+    (1, 8192, 128, False, True, False, None): ("direct", (16, 256, 128, 4)),
+    (1, 5120, 17408, False, True, False, None): ("direct", (16, 160, 256, 4)),
+}
+
+
 def _project(call, a, b, bias):
     from tileops._kernels.ascend.gemm.dense_product import contract
 
+    key = (call.m, call.n, call.k, call.trans_a, call.trans_b, call.has_bias, call.activation)
+    if (
+        call.dtype == torch.bfloat16
+        and call.out_dtype is None
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and (
+            bias is None
+            or (bias.is_contiguous() and bias.dtype == call.dtype and bias.shape == (call.n,))
+        )
+        and key in _BF16_PIPELINES
+    ):
+        from tileops._kernels.ascend.gemm import projection_tiles
+
+        family, tiles = _BF16_PIPELINES[key]
+        result = projection_tiles.project(call, a, b, bias, family, tiles)
+        if call.activation is None:
+            return result
+        from tileops._kernels.ascend.elementwise.silu_and_mul import _scaled
+
+        return _scaled(call.m, call.n // 2, "bfloat16", 0.0, False, 1024)(result)
     lhs = a.T.contiguous() if call.trans_a else a
     rhs = b if call.trans_b else b.T.contiguous()
     bm, bn, bk = _geometry(
