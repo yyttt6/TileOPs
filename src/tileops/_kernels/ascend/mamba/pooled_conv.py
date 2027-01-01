@@ -11,6 +11,29 @@ def _lanes(tokens, batch, channels):
     return 128
 
 
+_WIDE_GROUPS = {
+    (
+        256,
+        64,
+        256,
+        10240,
+        4,
+        12,
+        3,
+        "bfloat16",
+        "bfloat16",
+        False,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ),
+}
+
+
 @lru_cache(maxsize=64)
 def _convolve(
     total,
@@ -115,7 +138,7 @@ def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
     total, dim = x.shape
     batch = offsets.numel() - 1 if offsets is not None else total
     packed_state = state.contiguous()
-    launch = _convolve(
+    args = (
         total,
         batch,
         state.shape[0],
@@ -133,8 +156,9 @@ def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
         slots is not None,
         accepted is not None,
         flags is not None,
-        _lanes(total, batch, dim),
     )
+    lanes = 256 if args in _WIDE_GROUPS else _lanes(total, batch, dim)
+    launch = _convolve(*args, lanes)
 
     def metadata(t, count, dtype=torch.int32):
         return torch.empty(count, device=x.device, dtype=dtype) if t is None else t.contiguous()
