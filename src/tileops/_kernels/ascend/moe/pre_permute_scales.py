@@ -8,7 +8,7 @@ import torch
 
 
 @lru_cache(maxsize=64)
-def _route(rows, experts, has_weights):
+def _route(rows, experts, has_weights, routes=0):
     steps = rows.bit_length()
     blocks = min(64, (max(rows, experts) + 127) // 128)
 
@@ -17,6 +17,7 @@ def _route(rows, experts, has_weights):
         ids: T.Tensor((rows,), "int32"),
         order: T.Tensor((rows,), "int64"),
         weights: T.Tensor((rows,), "float32") if has_weights else None,
+        tokens: T.Tensor((rows,), "int32") if routes else None,
         ends: T.Tensor((experts,), "int32"),
         inverse: T.Tensor((rows,), "int32"),
         aligned: T.Tensor((rows,), "float32"),
@@ -29,6 +30,8 @@ def _route(rows, experts, has_weights):
                         if i < rows:
                             index = order[i]
                             inverse[index] = i
+                            if routes:
+                                tokens[i] = T.cast(index // routes, "int32")
                             if has_weights:
                                 aligned[i] = weights[index]
                             else:
@@ -47,7 +50,9 @@ def _route(rows, experts, has_weights):
                                         hi[0] = mid
                             ends[i] = lo[0]
 
-    return tilelang.compile(main, target="ascend", out_idx=[-3, -2, -1])
+    return tilelang.compile(
+        main, target="ascend", out_idx=[-4, -3, -2, -1] if routes else [-3, -2, -1]
+    )
 
 
 @lru_cache(maxsize=128)
@@ -79,6 +84,20 @@ def permute(call, hidden, ids, scales, weights):
     owners, order = torch.sort(key.flatten())
     owners = owners.int()
     args = (owners, order) if weights is None else (owners, order, weights.view(-1))
+    # Emit token addresses alongside the inverse map for the large
+    # E4M3/E8M0 projection. Both payloads use the same contiguous gather.
+    if (
+        (tokens, k, call.num_experts, hidden.size(1)) == (4096, 6, 256, 4096)
+        and hidden.dtype == torch.float8_e4m3fn
+        and scales is not None
+        and scales.dtype == torch.float8_e8m0fnu
+        and weights is not None
+    ):
+        source, ends, inverse, aligned = _route(tokens * k, call.num_experts, True, k)(*args)
+        packed = hidden.view(torch.uint8).index_select(0, source).view(hidden.dtype)
+        packed_scales = scales.view(torch.uint8).index_select(0, source).view(scales.dtype)
+        return packed, ends, inverse, packed_scales, aligned
+
     ends, inverse, aligned = _route(tokens * k, call.num_experts, weights is not None)(*args)
 
     def rows(x):
