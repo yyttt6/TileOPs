@@ -146,3 +146,38 @@ def test_indexed_cache_gather_repeats_and_mask():
         return (*outputs, left, right)
 
     torch.testing.assert_close(gather(True), gather(False), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dc,pe,pages", [(448, 64, 8320), (512, 0, 32768)])
+def test_mla_cached_route_observes_live_token_count(monkeypatch, dc, pe, pages):
+    from types import SimpleNamespace
+
+    from tileops._kernels.ascend.attention import mla_cache_write as mla
+
+    call = SimpleNamespace(
+        quantized=False,
+        fuse_rope=False,
+        latent_dim=dc,
+        rope_dim=pe,
+        physical_tokens=pages * 64,
+        dtype=torch.bfloat16,
+        row_width=dc + pe,
+    )
+    seen = []
+
+    def build(d, r, physical, dtype, batch=8):
+        assert (d, r, physical, dtype) == (dc, pe, pages * 64, "bfloat16")
+        return lambda *args: seen.append(batch)
+
+    monkeypatch.setattr(mla, "build_plain_batch", build)
+    kernel = SimpleNamespace(call=call, compiled=build(dc, pe, pages * 64, "bfloat16"))
+    cache = torch.empty(pages, 64, dc + pe, device="meta", dtype=call.dtype)
+    for n in (64, 4096, 63, 4095, 64):
+        mla.AscendMLAKVCacheWriteKernel.forward(
+            kernel,
+            cache.new_empty(n, dc),
+            cache.new_empty(n, pe),
+            cache,
+            torch.empty(n, device="meta", dtype=torch.long),
+        )
+    assert seen == [1, 32, 8, 8, 1]
