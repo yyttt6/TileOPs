@@ -50,6 +50,7 @@ def _value_from_key(key, shift):
 _SINGLE_FILTER_TILES = {
     (17, 129280, "bfloat16", "top_k"): 4096,
     (1, 128256, "bfloat16", "top_k"): 4096,
+    (17, 50257, "float16", "top_k"): 4096,
 }
 
 
