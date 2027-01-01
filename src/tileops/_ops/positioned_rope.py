@@ -52,6 +52,7 @@ class _RotaryEmbeddingOp(Op):
     """
 
     _compile_suffix = "_positions"
+    _kernel_registry_suffix = "_positions"
     kernel_types: ClassVar[Mapping[str, type[Kernel]]] = {"ascend_positions": AscendPositionKernel}
     interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {
         "positions": RoPEPositionsFwdInterface

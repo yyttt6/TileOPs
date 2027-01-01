@@ -23,7 +23,14 @@ def test_fp8_index_and_grouped_calls_coexist():
     assert len(classic(x)) == 2
 
 
-def test_distinct_rotary_schemas():
+def test_distinct_rotary_schemas(monkeypatch):
+    from tileops._kernels.ascend.rope.rope import AscendRoPENeoxKernel
+    from tileops.backend._registry import REGISTERED_KERNEL_TYPES
+
+    current = REGISTERED_KERNEL_TYPES.get("RoPEFwdOp", {})
+    monkeypatch.setitem(
+        REGISTERED_KERNEL_TYPES, "RoPEFwdOp", {**current, "ascend": AscendRoPENeoxKernel}
+    )
     from tileops.rope import RoPEFwdOp
 
     legacy = RoPEFwdOp()

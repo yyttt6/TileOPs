@@ -660,7 +660,10 @@ class Op(ABC):
         if not self.kernel_types:
             return
         name = type(self).__name__
-        added = REGISTERED_KERNEL_TYPES.get(name, {})
+        # Independently registered overloads share a manifest name but need
+        # distinct kernel interfaces. Other classes keep the original key.
+        registry_name = name + getattr(type(self), "_kernel_registry_suffix", "")
+        added = REGISTERED_KERNEL_TYPES.get(registry_name, {})
         taken = sorted(set(added) & set(self.kernel_types))
         if taken:
             raise ValueError(f"implementations registered for {name} reuse keys it has: {taken}")
