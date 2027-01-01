@@ -213,7 +213,13 @@ class AscendMoEPostPermuteKernel(Kernel, PostPermuteFwdInterface):
             if self._args is None:
                 return out.copy_(residual)
             width = (
-                256 if self._args[:6] == (32768, 6, 4096, 196608, "bfloat16", "bfloat16") else 128
+                256
+                if self._args[:6]
+                in (
+                    (32768, 6, 4096, 196608, "bfloat16", "bfloat16"),
+                    (4096, 6, 4096, 24576, "bfloat16", "bfloat16"),
+                )
+                else 128
             )
             program = _merge_residual(*self._args, width=width)
             program(
