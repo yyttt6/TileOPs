@@ -214,3 +214,41 @@ def test_wide_gate_up_final_wave_covers_both_row_tiles(device, activation):
         gate, up = mat.float().chunk(2, dim=1)
         expected = (torch.nn.functional.silu(gate) * up).bfloat16()
         torch.testing.assert_close(actual.cpu(), expected, atol=1e-4, rtol=0.008)
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "trans_a", "trans_b", "bias"),
+    [
+        (4096, 7168, 4096, True, False, False),
+        (24576, 1536, 4096, True, False, False),
+        (2112, 7168, 4096, True, False, False),
+        (4096, 4096, 4096, True, True, False),
+        (4096, 4608, 3584, False, True, True),
+    ],
+)
+def test_projection_end_panels(device, m, n, k, trans_a, trans_b, bias):
+    """Check both halves of every output, including successive writes to the same L0C tile."""
+    from tileops.gemm import GEMMFwdOp
+
+    dtype = torch.bfloat16
+    a = torch.zeros((k, m) if trans_a else (m, k), dtype=dtype, device=device)
+    b = torch.zeros((n, k) if trans_b else (k, n), dtype=dtype, device=device)
+    x = a.T if trans_a else a
+    w = b if trans_b else b.T
+    i = torch.arange(m, device=device, dtype=torch.int32)
+    j = torch.arange(n, device=device, dtype=torch.int32)
+    for start, step in ((0, 7), (127, 11), (k // 2, 13), (k - 1, 17)):
+        x[:, start].copy_((i % step - 5).float() / 16)
+        w[:, start].copy_((j % (step + 2) - 7).float() / 8)
+    offset = ((j % 29 - 9).float() / 32).bfloat16() if bias else None
+    op = GEMMFwdOp(trans_a=trans_a, trans_b=trans_b)
+    result = op(a, b, offset)
+    # Four powers-of-two-scaled products can be summed exactly in FP32.
+    for row in range(0, m, 512):
+        expected = sum(
+            x[row : row + 512, p].float()[:, None] * w[:, p].float()[None, :]
+            for p in (0, 127, k // 2, k - 1)
+        )
+        if offset is not None:
+            expected += offset.float()
+        assert torch.equal(result[row : row + 512], expected.bfloat16())
