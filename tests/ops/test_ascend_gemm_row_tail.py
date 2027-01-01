@@ -35,13 +35,13 @@ def test_gemm_last_row_window(kind):
 
 
 @pytest.mark.smoke
-def test_w4a8_column_waves_preserve_scales():
+@pytest.mark.parametrize("m,n,k", [(32, 18432, 7168), (16, 2112, 7168), (48, 57344, 8192)])
+def test_w4a8_column_waves_preserve_scales(m, n, k):
     """A later scale load must not overwrite an outstanding output transfer."""
     if torch.device(run_device()).type != "npu":
         pytest.skip("Ascend mixed GEMM schedules")
     from tileops.gemm import GEMMW4A8FwdOp
 
-    m, n, k = 32, 18432, 7168
     op = GEMMW4A8FwdOp()
     dtype = torch.float8_e4m3fn
     activation = torch.ones(m, k).to(dtype).npu()
