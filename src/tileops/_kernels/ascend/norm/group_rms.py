@@ -68,7 +68,13 @@ def _program(rows, columns, groups, dtype, eps, weighted, centered, fused, round
 
 
 _GROUP_THREADS = {
+    (131072, 2560, 4, "bfloat16", 1e-06, True, True, False, True): 256,
+    (16384, 2560, 4, "bfloat16", 1e-06, True, True, False, True): 256,
     (256, 2560, 4, "bfloat16", 1e-06, True, True, False, True): 256,
+    (4096, 2048, 1, "bfloat16", 1e-06, True, True, False, True): 256,
+    (4096, 2048, 1, "bfloat16", 1e-06, True, True, True, True): 256,
+    (64, 2048, 1, "bfloat16", 1e-06, True, True, False, True): 256,
+    (64, 2048, 1, "bfloat16", 1e-06, True, True, True, True): 256,
 }
 
 
