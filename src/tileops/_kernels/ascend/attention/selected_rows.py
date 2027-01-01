@@ -18,6 +18,13 @@ def dense(q, kv, indices, sink, c):
         return q.new_zeros(b, s, h, c.dim)
     hg = h // g
     bm = _heads(hg, count)
+    if (
+        (b, s, h, g, d, c.dim) == (1, 1, 64, 1, 512, 512)
+        and q.dtype == torch.bfloat16
+        and not c.is_causal
+        and (kv.size(1), count, sink is not None) in ((1160, 640, True), (4128, 2051, False))
+    ):
+        bm = 32
     padded = (-hg) % bm
     scale = c.sm_scale if c.sm_scale is not None else d**-0.5
     key = F.pad(kv, (0, (-d) % 64, 0, 0, 0, 1))

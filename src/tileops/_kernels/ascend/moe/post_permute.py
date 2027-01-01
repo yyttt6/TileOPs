@@ -212,7 +212,10 @@ class AscendMoEPostPermuteKernel(Kernel, PostPermuteFwdInterface):
                 raise ValueError("out must not overlap residual")
             if self._args is None:
                 return out.copy_(residual)
-            program = _merge_residual(*self._args)
+            width = (
+                256 if self._args[:6] == (32768, 6, 4096, 196608, "bfloat16", "bfloat16") else 128
+            )
+            program = _merge_residual(*self._args, width=width)
             program(
                 expert_output.view(-1, self.shape[1]), inverse_indices, topk_weights, residual, out
             )
