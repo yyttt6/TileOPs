@@ -85,8 +85,65 @@ class AscendReLUIndexScoresKernel(Kernel, ReLUIndexScoresFwdInterface):
         args = (scores.view(b * s, h, n), starts.view(-1), ends.view(-1))
         if head_weights is not None:
             args = (*args, head_weights.view(b * s, h))
-        reduce = _combine(b * s, h, n, head_weights is not None)
+        if (b, s, h, d, n, head_weights is not None) in (
+            (1, 2048, 4, 128, 512, False),
+            (1, 4096, 4, 128, 1024, False),
+            (1, 4096, 32, 128, 1024, True),
+        ):
+            reduce = _sum_heads(b * s, h, n, head_weights is not None, 512)
+        else:
+            reduce = _combine(b * s, h, n, head_weights is not None)
         return reduce(*args).view(b, s, n)
 
 
 register_kernel_type("ReLUIndexScoresFwdOp", "ascend", AscendReLUIndexScoresKernel)
+
+
+@functools.lru_cache(maxsize=16)
+def _sum_heads(rows, heads, keys, weighted, width):
+    assert keys % width == 0 and rows % 64 == 0 and heads in (4, 32)
+    tiles = keys // width
+
+    @T.prim_func
+    def main(
+        products: T.Tensor((rows, heads, keys), "float32"),
+        starts: T.Tensor((rows,), "int32"),
+        ends: T.Tensor((rows,), "int32"),
+        weights: T.Tensor((rows, heads), "float32") if weighted else None,
+        out: T.Tensor((rows, keys), "float32"),
+    ):
+        with T.Kernel(64) as core:
+            x = T.alloc_shared((heads, width), "float32")
+            result = T.alloc_shared((width,), "float32")
+            w = T.alloc_shared((heads,), "float32")
+            T.annotate_buffer_versions({x: 2, result: 2, w: 2})
+            for t in T.Pipelined((rows * tiles) // 64, num_stages=2):
+                job = t * 64 + core
+                row = job // tiles
+                start = job % tiles * width
+                T.copy(products[row, :, start : start + width], x)
+                if weighted:
+                    T.copy(weights[row, :], w)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    zero = T.simd.vdup(T.float32(0), "float32", mask)
+                    for part in T.serial(width // 64):
+                        acc = T.simd.alloc_local(1, "float32")
+                        acc[0] = zero
+                        for h in T.serial(heads):
+                            rectified = T.simd.vmax(T.simd.vld(x[h, part * 64]), zero, mask)
+                            if weighted:
+                                value = T.simd.vmul(
+                                    rectified, T.simd.vld(w[h], dist="BRC_B32"), mask
+                                )
+                                acc[0] = T.simd.vadd(acc[0], value, mask)
+                            else:
+                                acc[0] = T.simd.vadd(acc[0], rectified, mask)
+                        T.simd.vsts(result[part * 64], acc[0], mask)
+                with T.SimtVF(threads=128):
+                    for lane in T.Parallel(width):
+                        if start + lane < starts[row] or start + lane >= ends[row]:
+                            result[lane] = -T.infinity("float32")
+                T.copy(result, out[row, start : start + width])
+
+    return tilelang.compile(main, target="ascend", out_idx=[-1])
