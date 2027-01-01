@@ -62,7 +62,20 @@ def gated_residual_mix(call, residual, norm_weight, joint_weight, up_weight):
     return kernel(logits.view(b, s, d), norm), joint[:, call.rank :].contiguous()
 
 
+_DIRECT_STREAM_SHAPES = ((1, 4, 2560),)
+
+
 def moe_residual_merge(call, shared, routed, shared_logit, logits, residual):
+    from tileops._kernels.sequence_modeling.gated_decode import MoEResidualMergeCall
+
+    b, s = logits.shape
+    d = shared.size(1)
+    if (
+        isinstance(call, MoEResidualMergeCall)
+        and (b, s, d) in _DIRECT_STREAM_SHAPES
+        and all(t.is_contiguous() for t in (routed, residual, logits, shared, shared_logit))
+    ):
+        return _merge_logits(b, s, d, True, 128)(routed, residual, logits, shared, shared_logit)
     gate = shared_logit.float().sigmoid().bfloat16()
     branch = routed + (shared * gate)
     return _inject_gated(branch, residual, logits)
@@ -339,3 +352,49 @@ def _mix_step(call, residual, norm_weight, joint_weight, up_weight):
     logits = _linear(low, up_weight)
     kernel = _four_stream(b, d, 1024, False)
     return kernel(logits.view(b, s, d), norm.view(b, s, d)), joint[:, call.rank :].contiguous()
+
+
+@lru_cache(maxsize=32)
+def _merge_logits(b, s, d, shared, width):
+    dtype = "bfloat16"
+    tiles = d // width
+    assert d % width == 0
+
+    @T.macro
+    def rounded(x):
+        bits = T.reinterpret(x, "uint32")
+        bias = T.uint32(32767) + ((bits >> 16) & T.uint32(1))
+        return T.reinterpret((bits + bias) & T.uint32(4294901760), "float32")
+
+    @T.prim_func
+    def main(
+        branch: T.Tensor((b, d), dtype),
+        residual: T.Tensor((b, s * d), dtype),
+        logits: T.Tensor((b, s), dtype),
+        extra: T.Tensor((b, d), dtype) if shared else None,
+        gate: T.Tensor((b, 1), dtype) if shared else None,
+        y: T.Tensor((b, s * d), dtype),
+    ):
+        with T.Kernel(min(b * s * tiles, 64)) as core:
+            for task in T.serial(core, b * s * tiles, min(b * s * tiles, 64)):
+                row = task // (tiles * s)
+                stream = task // tiles % s
+                start = task % tiles * width
+                with T.SimtVF(threads=128):
+                    for j in T.Parallel(width):
+                        x = T.cast(branch[row, start + j], "float32")
+                        value = T.alloc_var("float32")
+                        if shared:
+                            alpha = rounded(1.0 / (1.0 + T.exp(-T.cast(gate[row, 0], "float32"))))
+                            update = rounded(alpha * T.cast(extra[row, start + j], "float32"))
+                            value = rounded(x + update)
+                        else:
+                            value = x
+                        gain = rounded(2.0 / (1.0 + T.exp(-T.cast(logits[row, stream], "float32"))))
+                        injected = rounded(value * gain)
+                        col = stream * d + start + j
+                        y[row, col] = T.cast(
+                            T.cast(residual[row, col], "float32") + injected, dtype
+                        )
+
+    return tilelang.compile(main, target="ascend", out_idx=[-1])
