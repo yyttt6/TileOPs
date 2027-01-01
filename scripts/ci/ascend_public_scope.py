@@ -1,6 +1,8 @@
 """Ascend nightly and CI public inventory, including additive upstream extensions."""
 
-UPSTREAM_REVISION = "2aa61fbff7bb7bcc778c8554d720543df293ab66"
+# The manifest union retains older Ascend entries absent from the newer NV tree.
+ORIGINAL_SCOPE_REVISION = "2aa61fbff7bb7bcc778c8554d720543df293ab66"
+UPSTREAM_REVISION = "895a3bd4af7095f11c9fa4550c4ddcc00de21b2a"
 
 PUBLIC_OPERATORS = frozenset(
     [
@@ -252,5 +254,5 @@ def require_full_inventory(operators):
     present = set(operators)
     if present != PUBLIC_OPERATORS:
         raise ValueError(
-            f"Ascend inventory differs from {UPSTREAM_REVISION}: missing={sorted(PUBLIC_OPERATORS - present)}, unexpected={sorted(present - PUBLIC_OPERATORS)}"
+            f"Ascend union through {UPSTREAM_REVISION} differs from the registered inventory: missing={sorted(PUBLIC_OPERATORS - present)}, unexpected={sorted(present - PUBLIC_OPERATORS)}"
         )
