@@ -51,6 +51,7 @@ class _RotaryEmbeddingOp(Op):
     dtype, as vLLM's cache is.
     """
 
+    _compile_suffix = "_positions"
     kernel_types: ClassVar[Mapping[str, type[Kernel]]] = {"ascend_positions": AscendPositionKernel}
     interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {
         "positions": RoPEPositionsFwdInterface

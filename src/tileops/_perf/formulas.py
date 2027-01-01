@@ -23,11 +23,17 @@ __all__ = [
     "adaptive_pool2d_roofline",
     "block_index_prepare_roofline",
     "block_index_prepare_writes",
+    "causal_conv1d_roofline",
+    "causal_conv1d_update_roofline",
+    "causal_conv1d_update_writes",
+    "causal_conv1d_writes",
     "conv_roofline",
+    "delta_rule_writes",
     "dsa_decode_roofline",
     "dsa_distinct_kv_rows",
     "dsa_paged_fwd_roofline",
     "dsa_selected_keys",
+    "embedding_roofline",
     "fft_c2c_roofline",
     "fp8_lightning_index_query_roofline",
     "fp8_lightning_indexer_roofline",
@@ -35,7 +41,10 @@ __all__ = [
     "fused_moe_fwd_roofline",
     "fused_moe_shared_expert_fwd_roofline",
     "fused_qk_norm_rope_roofline",
+    "fused_qk_norm_rope_writes",
     "fused_rms_norm_rope_roofline",
+    "gated_pool_compress_roofline",
+    "gdn_fwd_roofline",
     "gqa_dense_fwd_roofline",
     "gqa_paged_cache_rows",
     "gqa_paged_fwd_roofline",
@@ -44,6 +53,7 @@ __all__ = [
     "indexed_attention_decode_roofline",
     "indexed_expert_down_fp8_roofline",
     "indexed_expert_gate_up_fp8_roofline",
+    "kda_fwd_roofline",
     "lightning_indexer_scored_keys",
     "mla_dense_bwd_roofline",
     "mla_kv_cache_write_roofline",
@@ -52,11 +62,13 @@ __all__ = [
     "mla_varlen_fwd_roofline",
     "moe_expert_mlp_roofline",
     "moe_grouped_gate_up_fp8_roofline",
+    "moe_grouped_gemm_block_scaled_roofline",
     "moe_grouped_gemm_fp8_roofline",
     "moe_grouped_gemm_roofline",
     "moe_layout_rows",
     "moe_post_permute_roofline",
     "moe_slab_bytes",
+    "ngram_hash_roofline",
     "nsa_closed_chunk_pairs",
     "nsa_compressed_fwd_varlen_roofline",
     "nsa_fwd_varlen_roofline",
@@ -69,6 +81,9 @@ __all__ = [
     "paged_kv_cache_write_roofline",
     "pool_roofline",
     "relu_index_scores_roofline",
+    "rope_cos_sin_roofline",
+    "rope_positions_roofline",
+    "rope_positions_writes",
     "routed_active_experts",
     "routed_expert_mlp_roofline",
     "top_k_mask_roofline",
@@ -1112,16 +1127,23 @@ def top_k_mask_roofline(call: "CallView") -> tuple[int, int]:
 
 
 def top_k_top_p_mask_roofline(call: "CallView") -> tuple[int, int]:
-    """Top-k then top-p logit mask, per row: the top-k threshold (1 per logit) where ``top_k``
-    restricts the row; over the ``min(top_k, V)`` survivors the softmax numerator (max,
-    subtract, exp, sum) and the weighted threshold selection (compare, accumulate);
-    ``top_p`` times the sum; the final mask (1 per logit). Every tensor moves once."""
+    """Top-k then top-p logit mask; every tensor moves once. Per row, ``top_k`` alone: a
+    threshold selection (1 per logit) and the mask (1 per logit) where it restricts the row,
+    none where ``top_k >= V``. ``top_p`` alone: the softmax numerator (max, subtract, exp,
+    sum), the weighted threshold selection (compare, accumulate) and the mask per logit, and
+    ``top_p`` times the sum. Both: the top-k threshold (1 per logit) where ``top_k`` restricts
+    the row; over the ``min(top_k, V)`` survivors the softmax numerator and the weighted
+    threshold selection; ``top_p`` times the sum; the final mask (1 per logit). Neither: a
+    copy."""
     vocab = call.indices["V"]
-    flops = sum(
-        (vocab if k < vocab else 0) + 6 * min(k, vocab) + 1 + vocab
-        for k in call.metadata_values("top_k")
-    )
-    return flops, _derived_bytes(call)
+    ks = call.metadata_values("top_k") if call.present("top_k") else ()
+    if not call.present("top_p"):
+        flops = 2 * vocab * sum(1 for k in ks if k < vocab)
+    elif not call.present("top_k"):
+        flops = call.indices["B"] * (7 * vocab + 1)
+    else:
+        flops = sum((vocab if k < vocab else 0) + 6 * min(k, vocab) + 1 + vocab for k in ks)
+    return flops, _call_bytes(call)
 
 
 def embedding_roofline(call: CallView) -> tuple[int, int]:

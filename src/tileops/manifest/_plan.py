@@ -190,7 +190,7 @@ class EntryPlan:
 def entry_plan(name: str, entry: dict, adts: dict, resolve: bool = True) -> EntryPlan:
     """The plan of an entry; `SignatureError` on a malformed signature. A roofline with
     diagnostics leaves the plan without one."""
-    from tileops.manifest._dialect import TYPED_OPS
+    from tileops.manifest._dialect import typed_entry
 
     if "overload" in entry:
         from tileops.manifest._dialect import split_overload
@@ -200,7 +200,7 @@ def entry_plan(name: str, entry: dict, adts: dict, resolve: bool = True) -> Entr
         plan = entry_plan(name, original, adts, resolve)
         plan.overload = (key, typed_plan(name, extra, adts, resolve))
         return plan
-    if name in TYPED_OPS:
+    if typed_entry(name, entry):
         from tileops.manifest.typed._plan import entry_plan as typed_plan
 
         return typed_plan(name, entry, adts, resolve)
@@ -660,7 +660,7 @@ def check_entry(name: str, entry: dict, adts: dict) -> tuple[list[str], list[str
 
     *adts* are the ADTs `check_adts` accepts.
     """
-    from tileops.manifest._dialect import TYPED_OPS
+    from tileops.manifest._dialect import typed_entry
 
     if "overload" in entry:
         from tileops.manifest._dialect import split_overload
@@ -670,7 +670,7 @@ def check_entry(name: str, entry: dict, adts: dict) -> tuple[list[str], list[str
         errors, warnings = check_entry(name, original, adts)
         more, notes = typed_check(name, extra, adts)
         return errors + more, warnings + notes
-    if name in TYPED_OPS:
+    if typed_entry(name, entry):
         from tileops.manifest.typed._plan import check_entry as typed_check
 
         return typed_check(name, entry, adts)

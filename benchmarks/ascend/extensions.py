@@ -44,6 +44,79 @@ def comparisons(op_name, case):
     call = case._call
     if op_name != call.signature.name:
         raise ValueError("Mismatched workload")
+    if op_name == "GQADenseFwdOp":
+        from workloads.attention.gqa.dense import GQADensePrefillCall
+
+        if isinstance(case.workload, GQADensePrefillCall):
+            return torch_pair(case, backend="npugraph_ex", program=case.reference)
+        return {"torch-ref": Implementation(case.reference)}
+    if op_name in {"GQAVarlenFwdOp", "GQADenseWithLSEFwdOp", "GQAPagedFwdOp", "MHAPagedFwdOp"}:
+        return {"torch-ref": Implementation(case.reference)}
+    if op_name == "MLAKVCacheWriteFwdOp":
+
+        def write(latent, rope, cache, slots, *_):
+            rows = torch.cat((latent, rope), dim=-1)
+            valid = slots >= 0
+            cache.view(-1, rows.size(-1)).index_copy_(0, slots[valid].long(), rows[valid])
+            return cache
+
+        import torch
+
+        if case.inputs[4] is not None or case.inputs[5] is not None:
+            return {"torch-ref": Implementation(case.reference)}
+        return {
+            "torch-ref": Implementation(case.reference),
+            "torch-index-copy": private_inputs(write, case.inputs, 2),
+        }
+    if op_name == "NSAVarlenFwdOp":
+        from benchmarks.ops.bench_nsa import _fla_nsa_fwd
+
+        return {
+            "torch-ref": Implementation(case.reference),
+            "fla": Implementation(_fla_nsa_fwd(case.workload)),
+        }
+    if op_name == "BMMFwdOp":
+        return {"torch-bmm": Implementation(case.torch)}
+    if op_name == "GroupedGEMMFwdOp":
+        import torch
+
+        # As in bench_grouped_gemm, specialize only the compiled Torch loop
+        # to group boundaries that the manifest fixes.
+        sizes = case.inputs[2].tolist()
+        starts = case.inputs[3].tolist()
+        bounds = tuple(
+            (i, start, start + n)
+            for i, (start, n) in enumerate(zip(starts, sizes, strict=True))
+            if n
+        )
+        if case.arguments.get("trans_a") or not case.arguments.get("trans_b"):
+            raise ValueError("The skew routing comparison expects NT")
+
+        def loop(a, b, *_):
+            return torch.cat([a[start:end] @ b[i].t().contiguous() for i, start, end in bounds])
+
+        pair = torch_pair(case, backend="npugraph_ex", program=loop)
+        pair["torch"] = Implementation(case.torch)
+        return pair
+    if op_name == "GEMMFP8FwdOp":
+        return {"torch-fp32-ref": Implementation(case.reference)}
+    if op_name == "GEMMINT8W8A8FwdOp":
+        import torch
+        import torch_npu
+
+        unit = case.inputs[2].new_ones((1,))
+        dtype = case.workload.out_dtype
+
+        def quant(a, b, sa, sb, bias=None):
+            prod = torch_npu.npu_quant_matmul(a, b.T, unit, output_dtype=torch.int32).float()
+            result = prod * sa * sb
+            if bias is not None:
+                result = result + bias.float()
+            return result.to(dtype)
+
+        return {"npu-quant-matmul": Implementation(quant)}
+    if op_name == "GEMMW4A8FwdOp":
+        return {"torch-unpack-matmul": Implementation(case.reference)}
     if op_name == "GEMMW4A16FwdOp":
         return w4a16_baselines(op_name, case)
     if op_name == "GEMMFwdOp":

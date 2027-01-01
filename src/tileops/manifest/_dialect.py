@@ -68,3 +68,12 @@ def split_overload(entry):
         "workloads": [r for r in rows if key in r],
     }
     return key, original, typed
+
+
+def typed_entry(name, entry):
+    """Use the registered dialect for full entries, not anonymous signature fragments.
+
+    The legacy public signature checker also accepts fragments carrying only
+    a signature. A name used for diagnostics need not denote a registry entry.
+    """
+    return name in TYPED_OPS and "family" in entry

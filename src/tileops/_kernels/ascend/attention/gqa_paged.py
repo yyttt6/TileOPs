@@ -1259,6 +1259,7 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
             )
             if reuse_query or (plain and (b, group, ps, capacity) == (8, 4, 64, 32768)):
                 splits = 1
+            splits = _split_count(splits, pages * ps, tq, g)
             direct_output = (
                 splits == 1
                 and sinks is None
@@ -1511,3 +1512,7 @@ class AscendGQAPagedKernel(Kernel, GQAPagedFwdInterface):
 
 
 register_kernel_type("GQAPagedFwdOp", "ascend", AscendGQAPagedKernel)
+
+
+def _split_count(parts, capacity, tokens, groups):
+    return parts

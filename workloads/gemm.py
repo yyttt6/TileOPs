@@ -257,7 +257,16 @@ class GEMMINT8W8A8Workload(WorkloadBase):
         """
         a, b, a_scale, b_scale = inputs[:4]
         bias = inputs[4] if len(inputs) == 5 else None
-        acc = torch.matmul(a.double(), b.double().T).float()
+        if a.device.type == "npu":
+            # The integer product of each 512-wide slice is within 2**23,
+            # including every partial sum, even with -128 in both inputs.
+            # Sum these exact FP32 products in INT32 before rounding once.
+            total = torch.zeros(a.shape[0], b.shape[0], dtype=torch.int32, device=a.device)
+            for left, right in zip(a.split(512, 1), b.split(512, 1), strict=True):
+                total.add_((left.float() @ right.float().T).int())
+            acc = total.float()
+        else:
+            acc = torch.matmul(a.double(), b.double().T).float()
         out = acc * a_scale * b_scale
         if bias is not None:
             out = out + bias.float()
