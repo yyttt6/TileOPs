@@ -1,0 +1,67 @@
+"""Boundary checks for the measured long rows, prime tail and radix windows."""
+
+import pytest
+import torch
+
+from workloads.device import run_device
+
+
+@pytest.fixture
+def device():
+    if torch.device(run_device()).type != "npu":
+        pytest.skip("Ascend route")
+    return run_device()
+
+
+def test_warp_digit_refinement_adjacent_keys_and_short_windows(device):
+    from tileops.attention import TopKSelectFwdOp
+
+    tokens, n, k = 4096, 1024, 512
+    ordered = (torch.arange(n, dtype=torch.int32) + 0x3F800000).view(torch.float32)
+    input = ordered.view(1, 1, n, 1).expand(1, tokens, n, 1).contiguous()
+    # Equal values spanning the boundary, a partial window and a full window
+    # of distinct FP32 values sharing the same BF16 representation.
+    input[0, 1] = 1.0
+    starts = torch.zeros((1, tokens), dtype=torch.int32)
+    ends = torch.full_like(starts, n)
+    starts[0, 2] = 99
+    ends[0, 2] = 610
+    starts[0, 3] = n
+    op = TopKSelectFwdOp(top_k=k, fill_value=-1)
+    result = (
+        op(input.to(device), starts.to(device), ends.to(device))
+        .cpu()
+        .reshape(tokens, k)
+        .sort()
+        .values
+    )
+    ref = torch.arange(n - k, n, dtype=torch.int32)
+    assert torch.equal(result[0], ref)
+    assert torch.equal(result[4:], ref.expand(tokens - 4, k))
+    assert result[1].unique().numel() == k and result[1].min() >= 0 and result[1].max() < n
+    assert result[2, 0] == -1 and torch.equal(
+        result[2, 1:], torch.arange(99, 610, dtype=torch.int32)
+    )
+    assert (result[3] == -1).all()
+
+
+def test_segmented_prefix_carries(device):
+    from tileops.reduction import CumsumFwdOp
+
+    n = 65536
+    x = (torch.arange(8 * n).reshape(8, n) % 15 - 7).float()
+    x[:, 8191::8192] += 13
+    x[:, 8192::8192] -= 11
+    actual = CumsumFwdOp(dim=-1)(x.to(device))
+    assert torch.equal(actual.cpu(), x.cumsum(-1))
+
+
+def test_fp16_prime_division_tail(device):
+    from tileops.elementwise import DivFwdOp
+
+    n = 1_000_003
+    x = (torch.arange(n) % 83 - 41).half()
+    other = torch.tensor([1.0, -2.0, 4.0, 0.5], dtype=torch.float16).repeat(n // 4 + 1)[:n]
+    x[-3:] = torch.tensor([-0.0, -10.0, 5.0], dtype=torch.float16)
+    got = DivFwdOp()(x.to(device), other.to(device)).cpu()
+    assert torch.equal(got.view(torch.int16), (x / other).view(torch.int16))
