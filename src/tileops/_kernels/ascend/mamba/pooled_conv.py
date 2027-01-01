@@ -11,27 +11,55 @@ def _lanes(tokens, batch, channels):
     return 128
 
 
+# tokens, sequences, slots, channels, history, dilation, weight dtype,
+# update, slot index, speculative rollback
 _WIDE_GROUPS = {
-    (
-        256,
-        64,
-        256,
-        10240,
-        4,
-        12,
-        3,
-        "bfloat16",
-        "bfloat16",
-        False,
-        True,
-        False,
-        True,
-        True,
-        True,
-        True,
-        False,
-    ),
+    (256, 64, 256, 10240, 12, 3, "bfloat16", True, True, True),
+    (4096, 3, 256, 10240, 6, 1, "bfloat16", False, True, False),
+    (4096, 4, 4, 10240, 9, 3, "bfloat16", False, False, False),
+    (4096, 4, 4, 24576, 3, 1, "float32", False, False, False),
+    (4096, 4, 256, 8192, 3, 1, "bfloat16", False, True, False),
+    (4096, 4, 256, 10240, 3, 1, "bfloat16", False, True, False),
+    (4096, 4, 256, 10240, 9, 3, "bfloat16", False, True, False),
+    (4096, 4, 256, 24576, 3, 1, "float32", False, True, False),
 }
+
+
+def _wide_layout(
+    total,
+    batch,
+    pool,
+    dim,
+    width,
+    length,
+    spacing,
+    dtype,
+    tw,
+    bias,
+    silu,
+    round_products,
+    update,
+    packed,
+    pooled,
+    speculative,
+    initial,
+):
+    if width != 4 or dtype != "bfloat16" or bias or not silu or round_products:
+        return False
+    if initial == update or (speculative and not update) or packed != (not update or speculative):
+        return False
+    return (
+        total,
+        batch,
+        pool,
+        dim,
+        length,
+        spacing,
+        tw,
+        update,
+        pooled,
+        speculative,
+    ) in _WIDE_GROUPS
 
 
 @lru_cache(maxsize=64)
@@ -157,7 +185,7 @@ def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
         accepted is not None,
         flags is not None,
     )
-    lanes = 256 if args in _WIDE_GROUPS else _lanes(total, batch, dim)
+    lanes = 256 if _wide_layout(*args) else _lanes(total, batch, dim)
     launch = _convolve(*args, lanes)
 
     def metadata(t, count, dtype=torch.int32):
