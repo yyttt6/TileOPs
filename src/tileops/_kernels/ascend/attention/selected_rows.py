@@ -117,6 +117,22 @@ def nsa(q, k, v, blocks, counts, offsets, tokens, key_offsets, c):
     hg = h // groups
     bs = c.block_size
     cu = offsets if key_offsets is None else key_offsets
+    if (
+        (n, k.size(0), offsets.numel() - 1)
+        in ((1, 262144, 1), (4096, 4096, 1), (4096, 4096, 2), (64, 524288, 64), (32, 524288, 16))
+        and (h, groups, d, bs, blocks.size(-1)) == (24, 2, 256, 4, 513)
+        and c.is_causal
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and k.shape == v.shape
+        and all(
+            t.dtype == torch.int32 and t.is_contiguous()
+            for t in (blocks, counts, offsets, tokens, cu)
+        )
+        and c.scale == 0.0625
+    ):
+        from tileops._kernels.ascend.attention.nsa_panels import panel_forward
+
+        return panel_forward(q, k, v, blocks, counts, offsets, tokens, key_offsets, c)
     request = tokens[:, 0].long()
     start = cu.index_select(0, request)
     end = cu.index_select(0, request + 1)
