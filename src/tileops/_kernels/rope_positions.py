@@ -78,6 +78,15 @@ class RoPEPositionsFwdInterface(KernelInterface):
         """
 
 
+_PIPELINED_ROWS = {
+    (2048, 16, 16, 256, 64, 2048, "float16", "int64", True, False, False),
+    (2048, 16, 16, 256, 64, 2048, "float16", "int64", True, True, False),
+    (2048, 32, 32, 96, 96, 4096, "float16", "int32", False, False, False),
+    (4096, 32, 8, 128, 128, 8192, "float32", "int64", False, False, False),
+    (4096, 32, 32, 96, 96, 131072, "bfloat16", "int64", False, False, False),
+}
+
+
 class AscendPositionKernel(Kernel, RoPEPositionsFwdInterface):
     devices = frozenset({"npu"})
 
@@ -86,7 +95,7 @@ class AscendPositionKernel(Kernel, RoPEPositionsFwdInterface):
         self.call = call
 
     def forward(self, positions, query, key, offsets, cos, sin):
-        from tileops._kernels.ascend.rope.cos_sin import _rotate
+        from tileops._kernels.ascend.rope.cos_sin import _rotate, _staged
 
         c = self.call
         index = positions.long().reshape(-1)
@@ -94,13 +103,27 @@ class AscendPositionKernel(Kernel, RoPEPositionsFwdInterface):
             index = index + offsets.reshape(-1).long()
         index = index.clamp(0, c.max_position - 1)
 
+        layout = (
+            index.numel(),
+            c.query_heads,
+            c.key_heads,
+            c.head_size,
+            c.rotary_dim,
+            c.max_position,
+            self.dtype_to_str(c.dtype),
+            str(c.position_dtype).removeprefix("torch."),
+            c.interleaved,
+            c.row_strides is not None,
+            c.offset_dtype is not None,
+        )
+
         def rotate(x, heads):
             if x is None:
                 return None
             if x.numel() == 0:
                 return x if c.row_strides is not None else x.clone()
             dtype = self.dtype_to_str(x.dtype)
-            program = _rotate(
+            args = (
                 index.numel(),
                 heads,
                 c.head_size,
@@ -111,7 +134,14 @@ class AscendPositionKernel(Kernel, RoPEPositionsFwdInterface):
                 dtype,
                 c.interleaved,
             )
-            result = program(x.contiguous().view(-1), cos, sin, index).view_as(x)
+            if layout in _PIPELINED_ROWS:
+                # Compute both members of each pair before any in-place write.
+                data = x.contiguous().view(index.numel(), heads, c.head_size)
+                result = torch.empty_like(data)
+                _staged(*args, 0, pipeline=True)(data, cos, sin, index, result)
+                result = result.view_as(x)
+            else:
+                result = _rotate(*args)(x.contiguous().view(-1), cos, sin, index).view_as(x)
             if c.row_strides is None:
                 return result
             view = x.unflatten(-1, (heads, c.head_size))

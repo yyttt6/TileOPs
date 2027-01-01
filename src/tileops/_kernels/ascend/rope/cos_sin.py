@@ -73,6 +73,7 @@ def _staged(
     interleaved,
     dense_period,
     max_group=8192,
+    pipeline=False,
 ):
     # A block loads both members of each pair before storing the output; the
     # contiguous in-place specialization can therefore use the input as its destination.
@@ -83,6 +84,9 @@ def _staged(
     tasks = tokens * groups
     blocks = min(64, tasks)
     row_count = 1 if dense_period else tokens
+
+    def scan(total):
+        return T.Pipelined(total, num_stages=2) if pipeline else T.serial(total)
 
     @T.prim_func
     def main(
@@ -97,7 +101,9 @@ def _staged(
             ctable = T.alloc_shared((half,), cos_type)
             stable = T.alloc_shared((half,), sin_type)
             result = T.alloc_shared((group, dim), dtype)
-            for step in T.serial(T.ceildiv(tasks, blocks)):
+            if pipeline:
+                T.annotate_buffer_versions({data: 2, result: 2, ctable: 2, stable: 2})
+            for step in scan(T.ceildiv(tasks, blocks)):
                 task = step * blocks + bx
                 if task < tasks:
                     token = task // groups
@@ -109,7 +115,7 @@ def _staged(
                     T.copy(x[token, first : first + group, :], data)
                     T.copy(cos[row, :], ctable)
                     T.copy(sin[row, :], stable)
-                    with T.SimtVF(threads=256):
+                    with T.SimtVF(threads=512 if pipeline else 256):
                         for h, col in T.Parallel(group, dim):
                             if col < half * 2:
                                 k = col // 2 if interleaved else col % half
