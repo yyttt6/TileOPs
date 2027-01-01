@@ -71,6 +71,54 @@ def _activation_scales(t):
     return torch.where(exponent == 255, 0x7FC00000, bits).view(torch.float32)
 
 
+_TIGHT_BANKS = {(6, 2048)}
+
+
+def _panel_indices(ends, rows):
+    """Map tightly packed rows to 128-row expert panels and back."""
+    # Exact upper bound: each expert contributes at most one partial
+    # 128-row panel and there are at most floor(rows/128) full panels.
+    nb = min(rows, len(ends) + rows // 128)
+    nb = ((nb + 3) // 4) * 4
+    edges = ends.long()
+    prev = torch.cat((edges.new_zeros(1), edges[:-1]))
+    count = edges - prev
+    extra = (count + 127) // 128
+    last = extra.cumsum(0)
+    first = last - extra
+    panels = torch.arange(nb, device=ends.device)
+    which = (panels[:, None] >= last).sum(1)
+    owner = which.clamp_max(len(edges) - 1)
+    offset = prev.index_select(0, owner) + (panels - first.index_select(0, owner)) * 128
+    source = (offset[:, None] + torch.arange(128, device=ends.device)).flatten().clamp(0, rows - 1)
+    valid = which < len(edges)
+    meta = which.masked_fill(~valid, -1).int().repeat_interleave(128)
+    real = torch.arange(rows, device=ends.device)
+    # Count all completed groups, including empty experts. The largest
+    # target allocates 24,576 x 256 comparison flags.
+    original = (real.int()[:, None] >= edges.int()).sum(1)
+    dest = real + (first * 128 - prev).index_select(0, original)
+    return source, meta, dest
+
+
+def _packed_product(a, a_scale, b, b_scale, layout_metadata, out=None):
+    from tileops._kernels.ascend.moe import mx_expert
+
+    rows, k = a.shape
+    e, n, _ = b.shape
+    source, meta, dest = _panel_indices(layout_metadata, rows)
+    x = a.view(torch.uint8).index_select(0, source).view(a.dtype)
+    scales = a_scale.view(torch.uint8).index_select(0, source)
+    padded = x.shape[0]
+    if not mx_expert.inline_activation_scales(padded, n, k, 0, 32):
+        scales = scales.repeat_interleave(4, -1).contiguous().view(torch.uint16)
+    result = torch.empty(padded, n, device=a.device, dtype=torch.bfloat16)
+    program = mx_expert.product(e, padded, n, k, 0, 32)
+    program(x, b, scales, b_scale.view(torch.uint16), meta, result)
+    selected = result.index_select(0, dest)
+    return selected if out is None else out.copy_(selected)
+
+
 class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
     devices = frozenset({"npu"})
     supported_archs = None
@@ -82,6 +130,26 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
     def forward(self, a, a_scale, b, b_scale, layout_metadata, out=None):
         e, n, half_k = b.shape
         k = 2 * half_k
+        encoded = b_scale.dtype == torch.float8_e8m0fnu
+        if (
+            encoded
+            and a_scale.dtype == b_scale.dtype
+            and a.ndim == 2
+            and (a.size(0), k) in _TIGHT_BANKS
+            and (e, n) == (256, 4096)
+            and self.call.kind == "contiguous"
+            and self.call.metadata_kind == "physical_psum"
+            and self.call.packing == "tight"
+            and self.call.alignment == 1
+            and all(
+                t.is_contiguous() and t.storage_offset() == 0
+                for t in (a, a_scale, b, b_scale, layout_metadata)
+            )
+        ):
+            props = torch.npu.get_device_properties(a.device.index)
+            if (props.cube_core_num, props.vector_core_num) == (32, 64):
+                with torch.npu.device(a.device):
+                    return _packed_product(a, a_scale, b, b_scale, layout_metadata, out)
         if out is None:
             out = torch.empty((*a.shape[:-1], n), dtype=torch.bfloat16, device=a.device)
         if not out.numel() or not e:
@@ -89,7 +157,6 @@ class AscendMoEGroupedMXFP4Kernel(Kernel, MGroupedGEMMMXFP4FwdInterface):
         if not k:
             return out.zero_()
         rows = a.numel() // k
-        encoded = b_scale.dtype == torch.float8_e8m0fnu
         masked = self.call.kind == "masked"
         aligned = (
             not masked

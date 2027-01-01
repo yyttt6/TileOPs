@@ -328,3 +328,16 @@ def test_packed_selected_blocks_mixed_requests(causal):
     got = selected_blocks(w)(*args)
     ref = NSASelectedCall.ref_program(w, *args)
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("sizes", [[0, 1, 0, 4, 1, 0], [0, 129, 0, 383, 128], [0, 256, 0, 0]])
+def test_mxfp4_expert_panels_do_not_mix_groups(sizes):
+    from tileops._kernels.ascend.moe.grouped_mxfp4 import _panel_indices
+
+    counts = torch.tensor(sizes)
+    source, expert, dest = _panel_indices(counts.cumsum(0), sum(sizes))
+    expected = torch.arange(len(sizes)).repeat_interleave(counts)
+    assert len(expert) % 512 == 0
+    assert torch.equal(source[dest], torch.arange(len(expected)))
+    assert torch.equal(expert[dest], expected)
+    assert torch.all(expert.view(-1, 128) == expert.view(-1, 128)[:, :1])
