@@ -789,11 +789,14 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
     # Each extra in-flight tile also needs its own row statistics.
     prob_slots = 3 if packed_d128 else 2
     pv_lag = prob_slots + 1
-    # When every core keeps the same Q head across rows, its leading K
-    # tiles are identical until the request changes. Leave the three
+    # When every core keeps the same Q head across rows, its leading
+    # K and V tiles are identical until the request changes. Leave the three
     # streaming slots independent of the pinned prefix.
-    pinned_keys = 4 if partial and num_heads == num_cores else 0
-    share_kv = partial and num_heads == num_cores and group == 4
+    same_head = partial and num_heads == num_cores
+    share_kv = same_head and group == 4
+    # The two DMA rings, Q and P leave five 32 KiB tiles for reuse on D128.
+    pinned_keys = 2 if share_kv else (4 if same_head else 0)
+    pinned_values = 3 if share_kv else 0
     # On 950DT, group four D128 heads for causal prefill, e.g. 4 x 512 or
     # Q=[512, 512] with KV=[1024, 2048]. Rotate 32-row slices across Q tiles
     # so the cores share the cost of the triangular diagonal.
@@ -1248,6 +1251,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         TASKS,
         PREFIX,
         delta,
+        requests,
     ):
         T.assume(q_len > 0)
         T.assume(kv_len > 0)
@@ -1263,7 +1267,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         else:
             q_l1 = T.alloc_l1((2, BR, D), out_dtype)
         k_l1 = T.alloc_l1((3 + pinned_keys, BC, D), out_dtype)
-        v_l1 = T.alloc_l1((3, D0, BC), out_dtype)
+        v_l1 = T.alloc_l1((3 + pinned_values, D0, BC), out_dtype)
         p_l1 = T.alloc_l1((prob_slots, BR, BC), out_dtype)
         # Shared L0 rings have fixed 32 KiB slots for BOTH GEMMs.
         a_l0 = T.alloc_l0a((2, BR, BC), out_dtype)
@@ -1286,10 +1290,18 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         sink_ub = T.alloc_shared((8 * sink_heads_per_core if cache_sinks else 8,), "float32")
 
         max_k_tiles = T.ceildiv(kv_len, BC) + (T.max(0, delta) if paired else 0)
-        tasks = T.ceildiv(TASKS - cid, num_cores)
         total = T.alloc_var("int32", init=0)
-        for task in T.serial(tasks):
-            total += visible_tiles(task * num_cores + cid, M_TILES, PREFIX, delta, kv_len)
+        if share_kv:
+            # Every core visits every query tile once per request. Only the last
+            # row can overrun the rounded KV length by one tile. A paired request
+            # adds delta columns to each row of its second attention matrix.
+            extra = M_TILES + PREFIX - 1 - T.ceildiv(kv_len, BC)
+            per_request = M_TILES * PREFIX + M_TILES * (M_TILES - 1) // 2 - extra
+            total = requests * per_request + M_TILES * delta
+        else:
+            tasks = T.ceildiv(TASKS - cid, num_cores)
+            for task in T.serial(tasks):
+                total += visible_tiles(task * num_cores + cid, M_TILES, PREFIX, delta, kv_len)
         T.assume(total >= 0)
         T.assume(total <= T.ceildiv(TASKS, num_cores) * max_k_tiles)
 
@@ -1317,6 +1329,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                 qk_width = BC
                 fix_width = BC
                 pv_width = BC
+            if pinned_values:
+                v_slot = T.alloc_var("int32", init=0)
+                v_next = T.alloc_var("int32", init=0)
+                v_read = T.alloc_var("int32", init=0)
             tk = T.alloc_var("int32", init=0)
             kk = T.alloc_var("int32", init=0)
             tq = T.alloc_var("int32", init=0)
@@ -1367,6 +1383,10 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                 # QK consumes the preceding DMA. Capture its slot and row boundary
                 # before advancing the producer, even when the DMA loop drains.
                 read_slot = load_slot
+                if pinned_values:
+                    # PV consumes V two iterations after its prefetch.
+                    v_read = v_next
+                    v_next = v_slot
                 next_col = kk
                 if step < total:
                     tile = tk * num_cores + cid
@@ -1529,14 +1549,25 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             * BC
                         )
                         extent = key_extent(kv_len, request, delta, kv)
-                        T.copy(
-                            V[batch, start : start + extent, head // group, :],
-                            v_l1[g % 3, :, :],
-                            transpose=True,
-                        )
+                        count = visible_tiles(tile, M_TILES, PREFIX, delta, kv_len)
+                        if pinned_values:
+                            v_slot = T.if_then_else(
+                                M_TILES >= 3 and kv < pinned_values, 3 + kv, g % 3
+                            )
+                        if (
+                            not pinned_values
+                            or v_slot < 3
+                            or query_row(tile, M_TILES) == 0
+                            or kv + 1 == count
+                        ):
+                            T.copy(
+                                V[batch, start : start + extent, head // group, :],
+                                v_l1[v_slot if pinned_values else g % 3, :, :],
+                                transpose=True,
+                            )
                         T.ascend_set_flag("MTE2_MTE1", g % 3)
                         kv += 1
-                        if kv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len):
+                        if kv == count:
                             kv = 0
                             tv += 1
 
@@ -1569,7 +1600,12 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     T.assume(q_rows <= pv_width <= BC)
                     T.assume(pv_width % 16 == 0)
                     T.copy(p_l1[p_slot, :, :pv_width], a_l0[ls, :, :pv_width])
-                    T.copy(v_l1[g % 3, :, :pv_width], b_l0[ls, :D0, :pv_width])
+                    if pinned_values:
+                        T.assume(0 <= v_read < 3 + pinned_values)
+                    T.copy(
+                        v_l1[v_read if pinned_values else g % 3, :, :pv_width],
+                        b_l0[ls, :D0, :pv_width],
+                    )
                     T.ascend_set_flag("MTE1_M", ls)
                     T.ascend_wait_flag("MTE1_M", ls)
                     T.gemm(
@@ -1974,6 +2010,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             jobs,
                             T.ceildiv(sk - length, BC) + 1,
                             delta,
+                            count,
                         )
 
         return ragged
@@ -2005,6 +2042,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                 TASKS,
                 PREFIX,
                 0,
+                1,
             )
 
     return main
