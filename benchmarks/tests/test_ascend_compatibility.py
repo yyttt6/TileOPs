@@ -218,3 +218,47 @@ def test_fla_toolkit_scope(monkeypatch, tmp_path, fail):
     assert dict(os.environ) == before
     monkeypatch.setenv("ASCEND_HOME_PATH", str(runtime))
     assert fla_toolkit(original) is original
+
+
+def test_dense_dsa_ignores_repeated_selections_across_groups():
+    from workloads.attention.selected_rows import DSADecodeWorkload
+
+    w = DSADecodeWorkload(
+        batch=2,
+        heads=4,
+        seq_len=3,
+        seq_len_kv=7,
+        dim=4,
+        dim_tail=2,
+        topk=5,
+        stride_kv=2,
+        heads_kv=2,
+        q_start_index_s=6,
+    )
+    rng = torch.Generator().manual_seed(37)
+    q = torch.randn(2, 3, 4, 6, generator=rng)
+    kv = torch.randn(2, 7, 2, 6, generator=rng)
+    picks = torch.tensor([[2, 2, 4, -1, 0], [0, 1, 1, 6, 7]], dtype=torch.int32).expand(
+        2, 3, -1, -1
+    )
+    sink = torch.randn(4, generator=rng)
+    args = (q, kv, picks, sink)
+    torch.testing.assert_close(w.torch_program(*args), w.ref_program(*args), rtol=2e-5, atol=1e-6)
+
+
+def test_paged_dsa_keeps_repeated_slots_and_uses_logical_page_order():
+    from types import SimpleNamespace
+
+    from workloads.attention.selected_rows import DSAPagedCall
+
+    obj = SimpleNamespace(call=SimpleNamespace(params={"head_dim_v": 4}))
+    cache = torch.arange(3 * 4 * 6).view(3, 4, 6).bfloat16()
+    ids = torch.tensor([[[1, 2, 1, 4, -1]], [[4, 1, 5, 2, 5]]])
+    table = torch.tensor([[2, 0], [1, 2]])
+    lengths = torch.tensor([5, 6])
+    args = (obj, cache, table, lengths, ids)
+    ref = DSAPagedCall._rows(*args)
+    actual = DSAPagedCall._rows(*args, flat=True)
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    assert torch.equal(actual[0][0, 0, 0], actual[0][0, 0, 2])
+    assert torch.equal(actual[0][1, 0, 0], cache[2, 0, :4].float())

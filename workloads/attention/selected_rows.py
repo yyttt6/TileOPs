@@ -144,7 +144,9 @@ class DSADecodeWorkload(WorkloadBase):
                     live &= (ids + 1) * self.stride_kv - 1 <= end[:, None, None]
                 selected = ids.masked_fill(~live, 0)
                 group = torch.arange(g, device=q.device).view(1, g, 1)
-                rows = kv[row, selected, group].float()
+                physical = selected * g + group
+                bank = kv[row].flatten(0, 1)
+                rows = bank.index_select(0, physical.flatten()).unflatten(0, physical.shape).float()
                 queries = q[row, start : start + count].view(count, g, h // g, d).float()
                 scores = (queries @ rows.transpose(-1, -2)) * scale
                 scores = scores.masked_fill(~live.unsqueeze(2), -torch.inf)
@@ -235,7 +237,7 @@ class DSAPagedCall(CallWorkload):
             rows[..., _SCALES:] = rope.to(torch.bfloat16).view(torch.uint8)
         return q, kv_cache, *rest
 
-    def _rows(self, kv_cache, block_table, cache_seqlens, indices):
+    def _rows(self, kv_cache, block_table, cache_seqlens, indices, *, flat=False):
         """The value and the key columns past it of each slot's cache row, in float32, and
         whether the slot is live. An FP8 row is dequantized."""
         page_size = kv_cache.shape[1]
@@ -243,7 +245,12 @@ class DSAPagedCall(CallWorkload):
         valid = (pos >= 0) & (pos < cache_seqlens.long()[:, None, None])
         slot = pos.masked_fill(~valid, 0)
         page = torch.gather(block_table.long(), 1, (slot // page_size).flatten(1)).view_as(slot)
-        rows = kv_cache.flatten(0, 1)[page * page_size + slot % page_size]
+        physical = page * page_size + slot % page_size
+        bank = kv_cache.flatten(0, 1)
+        if flat:
+            rows = bank.index_select(0, physical.flatten()).unflatten(0, physical.shape)
+        else:
+            rows = bank[physical]
         if kv_cache.dtype == torch.uint8:
             return (*_fp8_latent_rows(rows), valid)
         width = self.call.params["head_dim_v"]
@@ -275,7 +282,7 @@ class DSAPagedCall(CallWorkload):
         return out.to(q.dtype), lse.transpose(1, 2)
 
     def torch_program(self, q, kv_cache, block_table, cache_seqlens, indices, attn_sink=None):
-        values, extra, live = self._rows(kv_cache, block_table, cache_seqlens, indices)
+        values, extra, live = self._rows(kv_cache, block_table, cache_seqlens, indices, flat=True)
         key = torch.cat((values, extra), -1)
         scores = (q.float() @ key.transpose(-1, -2)) * self._scale(q)
         scores = scores.masked_fill(~live.unsqueeze(2), -torch.inf)
