@@ -126,13 +126,23 @@ def _update(rows, width, cols):
     return tilelang.compile(main, target="ascend", out_idx=[6])
 
 
+_DELTA_TILES = {
+    (1, 2560, 16480): (256, 128),
+    (1, 2048, 8240): (256, 128),
+    (1, 3072, 12352): (256, 128),
+}
+
+
 def fused_gated_delta_net_decode(
     call, x, in_weight, conv_weight, conv_state, state, a_log, dt_bias, norm_weight
 ):
     b, heads, d, _ = state.shape
     channels = conv_weight.shape[0]
     keys = (channels - heads * d) // (2 * d)
-    raw, z, beta, gate = _linear(x, in_weight).split((channels, heads * d, heads, heads), dim=-1)
+    geometry = _DELTA_TILES.get((b, x.shape[1], in_weight.shape[0]))
+    raw, z, beta, gate = _linear(x, in_weight, geometry).split(
+        (channels, heads * d, heads, heads), dim=-1
+    )
     history = torch.cat((conv_state, raw.unsqueeze(-1)), dim=-1)
     mixed = F.silu((history.float() * conv_weight.float()).sum(-1)).bfloat16()
     conv_state.copy_(history[:, :, 1:])
