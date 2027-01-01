@@ -117,7 +117,7 @@ def _schedule(m):
     return (16 if m <= 16 else 64), (128 if m == 40 else 256)
 
 
-_REDUCE_ROWS = {40: 1, 64: 1}
+_REDUCE_ROWS = {40: 4, 64: 4}
 
 
 def project(a, b, scale):
