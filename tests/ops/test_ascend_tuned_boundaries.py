@@ -89,3 +89,45 @@ def test_state_dma_suppresses_negative_slots_and_keeps_unselected_rows(device, h
     changed[slots[slots >= 0]] = 1.0
     final = original + changed.to(device).view(67, 1, 1, 1)
     assert torch.equal(pool, final.expand_as(pool))
+
+
+def test_single_row_nucleus_keeps_tied_probabilities(device):
+    from tileops.sampling import TopKTopPMaskFwdOp
+
+    op = TopKTopPMaskFwdOp()
+    x = torch.zeros((1, 128256), device=device, dtype=torch.bfloat16)
+    # Two well-separated probability levels with a tie across each boundary.
+    x[:, :2048] = 8.0
+    p = torch.tensor([0.50], device=device)
+    for prob, kept in [(0.5, 2048), (1.0, 128256), (0.0, 0), (0.999, 128256)]:
+        p.fill_(prob)
+        got = op(x, top_p=p)
+        assert torch.equal(got[:, :kept], x[:, :kept])
+        assert torch.isneginf(got[:, kept:]).all()
+
+
+def test_nsa_decode_reuses_live_block_ids_and_counts(device):
+    from tileops.attention import NSAVarlenFwdOp
+
+    length = 262144
+    op = NSAVarlenFwdOp(block_size=4, is_causal=True)
+    q = torch.zeros((1, 24, 256), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((length, 2, 256), dtype=q.dtype, device=device)
+    v = torch.zeros_like(k)
+    v[:4] = 1
+    v[-4:] = 4
+    ids = torch.full((1, 2, 513), -1, dtype=torch.int32, device=device)
+    count = torch.tensor([[2, 0]], device=device, dtype=torch.int32)
+    qptr = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    tokens = torch.tensor([[0, 0]], device=device, dtype=torch.int32)
+    kptr = torch.tensor([0, length], device=device, dtype=torch.int32)
+    ids[:, :, :3] = torch.tensor([0, length // 4, 0], device=device, dtype=torch.int32)
+    out = op(q, k, v, ids, count, qptr, tokens, cu_seqlens_k=kptr)
+    assert torch.equal(out[:, :12], torch.ones_like(out[:, :12]))
+    assert torch.equal(out[:, 12:], torch.zeros_like(out[:, 12:]))
+    ids[:, :, 1] = length // 4 - 1
+    ids[:, 1, 0] = length // 4 - 1
+    count.copy_(torch.tensor([[3, 1]], device=device, dtype=torch.int32))
+    out = op(q, k, v, ids, count, qptr, tokens, cu_seqlens_k=kptr)
+    assert torch.equal(out[:, :12], torch.full_like(out[:, :12], 2))
+    assert torch.equal(out[:, 12:], torch.full_like(out[:, 12:], 4))
