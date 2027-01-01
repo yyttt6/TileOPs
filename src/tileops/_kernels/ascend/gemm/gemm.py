@@ -102,6 +102,8 @@ def _geometry(
 
 
 _BF16_PIPELINES = {
+    (1, 4608, 3584, False, True, True, None): ("bias", (16, 256, 4)),
+    (64, 4608, 3584, False, True, True, None): ("bias", (64, 256, 4)),
     (1, 8192, 128, False, True, False, None): ("direct", (16, 256, 128, 4)),
     (1, 5120, 17408, False, True, False, None): ("direct", (16, 160, 256, 4)),
 }

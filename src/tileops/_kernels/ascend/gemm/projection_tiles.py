@@ -10,6 +10,8 @@ def project(c, a, b, bias, family, tiles):
     """Run only a schedule registered for the exact shape, layout and epilogue."""
     if family == "direct":
         return _pipeline(c.m, c.n, c.k, c.trans_a, c.trans_b, *tiles, "bfloat16")(a, b)
+    if family == "bias":
+        return _qkv_bias(c.m, *tiles)(a, b, bias)
     raise ValueError(f"Unknown projection schedule {family}")
 
 
@@ -75,4 +77,77 @@ def _pipeline(m, n, k, ta, tb, bm, bn, bk, stages, out_dtype):
 
     return tilelang.compile(
         main, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _qkv_bias(m, bm, bk, stages):
+    n, k, bn = 4608, 3584, 144
+    vm = bm // 2
+    nr = max(1, m // bm)
+    dt = "bfloat16"
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, k), dt),
+        B: T.Tensor((n, k), dt),
+        Bias: T.Tensor((n,), dt),
+        D: T.Tensor((m, n), dt),
+    ):
+        with T.MixedKernel(32, sids=2) as (core, sid):
+            lhs = T.alloc_l1((bm, bk), dt)
+            rhs = T.alloc_l1((bn, bk), dt)
+            acc = T.alloc_l0c((bm, bn), "float32")
+            values = T.alloc_shared((vm, bn), "float32")
+            offset = T.alloc_shared((bn,), dt)
+            output = T.alloc_shared((vm, bn), dt)
+            T.annotate_buffer_versions(
+                {lhs: stages, rhs: stages, acc: 1, values: 1, offset: 1, output: 1}
+            )
+            col = core * bn
+            T.copy(Bias[col : col + bn], offset)
+            for row_tile in T.serial(nr):
+                row = row_tile * bm
+                for z in T.Pipelined(k // bk, num_stages=stages):
+                    start = z * bk
+                    if m == 1:
+                        T.copy(A[:, start : start + bk], lhs[:1, :])
+                    else:
+                        T.copy(A[row : row + bm, start : start + bk], lhs)
+                    T.copy(B[col : col + bn, start : start + bk], rhs)
+                    T.gemm(lhs, rhs, acc, transpose_B=True, clear_accum=z == 0)
+                T.dual_copy(acc, values)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    edge = T.simd.update_mask(16, 32)
+                    for j in T.unroll(3, explicit=True):
+                        off = T.min(j * 64, 80)
+                        bias = T.simd.vcvt(
+                            T.simd.vld(offset[off], "UNPK_B16"), "float32", mask, part=0
+                        )
+                        for r in T.serial(vm):
+                            val = T.simd.vadd(T.simd.vld(values[r, off]), bias, mask)
+                            if j == 1:
+                                T.simd.vsts(
+                                    output[r, off],
+                                    T.simd.vcvt(val, dt, round="ROUND_R", sat=False, part=0),
+                                    edge,
+                                    dist="PK_B32",
+                                )
+                            else:
+                                T.simd.vsts(
+                                    output[r, off],
+                                    T.simd.vcvt(val, dt, round="ROUND_R", sat=False, part=0),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                if m == 1:
+                    if sid == 0:
+                        T.copy(output[:1, :], D[:1, col : col + bn])
+                else:
+                    base = row + sid * vm
+                    T.copy(output, D[base : base + vm, col : col + bn])
+
+    return tilelang.compile(
+        main, target="ascend", out_idx=[3], pass_configs={"tl.enable_fast_math": False}
     )
