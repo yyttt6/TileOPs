@@ -2,6 +2,7 @@
 
 import torch
 
+from benchmarks.api import Implementation
 from benchmarks.ascend.torch_pair import torch_pair
 
 
@@ -75,4 +76,6 @@ def comparisons(case):
     if len(edges) != b.size(0) or edges[-1] != len(a) or not len(a):
         raise ValueError("Expected a nonempty packed activation bank")
     bounds = _segments(edges)
-    return torch_pair(case, program=_program(bounds), backend="npugraph_ex")
+    pair = torch_pair(case, program=_program(bounds), backend="npugraph_ex")
+    pair["torch-ref"] = Implementation(case.reference)
+    return pair

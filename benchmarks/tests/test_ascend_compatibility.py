@@ -90,3 +90,26 @@ def test_inclusive_product_device_expression(shape, dt):
     ref = torch.cumprod(x.float(), -1)
     actual = _prefix_products(x, -1, torch.float32)
     compare_outputs(actual, ref, reduction_verification(dt, product=True))
+
+
+def test_mxfp4_comparisons_include_per_expert_reference(monkeypatch):
+    from types import SimpleNamespace
+
+    from benchmarks.ascend import mxfp4
+    from benchmarks.ascend.extensions import comparisons
+
+    op = "MoEGroupedGEMMMXFP4FwdOp"
+    layout = SimpleNamespace(kind="contiguous", metadata_kind="physical_psum", alignment=1)
+    call = SimpleNamespace(params={"layout": layout}, signature=SimpleNamespace(name=op))
+    scale = torch.empty((1,), dtype=torch.float8_e8m0fnu)
+    inputs = (torch.empty(1, 128), scale, torch.empty(2, 32, 64), scale, torch.tensor([0, 1]))
+    case = SimpleNamespace(inputs=inputs, _call=call, reference=torch.add)
+
+    def pair(c, *, program, backend):
+        assert c is case and callable(program) and backend == "npugraph_ex"
+        return {"torch": object(), "torch-compile-npugraph-ex": object()}
+
+    monkeypatch.setattr(mxfp4, "torch_pair", pair)
+    entries = comparisons(op, case)
+    assert set(entries) == {"torch", "torch-compile-npugraph-ex", "torch-ref"}
+    assert entries["torch-ref"].run is case.reference
