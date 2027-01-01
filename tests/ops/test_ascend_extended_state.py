@@ -132,3 +132,27 @@ def test_sqrtsoftplus_decode_preserves_small_selected_weights(device):
     assert torch.equal(ids.sort().values, torch.arange(6).view(1, 6))
     scores = torch.nn.functional.softplus(x).sqrt().gather(1, ids)
     torch.testing.assert_close(weights.cpu(), scores * (1.5 / scores.sum()), rtol=1e-4, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_attention_where_preserves_mask_and_payload_bits(device, dtype):
+    from tileops.elementwise import WhereFwdOp
+
+    bits = torch.int16 if dtype.itemsize == 2 else torch.int32
+    raw = torch.tensor([0, 1, 2, 127, 128, 255, 0, 255], dtype=torch.uint8).repeat(512, 64)
+    word = torch.arange(8 * 16 * 512 * 512, dtype=torch.int32).reshape(8, 16, 512, 512)
+    word = (word * 65537 + word // 65536).to(bits)
+    # -0, NaN payloads and a different pattern in successive planes.
+    word[..., :2] = -1
+    scalar = torch.tensor(torch.iinfo(bits).min, dtype=bits)
+    op = WhereFwdOp()
+    src = word.to(device).view(dtype)
+    other = scalar.to(device).view(dtype)
+    mask = raw.to(device)
+    for step in range(2):
+        if step:
+            raw = raw.roll(3, 1)
+            mask.copy_(raw)
+        got = op(mask.view(torch.bool), src, other)
+        assert torch.equal(got.view(bits).cpu(), torch.where(raw.ne(0), word, scalar))
+        assert torch.equal(mask.cpu(), raw)

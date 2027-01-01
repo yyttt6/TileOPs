@@ -214,6 +214,14 @@ class AscendWhereKernel(Kernel, WhereFwdInterface):
             raise ValueError("Output element count differs from compiled signature")
         if not self.n_total:
             return torch.empty(shape, dtype=self.dtype, device=input.device)
+        broadcast_tile = 0
+        if (
+            tuple(condition.shape) == (512, 512)
+            and tuple(input.shape) == (8, 16, 512, 512)
+            and other.ndim == 0
+            and self.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            broadcast_tile = 16384 // self.dtype.itemsize
         self.compiled = build(
             tuple(condition.shape),
             tuple(input.shape),
@@ -221,6 +229,7 @@ class AscendWhereKernel(Kernel, WhereFwdInterface):
             shape,
             str(self.storage).split(".")[-1],
             self.dtype.itemsize,
+            broadcast_tile=broadcast_tile,
         )
         result = self.compiled(
             condition.contiguous().reshape(-1).view(torch.uint8),
