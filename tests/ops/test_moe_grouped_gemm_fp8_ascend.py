@@ -28,6 +28,19 @@ def _cases():
 
 
 def _request(case):
+    if len(case.tensors["a"][0]) == 2:
+        (groups, n, k), dtype = case.tensors["b"]
+        return MGroupedGEMMFP8Call(
+            kind="contiguous",
+            ab_dtype=getattr(torch, dtype),
+            num_groups=groups,
+            n=n,
+            k=k,
+            alignment=case.params["layout"].alignment,
+            per_row=case.params["layout"].metadata_kind == "per_row",
+            a_scale_shape=tuple(case.tensors["a_scale"][0]),
+            b_scale_shape=tuple(case.tensors["b_scale"][0]),
+        )
     (groups, max_m, k), ab_dtype = case.tensors["a"]
     (_, n, _), _ = case.tensors["b"]
     (_, _, scale_k), _ = case.tensors["a_scale"]
@@ -47,7 +60,8 @@ def _request(case):
 @pytest.mark.smoke
 def test_every_manifest_case_is_served():
     cases = _cases()
-    assert len(cases) == 14
+    assert len(cases) == 24
+    assert sum(_request(case).kind == "masked" for case in cases) == 14
     assert issubclass(AscendMoEGroupedGEMMFP8Kernel, MGroupedGEMMFP8FwdInterface)
     for case in cases:
         assert AscendMoEGroupedGEMMFP8Kernel.refusal(_request(case)) is None
@@ -91,5 +105,5 @@ def test_public_ascend_grouped_gemm_fp8(case):
     built = AscendMoEGroupedGEMMFP8Kernel(_request(case))
     out = built(*inputs)
     assert out.dtype is torch.bfloat16
-    assert out.shape == (inputs[0].shape[0], inputs[0].shape[1], inputs[2].shape[1])
+    assert out.shape == (*inputs[0].shape[:-1], inputs[2].shape[1])
     compare_outputs(out, workload.ref_program(*inputs), workload.verification(*inputs))

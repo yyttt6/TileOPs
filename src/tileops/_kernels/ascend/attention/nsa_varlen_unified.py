@@ -509,6 +509,16 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
         key_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._selected:
+            self._require_devices(
+                q=q,
+                k=k,
+                v=v,
+                block_indices=block_indices,
+                block_counts=block_counts,
+                offsets=offsets,
+                token_indices=token_indices,
+                key_offsets=key_offsets,
+            )
             from tileops._kernels.ascend.attention.selected_rows import nsa
 
             return nsa(

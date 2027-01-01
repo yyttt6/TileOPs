@@ -398,6 +398,8 @@ class AscendFusedTopKKernel(Kernel, FusedTopKFwdInterface):
             return "requires positive token, expert and top-k counts"
         if call.top_k > call.num_experts:
             return f"needs top_k <= num_experts, got {call.top_k} > {call.num_experts}"
+        if call.scoring_func not in ("sigmoid", "softmax", "sqrtsoftplus"):
+            return "unsupported routing score"
         if call.given_ids:
             return super().refusal(call)
         if call.num_expert_group < 1 or call.num_experts % call.num_expert_group:
