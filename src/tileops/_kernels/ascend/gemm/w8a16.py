@@ -117,6 +117,9 @@ def _schedule(m):
     return (16 if m <= 16 else 64), (128 if m == 40 else 256)
 
 
+_REDUCE_ROWS = {40: 1, 64: 1}
+
+
 def project(a, b, scale):
     batch, m, k = a.shape
     n = b.shape[1]
@@ -128,4 +131,63 @@ def project(a, b, scale):
     # scale in FP32 and apply it to the corresponding 128-term dot product.
     w = _expand(batch * n, k, chunk)(b.view(batch * n, k))
     partial = _blocks(batch, m, n, k, bm, bn)(a, w.view_as(b))
+    if (batch, n, k) == (8, 1024, 4096) and m in _REDUCE_ROWS:
+        return _block_sum(batch, m, n, k // 128, _REDUCE_ROWS[m])(partial, scale)
     return _reduce(batch, m, n, k // 128)(partial, scale)
+
+
+@lru_cache(maxsize=16)
+def _block_sum(batch, m, n, groups, step):
+    tiles = n // 128
+    chunks = m // step
+    jobs = batch * tiles * chunks
+    assert m % step == n % 128 == jobs % 64 == 0
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((batch, m, groups, n), "float32"),
+        scales: T.Tensor((batch, tiles, groups), "float32"),
+        out: T.Tensor((batch, m, n), "bfloat16"),
+    ):
+        with T.Kernel(64) as core:
+            data = T.alloc_shared((step, groups, 128), "float32")
+            weight = T.alloc_shared((groups,), "float32")
+            y = T.alloc_shared((step, 128), "bfloat16")
+            T.annotate_buffer_versions({data: 2, weight: 2, y: 2})
+            for t in T.Pipelined(jobs // 64, num_stages=2):
+                job = t * 64 + core
+                start = (job % tiles) * 128
+                row = (job // tiles % chunks) * step
+                bi = job // (tiles * chunks)
+                T.copy(x[bi, row : row + step, :, start : start + 128], data)
+                T.copy(scales[bi, job % tiles, :], weight)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    for r in T.serial(step):
+                        left = T.simd.alloc_local(1, "float32")
+                        right = T.simd.alloc_local(1, "float32")
+                        left[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                        right[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                        for g in T.serial(groups):
+                            scale = T.simd.vld(weight[g], dist="BRC_B32")
+                            left[0] = T.simd.vadd(
+                                left[0], T.simd.vmul(T.simd.vld(data[r, g, 0]), scale, mask), mask
+                            )
+                            right[0] = T.simd.vadd(
+                                right[0], T.simd.vmul(T.simd.vld(data[r, g, 64]), scale, mask), mask
+                            )
+                        T.simd.vsts(
+                            y[r, 0],
+                            T.simd.vcvt(left[0], "bfloat16", round="ROUND_R", sat=False, part=0),
+                            mask,
+                            dist="PK_B32",
+                        )
+                        T.simd.vsts(
+                            y[r, 64],
+                            T.simd.vcvt(right[0], "bfloat16", round="ROUND_R", sat=False, part=0),
+                            mask,
+                            dist="PK_B32",
+                        )
+                T.copy(y, out[bi, row : row + step, start : start + 128])
+
+    return tilelang.compile(main, target="ascend", out_idx=[2])
