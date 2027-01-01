@@ -71,7 +71,7 @@ def _activation_scales(t):
     return torch.where(exponent == 255, 0x7FC00000, bits).view(torch.float32)
 
 
-_TIGHT_BANKS = {(24576, 2048), (6, 2048), (6, 4096), (3072, 4096), (3072, 2048)}
+_TIGHT_BANKS = {(24576, 2048), (24576, 4096), (6, 2048), (6, 4096), (3072, 4096), (3072, 2048)}
 
 
 def _panel_indices(ends, rows):
