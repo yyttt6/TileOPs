@@ -229,6 +229,9 @@ def recurrent(
     return tilelang.compile(main, target="ascend", out_idx=[8, 9])
 
 
+_V_MAJOR_SHAPES = ((64, 1, 64),)
+
+
 class AscendKDAKernel(Kernel, KDAFwdInterface):
     devices: ClassVar[frozenset[str]] = frozenset({"npu"})
 
@@ -274,6 +277,14 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             if dt_bias is not None
             else torch.empty((c.value_heads * c.dim_k,), device=q.device, dtype=torch.float32)
         )
+        v_major_tile = (
+            c.state_v_first
+            and c.dtype == torch.bfloat16
+            and c.heads == 64
+            and c.has_initial_state
+            and not c.gate_in_kernel
+            and (c.batch, c.seq_len, c.sequences) in _V_MAJOR_SHAPES
+        )
         # Keep the tiled path within the profiled layout and parameter range.
         if (
             0 < c.seq_len < 2**31
@@ -285,7 +296,7 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             and c.l2norm
             and c.scale == c.dim_k**-0.5
             and c.lower_bound in (None, -5.0)
-            and not c.state_v_first
+            and (not c.state_v_first or v_major_tile)
             and not c.beta_sigmoid
             and not c.allow_neg_eigval
         ):

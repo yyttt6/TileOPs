@@ -13,22 +13,42 @@ def _write(pool, slots, state):
     pool.index_copy_(0, slots.index_select(0, valid), state.index_select(0, valid))
 
 
-def run_pooled(dense, q, k, v, g, beta, pool, cu, cu_cpu, a_log, dt_bias, indices, accepted):
+def run_pooled(
+    dense,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    pool,
+    cu,
+    cu_cpu,
+    a_log,
+    dt_bias,
+    indices,
+    accepted,
+    *,
+    direct_state_io=False,
+):
     """Use the same native recurrence and update only the assigned slots.
 
     Read the full starting batch before writing any draft. Slots are unique
     across sequences, and a starting slot of -1 suppresses all writes.
     """
+    if direct_state_io:
+        from tileops._kernels.ascend.linear_attention.pool_io import read_state, write_state
+    else:
+        read_state, write_state = _read, _write
     slots = indices.long()
     if accepted is None:
-        initial = _read(pool, slots)
+        initial = read_state(pool, slots)
         y, final = dense(q, k, v, g, beta, initial, cu, cu_cpu, a_log, dt_bias)
-        _write(pool, slots, final)
+        write_state(pool, slots, final)
         return y, pool
 
     batch, capacity = slots.shape
     first = slots.gather(1, (accepted.long() - 1)[:, None]).flatten()
-    state = _read(pool, first)
+    state = read_state(pool, first)
     if cu is None:
         starts = torch.arange(batch, device=q.device, dtype=torch.long) * q.size(1)
         lengths = torch.full_like(starts, q.size(1))
@@ -51,5 +71,5 @@ def run_pooled(dense, q, k, v, g, beta, pool, cu, cu_cpu, a_log, dt_bias, indice
         live = active.nonzero().flatten()
         out.index_copy_(0, index.index_select(0, live), y[:, 0].index_select(0, live))
         target = slots[:, step].masked_fill((first < 0) | ~active, -1)
-        _write(pool, target, state)
+        write_state(pool, target, state)
     return out.view_as(v), pool

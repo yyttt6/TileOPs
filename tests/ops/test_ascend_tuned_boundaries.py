@@ -65,3 +65,27 @@ def test_fp16_prime_division_tail(device):
     x[-3:] = torch.tensor([-0.0, -10.0, 5.0], dtype=torch.float16)
     got = DivFwdOp()(x.to(device), other.to(device)).cpu()
     assert torch.equal(got.view(torch.int16), (x / other).view(torch.int16))
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_state_dma_suppresses_negative_slots_and_keeps_unselected_rows(device, heads):
+    from tileops._kernels.ascend.linear_attention.pool_io import read_state, write_state
+
+    # Use the same launch grid as decode, with holes in the middle of a wave.
+    shape = 67, heads, 128, 128
+    original = torch.arange(shape[0] * heads, device=device, dtype=torch.float32).view(
+        67, heads, 1, 1
+    )
+    pool = original.expand(*shape).contiguous()
+    slots = torch.arange(64, dtype=torch.int64).flip(0) + 2
+    slots[::5] = -1
+    selection = slots.to(device)
+    gathered = read_state(pool, selection)
+    expected = original.index_select(0, selection.clamp_min(0))
+    expected.masked_fill_((selection < 0)[:, None, None, None], 0)
+    assert torch.equal(gathered, expected.expand_as(gathered))
+    write_state(pool, selection, gathered + 1.0)
+    changed = torch.zeros(67, dtype=torch.float32)
+    changed[slots[slots >= 0]] = 1.0
+    final = original + changed.to(device).view(67, 1, 1, 1)
+    assert torch.equal(pool, final.expand_as(pool))
