@@ -3,7 +3,10 @@
 from tileops._kernels.ascend.norm import _ada_fp32_simd as simd
 from tileops._kernels.ascend.norm import _ada_resident as resident
 
-_MEASURED_LANES = {(4096, 1536, "bfloat16", 1e-05, False): 128}
+_MEASURED_LANES = {
+    (4096, 1536, "bfloat16", 1e-05, False): 128,
+    (4096, 1536, "bfloat16", 1e-05, True): 128,
+}
 
 
 def select_build(original, m, n, dtype, eps, gated):
