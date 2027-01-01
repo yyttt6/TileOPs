@@ -106,7 +106,15 @@ class AscendCumsumKernel(Kernel, CumsumFwdInterface):
             raise TypeError("Unsupported cumsum dtype")
         self.empty = self.M == 0 or self.N == 0
         if not self.empty:
-            self.kernel = build(self.M, self.N, str(call.out_dtype).split(".")[-1])
+            if (self.M, self.N) == (8, 65536) and call.dtype == call.out_dtype == torch.float32:
+                partial, adjust = _segments(self.M, self.N, 8)
+
+                def segmented(x):
+                    return adjust(*partial(x))
+
+                self.kernel = segmented
+            else:
+                self.kernel = build(self.M, self.N, str(call.out_dtype).split(".")[-1])
 
     def forward(self, x):
         if tuple(x.shape) != self.call.shape or x.dtype != self.dtype:
@@ -127,3 +135,59 @@ class AscendCumsumKernel(Kernel, CumsumFwdInterface):
 
 
 register_kernel_type("CumsumFwdOp", "ascend", AscendCumsumKernel)
+
+
+@functools.lru_cache(maxsize=8)
+def _segments(m, n, chunks):
+    step = n // chunks
+
+    @T.prim_func
+    def local(
+        X: T.Tensor((m, n), "float32"),
+        Y: T.Tensor((m, n), "float32"),
+        sums: T.Tensor((m, chunks), "float32"),
+    ):
+        with T.Kernel(m * chunks) as bx:
+            x = T.alloc_shared((1, step), "float32")
+            state = T.alloc_shared((1, 8), "float32")
+            T.fill(state, 0)
+            row = bx // chunks
+            part = bx % chunks
+            offset = part * step
+            T.copy(X[row : row + 1, offset : offset + step], x)
+            _scan(x, x, state, 1, step, "float32")
+            T.copy(x, Y[row : row + 1, offset : offset + step])
+            T.copy(state[0, :1], sums[row, part : part + 1])
+
+    @T.prim_func
+    def adjust(
+        X: T.Tensor((m, n), "float32"),
+        sums: T.Tensor((m, chunks), "float32"),
+        Y: T.Tensor((m, n), "float32"),
+    ):
+        with T.Kernel(m * chunks) as bx:
+            data = T.alloc_shared((step,), "float32")
+            val = T.alloc_shared((8,), "float32")
+            row = bx // chunks
+            part = bx % chunks
+            offset = part * step
+            T.copy(X[row, offset : offset + step], data)
+            with T.SimtVF(threads=32):
+                for i in T.Parallel(1):
+                    carry = T.alloc_local((1,), "float32")
+                    carry[0] = 0
+                    for j in T.serial(part):
+                        carry[0] += sums[row, j]
+                    val[i] = carry[0]
+            with T.SimdVF():
+                mask = T.simd.pset(32)
+                add = T.simd.vld(val[0], dist="BRC_B32")
+                for j in T.serial(step // 64):
+                    T.simd.vsts(
+                        data[j * 64], T.simd.vadd(T.simd.vld(data[j * 64]), add, mask), mask
+                    )
+            T.copy(data, Y[row, offset : offset + step])
+
+    return tilelang.compile(local, target="ascend", out_idx=[1, 2]), tilelang.compile(
+        adjust, target="ascend", out_idx=[2]
+    )
