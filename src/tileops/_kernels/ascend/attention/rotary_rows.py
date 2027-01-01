@@ -115,14 +115,35 @@ def _threads(dim):
     return min(128, tilelang.next_power_of_2(dim))
 
 
+_NORM_BATCH = {512: 32, 4096: 32}
+
+
 def _apply(x, weight, cos, sin, offsets, normalize, eps):
     t, h, d = x.shape
     if not t or not h:
         return torch.empty_like(x)
     scalar = offsets if isinstance(offsets, int) else None
-    program = _rotate(
-        t, h, d, cos.shape[0], cos.shape[1], normalize, eps, weight is not None, scalar, _threads(d)
-    )
+    if (
+        normalize
+        and weight is None
+        and t in _NORM_BATCH
+        and (h, d) == (64, 512)
+        and cos.shape == (32768, 32)
+    ):
+        program = _projected_rows(t, h, d, cos.shape[0], cos.shape[1], eps, scalar, _NORM_BATCH[t])
+    else:
+        program = _rotate(
+            t,
+            h,
+            d,
+            cos.shape[0],
+            cos.shape[1],
+            normalize,
+            eps,
+            weight is not None,
+            scalar,
+            _threads(d),
+        )
     args = (x.view(t * h, d),)
     if weight is not None:
         args = (*args, weight)
@@ -156,3 +177,73 @@ def index_query(q, weights, cos, sin, offsets, call):
     fake = encode(mixed, scales(mixed))
     codes, scale = _scaled_fp8(fake, d, 1e-4)
     return codes.view(q.shape), weights.float() * scale.view_as(weights)
+
+
+@lru_cache(maxsize=16)
+def _projected_rows(tokens, heads, dim, positions, half, eps, offset, batch):
+    """Normalize in FP32, round once to BF16 and rotate the last 32 pairs."""
+    rows = tokens * heads
+    assert heads % batch == 0 and rows % (64 * batch) == 0
+    bf = "bfloat16"
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((rows, dim), bf),
+        cos: T.Tensor((positions, half), "float32"),
+        sin: T.Tensor((positions, half), "float32"),
+        offsets: T.Tensor((1,), "int32") if offset is None else None,
+        y: T.Tensor((rows, dim), bf),
+    ):
+        with T.Kernel(64) as bx:
+            inp = T.alloc_shared((batch, dim), bf)
+            data = T.alloc_shared((batch, dim), bf)
+            c = T.alloc_shared((half,), "float32")
+            s = T.alloc_shared((half,), "float32")
+            T.annotate_buffer_versions({inp: 2, data: 2, c: 2, s: 2})
+            for step in T.Pipelined(rows // (64 * batch), num_stages=2):
+                row = (step * 64 + bx) * batch
+                start = offsets[0] if offset is None else T.int32(offset)
+                pos = T.max(0, T.min(positions - 1, row // heads + start))
+                T.copy(x[row : row + batch, :], inp)
+                T.copy(cos[pos, :], c)
+                T.copy(sin[pos, :], s)
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    for r in T.serial(batch):
+                        acc = T.simd.alloc_local(1, "float32")
+                        acc[0] = T.simd.vdup(T.float32(0), "float32", mask)
+                        for j in T.unroll(8, explicit=True):
+                            f = T.simd.vcvt(
+                                T.simd.vld(inp[r, j * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            acc[0] = T.simd.vadd(acc[0], T.simd.vmul(f, f, mask), mask)
+                        mean = T.simd.vmuls(
+                            T.simd.vdupv(T.simd.vcadd(acc[0], mask), mask), T.float32(1 / 512), mask
+                        )
+                        inverse = T.simd.vdiv(
+                            T.simd.vdup(T.float32(1), "float32"),
+                            T.simd.vsqrt(T.simd.vadds(mean, T.float32(eps), mask), mask),
+                            mask,
+                        )
+                        for j in T.unroll(8, explicit=True):
+                            value = T.simd.vcvt(
+                                T.simd.vld(inp[r, j * 64], dist="UNPK_B16"), "float32", part=0
+                            )
+                            normalized = T.simd.vmul(value, inverse, mask)
+                            T.simd.vsts(
+                                data[r, j * 64],
+                                T.simd.vcvt(normalized, bf, round="ROUND_R", sat=False, part=0),
+                                mask,
+                                dist="PK_B32",
+                            )
+                with T.SimtVF(threads=256):
+                    for r, j in T.Parallel(batch, half):
+                        first = dim - half * 2 + j * 2
+                        a = T.cast(data[r, first], "float32")
+                        b = T.cast(data[r, first + 1], "float32")
+                        right = a * s[j] + b * c[j]
+                        data[r, first] = a * c[j] - b * s[j]
+                        data[r, first + 1] = right
+                T.copy(data, y[row : row + batch, :], l2_cache_ctrl=0)
+
+    return tilelang.compile(main, target="ascend", out_idx=[-1])
