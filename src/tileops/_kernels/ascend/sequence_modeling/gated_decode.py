@@ -222,7 +222,10 @@ def indexed_attention_decode(call, q, k, v, gate, blocks, position, k_cache, v_c
     index = position.view(b, 1, 1, 1).expand(b, 1, kv, d)
     k_cache.scatter_(1, index, k[:, None])
     v_cache.scatter_(1, index, v[:, None])
-    read = _gather(b, slots, capacity, kv, d, 256)
+    if (b, h, slots, capacity, kv, d) == (1, 24, 513, 4097, 2, 256):
+        read = _block_read(b, slots, capacity, kv, d)
+    else:
+        read = _gather(b, slots, capacity, kv, d, 256)
     keys, values, live = read(blocks, position, k_cache.flatten(2), v_cache.flatten(2))
     qs = q.view(b, kv, h // kv, d).float()
     ks = keys.view(b, slots * 4, kv, d).permute(0, 2, 3, 1)
@@ -232,3 +235,47 @@ def indexed_attention_decode(call, q, k, v, gate, blocks, position, k_cache, v_c
     vals = values.view(b, slots * 4, kv, d).transpose(1, 2)
     attended = (weights @ vals.float()).reshape(b, h, d).bfloat16()
     return attended * gate.float().sigmoid().bfloat16()
+
+
+@lru_cache(maxsize=8)
+def _block_read(b, slots, capacity, heads, dim):
+    width = heads * dim
+
+    @T.prim_func
+    def main(
+        ids: T.Tensor((b, slots), "int32"),
+        pos: T.Tensor((b,), "int64"),
+        key: T.Tensor((b, capacity, width), "bfloat16"),
+        value: T.Tensor((b, capacity, width), "bfloat16"),
+        keys: T.Tensor((b, slots * 4, width), "bfloat16"),
+        values: T.Tensor((b, slots * 4, width), "bfloat16"),
+        mask: T.Tensor((b, slots * 4), "int32"),
+    ):
+        with T.Kernel(64) as core:
+            x = T.alloc_shared((4, width), "bfloat16")
+            y = T.alloc_shared((4, width), "bfloat16")
+            for job in T.serial(core, b * slots, 64):
+                row = job // slots
+                slot = job % slots
+                first = T.cast(ids[row, slot], "int64") * 4
+                count = T.if_then_else(
+                    first < 0,
+                    T.int64(0),
+                    T.max(
+                        T.int64(0),
+                        T.min(T.int64(4), T.min(pos[row] + 1, T.int64(capacity)) - first),
+                    ),
+                )
+                if count < 4:
+                    T.clear(x)
+                    T.clear(y)
+                if count > 0:
+                    T.copy(key[row, first : first + count, :], x[:count, :])
+                    T.copy(value[row, first : first + count, :], y[:count, :])
+                T.copy(x, keys[row, slot * 4 : slot * 4 + 4, :])
+                T.copy(y, values[row, slot * 4 : slot * 4 + 4, :])
+                with T.SimtVF(threads=32):
+                    for i in T.Parallel(4):
+                        mask[row, slot * 4 + i] = T.cast(i < count, "int32")
+
+    return tilelang.compile(main, target="ascend", out_idx=[4, 5, 6])
