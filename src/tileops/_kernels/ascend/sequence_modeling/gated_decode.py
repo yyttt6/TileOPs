@@ -62,7 +62,7 @@ def gated_residual_mix(call, residual, norm_weight, joint_weight, up_weight):
     return kernel(logits.view(b, s, d), norm), joint[:, call.rank :].contiguous()
 
 
-_DIRECT_STREAM_SHAPES = ((1, 4, 2560), (1, 2, 2048))
+_DIRECT_STREAM_SHAPES = ((1, 4, 2560), (1, 2, 2048), (1, 8, 3072))
 
 
 def moe_residual_merge(call, shared, routed, shared_logit, logits, residual):
