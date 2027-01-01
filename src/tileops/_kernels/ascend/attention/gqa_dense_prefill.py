@@ -1477,23 +1477,27 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     T.ascend_wait_flag("FIX_M", 2 + g % 2)
                     if kq == 0:
                         T.ascend_wait_flag("MTE2_MTE1", 6 + tq % 2)
-                    T.ascend_wait_flag("MTE2_MTE1", 3 + g % 3)
                     for sk in T.serial(1):
                         ls = T.floormod(l0_sequence + sk, 2)
                         T.assume(0 <= ls < 2)
                         T.ascend_wait_flag("M_MTE1", ls)
                         if share_kv:
-                            # One wide DMA loads the four adjacent Q heads. Stack them
-                            # vertically in L0A to multiply all four by one K tile.
-                            for slot in T.unroll(2, explicit=True):
-                                if ls == slot:
-                                    for h in T.unroll(group, explicit=True):
-                                        T.copy(
-                                            q_l1[tq % 2, :, h * D : (h + 1) * D],
-                                            a_l0[slot, h * q_rows : (h + 1) * q_rows, :],
-                                            l0_pitch=BR // 16,
-                                        )
+                            # Stack the four Q heads in L0A. During warmup QK uses
+                            # both slots. From g == pv_lag onward QK and PV alternate,
+                            # so Q stays in its slot until the next query tile.
+                            if g <= pv_lag or kq == 0:
+                                for slot in T.unroll(2, explicit=True):
+                                    if ls == slot:
+                                        for h in T.unroll(group, explicit=True):
+                                            T.copy(
+                                                q_l1[tq % 2, :, h * D : (h + 1) * D],
+                                                a_l0[slot, h * q_rows : (h + 1) * q_rows, :],
+                                                l0_pitch=BR // 16,
+                                            )
+                            # Transfer Q while the K load is still in flight.
+                            T.ascend_wait_flag("MTE2_MTE1", 3 + g % 3)
                         else:
+                            T.ascend_wait_flag("MTE2_MTE1", 3 + g % 3)
                             T.copy(q_l1[tq % 2, :, sk * D : (sk + 1) * D], a_l0[ls, :, :D])
                         T.assume(0 <= read_slot < 3 + pinned_keys)
                         T.assume(q_rows <= qk_width <= BC)
