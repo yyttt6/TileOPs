@@ -47,65 +47,66 @@ def _convolve(
         accepted: T.Tensor((batch,), "int32"),
         flags: T.Tensor((batch,), "bool"),
         biases: T.Tensor((dim,), tw),
+        history: T.Tensor((batch, dim, length), dtype),
         output: T.Tensor((total, dim), dtype),
     ):
-        with T.Kernel(blocks) as block, T.SimtVF(threads=lanes):
-            for step in T.serial(T.ceildiv(jobs, blocks)):
-                job = step * blocks + block
-                for lane in T.Parallel(lanes, coalesced_width=T.int32(1)):
-                    b = job // chunks
-                    d = job % chunks * lanes + lane
-                    if b < batch and d < dim:
-                        start = offsets[b] if packed else b
-                        end = offsets[b + 1] if packed else b + 1
-                        slot = slots[b] if pooled else b
-                        offset = accepted[b] - 1 if speculative else 0
-                        if start >= 0 and end <= total and end > start:
-                            if (
-                                slot >= 0
-                                and slot < pool
-                                and offset >= 0
-                                and offset + span <= length
-                            ):
-                                # Hold the previous window privately. A speculative step
-                                # starts at accepted-1, which can overlap its destination.
-                                old = T.alloc_local((span,), dtype)
-                                for j in T.unroll(span):
-                                    old[j] = 0
-                                    if update or (initial and flags[b]):
-                                        old[j] = state[slot, d, offset + j]
-                                for t in T.serial(end - start):
-                                    acc = T.alloc_local((1,), "float32")
-                                    acc[0] = 0
-                                    for j in T.unroll(width):
-                                        pos = t + j * spacing
-                                        value = T.alloc_local((1,), "float32")
-                                        if pos < span:
-                                            value[0] = T.cast(old[pos], "float32")
+        with T.Kernel(blocks) as block:
+            for job in T.serial(block, jobs, blocks):
+                b = job // chunks
+                with T.SimtVF(threads=lanes):
+                    for lane in T.Parallel(lanes):
+                        d = job % chunks * lanes + lane
+                        if d < dim:
+                            start = offsets[b] if packed else b
+                            end = offsets[b + 1] if packed else b + 1
+                            slot = slots[b] if pooled else b
+                            offset = accepted[b] - 1 if speculative else 0
+                            if start >= 0 and end <= total and end > start:
+                                if (
+                                    slot >= 0
+                                    and slot < pool
+                                    and offset >= 0
+                                    and offset + span <= length
+                                ):
+                                    for t in T.serial(end - start):
+                                        acc = T.alloc_local((1,), "float32")
+                                        acc[0] = 0
+                                        for j in T.unroll(width):
+                                            pos = t + j * spacing
+                                            value = T.alloc_local((1,), "float32")
+                                            value[0] = 0
+                                            if pos >= span:
+                                                value[0] = T.cast(
+                                                    x[start + pos - span, d], "float32"
+                                                )
+                                            elif update or (initial and flags[b]):
+                                                value[0] = T.cast(
+                                                    history[b, d, offset + pos], "float32"
+                                                )
+                                            product = value[0] * T.cast(weight[d, j], "float32")
+                                            if round_products:
+                                                acc[0] += T.cast(T.cast(product, tw), "float32")
+                                            else:
+                                                acc[0] += product
+                                        if bias:
+                                            acc[0] += T.cast(biases[d], "float32")
+                                        if silu:
+                                            acc[0] = acc[0] / (1 + T.exp(-acc[0]))
+                                        output[start + t, d] = T.cast(acc[0], dtype)
+                                    keep = span + end - start - 1 if speculative else span
+                                    for j in T.serial(T.min(keep, length)):
+                                        pos = span + end - start - keep + j
+                                        if pos >= span:
+                                            state[slot, d, j] = x[start + pos - span, d]
+                                        elif update or (initial and flags[b]):
+                                            state[slot, d, j] = history[b, d, offset + pos]
                                         else:
-                                            value[0] = T.cast(x[start + pos - span, d], "float32")
-                                        product = value[0] * T.cast(weight[d, j], "float32")
-                                        if round_products:
-                                            acc[0] += T.cast(T.cast(product, tw), "float32")
-                                        else:
-                                            acc[0] += product
-                                    if bias:
-                                        acc[0] += T.cast(biases[d], "float32")
-                                    if silu:
-                                        acc[0] = acc[0] / (1 + T.exp(-acc[0]))
-                                    output[start + t, d] = T.cast(acc[0], dtype)
-                                keep = span + end - start - 1 if speculative else span
-                                for j in T.serial(T.min(keep, length)):
-                                    pos = span + end - start - keep + j
-                                    if pos < span:
-                                        state[slot, d, j] = old[pos]
-                                    else:
-                                        state[slot, d, j] = x[start + pos - span, d]
-                            else:
-                                for t in T.serial(end - start):
-                                    output[start + t, d] = 0
+                                            state[slot, d, j] = 0
+                                else:
+                                    for t in T.serial(end - start):
+                                        output[start + t, d] = 0
 
-    return tilelang.compile(main, target="ascend", out_idx=[8])
+    return tilelang.compile(main, target="ascend", out_idx=[9])
 
 
 def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
@@ -138,6 +139,12 @@ def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
     def metadata(t, count, dtype=torch.int32):
         return torch.empty(count, device=x.device, dtype=dtype) if t is None else t.contiguous()
 
+    # Only copy the selected input slots. Reading an immutable batch-major
+    # window separates rollback reads from writes to overlapping pool columns.
+    if slots is not None:
+        history = packed_state.index_select(0, slots.long().clamp(0, packed_state.size(0) - 1))
+    else:
+        history = packed_state.clone()
     y = launch(
         x,
         weight,
@@ -147,6 +154,7 @@ def run(call, x, weight, state, bias, offsets, slots, accepted, flags, update):
         metadata(accepted, batch),
         metadata(flags, batch, torch.bool),
         metadata(bias, dim, weight.dtype),
+        history,
     )
     if packed_state is not state:
         state.copy_(packed_state)
