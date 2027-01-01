@@ -229,7 +229,7 @@ def recurrent(
     return tilelang.compile(main, target="ascend", out_idx=[8, 9])
 
 
-_V_MAJOR_SHAPES = ((64, 1, 64),)
+_V_MAJOR_SHAPES = ((1, 4096, 3), (64, 1, 64))
 
 
 class AscendKDAKernel(Kernel, KDAFwdInterface):
