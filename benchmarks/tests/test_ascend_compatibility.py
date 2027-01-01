@@ -181,3 +181,40 @@ def test_mla_cached_route_observes_live_token_count(monkeypatch, dc, pe, pages):
             torch.empty(n, device="meta", dtype=torch.long),
         )
     assert seen == [1, 32, 8, 8, 1]
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_fla_toolkit_scope(monkeypatch, tmp_path, fail):
+    import os
+    import platform
+
+    from benchmarks.api import Implementation
+    from benchmarks.ascend.fla_toolkit import fla_toolkit
+
+    sdk = tmp_path / "compiler-only"
+    runtime = tmp_path / "full"
+    info = runtime / (platform.machine() + "-linux") / "ascend_toolkit_install.info"
+    info.parent.mkdir(parents=True)
+    info.write_text("CANN")
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(sdk))
+    monkeypatch.delenv("ASCEND_TOOLKIT_HOME", raising=False)
+    monkeypatch.setenv("ASCEND_RUNTIME_ROOT", str(runtime))
+    before = dict(os.environ)
+
+    def probe():
+        assert os.environ["ASCEND_HOME_PATH"] == str(runtime)
+        if fail:
+            raise ValueError("compile failed")
+        return 5
+
+    original = Implementation(probe, args=(), reset=lambda: None)
+    impl = fla_toolkit(original)
+    assert impl.reset is original.reset and impl.args == ()
+    if fail:
+        with pytest.raises(ValueError, match="compile failed"):
+            impl.run()
+    else:
+        assert impl.run() == 5
+    assert dict(os.environ) == before
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(runtime))
+    assert fla_toolkit(original) is original

@@ -5,6 +5,7 @@ Every private state is restored by the runner outside the timed invocation.
 """
 
 from benchmarks.api import Implementation
+from benchmarks.ascend.fla_toolkit import fla_toolkit
 from benchmarks.ascend.torch_pair import torch_pair
 from benchmarks.ascend.weight_only import w4a16_baselines
 from benchmarks.baselines import private_inputs
@@ -119,7 +120,7 @@ def comparisons(op_name, case):
 
         return {
             "torch-ref": Implementation(case.reference),
-            "fla": Implementation(_fla_nsa_fwd(case.workload)),
+            "fla": fla_toolkit(Implementation(_fla_nsa_fwd(case.workload))),
         }
     if op_name == "MoEGroupedGEMMFP8FwdOp":
         from workloads.fp8_experts import grouped_torch
@@ -171,7 +172,9 @@ def comparisons(op_name, case):
     if op_name in ("GDNFwdOp", "KDAFwdOp") and "state_indices" in call.signature.inputs:
         from benchmarks.ascend.pooled_delta import fla_comparison
 
-        return fla_comparison(op_name, case)
+        pair = fla_comparison(op_name, case)
+        pair["fla"] = fla_toolkit(pair["fla"])
+        return pair
     if op_name == "GEMMFP8FwdOp":
         return {"torch-fp32-ref": Implementation(case.reference)}
     if op_name == "GEMMINT8W8A8FwdOp":
