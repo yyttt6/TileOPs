@@ -14,7 +14,14 @@ def _lanes(tokens, batch, channels):
 # tokens, sequences, slots, channels, history, dilation, weight dtype,
 # update, slot index, speculative rollback
 _WIDE_GROUPS = {
+    (64, 64, 256, 8192, 3, 1, "bfloat16", True, True, False),
+    (64, 64, 256, 10240, 3, 1, "bfloat16", True, True, False),
+    (64, 64, 256, 10240, 9, 3, "bfloat16", True, True, False),
+    (64, 64, 256, 24576, 3, 1, "float32", True, True, False),
+    (256, 64, 256, 8192, 6, 1, "bfloat16", True, True, True),
+    (256, 64, 256, 10240, 6, 1, "bfloat16", True, True, True),
     (256, 64, 256, 10240, 12, 3, "bfloat16", True, True, True),
+    (256, 64, 256, 24576, 6, 1, "float32", True, True, True),
     (4096, 3, 256, 10240, 6, 1, "bfloat16", False, True, False),
     (4096, 4, 4, 10240, 9, 3, "bfloat16", False, False, False),
     (4096, 4, 4, 24576, 3, 1, "float32", False, False, False),
