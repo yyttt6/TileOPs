@@ -245,7 +245,7 @@ class AscendMergeAttentionStatesKernel(Kernel, MergeAttentionStatesFwdInterface)
         self.kernel = _merge_states_kernel(dim, self.dtype_str, lse_base)
         self._large = (
             _merge_states_kernel(dim, self.dtype_str, lse_base, row_tile=128)
-            if dim == 128
+            if dim >= 128
             else None
         )
 
