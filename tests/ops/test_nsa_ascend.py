@@ -273,3 +273,66 @@ def test_nsa_prefill_keeps_sparse_panels_and_ragged_tails():
     out = op(q, k, v, ids, counts, offsets, tokens)
     assert (out[row, :12] == 8 / 64).all()
     assert (out[tail, 12:] == 0).all()
+
+
+@pytest.mark.smoke
+def test_nsa_short_query_reads_strided_banks():
+    """A masked block and an empty group must not read a placeholder value from V."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires an Ascend NPU and --tileops-device=npu")
+    device = run_device()
+    n = 262144
+    q = torch.zeros((1, 24, 256), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((1, 2, 256), dtype=q.dtype, device=device).expand(n, -1, -1)
+    v = torch.full((n * 512 + 1,), float("nan"), dtype=q.dtype, device=device)[1:].view(n, 2, 256)
+    v[-4:, 0] = 7
+    ids = torch.full((1, 2, 513), -1, dtype=torch.int32, device=device)
+    ids[0, 0, -1] = n // 4 - 1
+    counts = torch.tensor([[513, 0]], dtype=torch.int32, device=device)
+    offsets = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    keys = torch.tensor([0, n], dtype=torch.int32, device=device)
+    tokens = torch.zeros((1, 2), dtype=torch.int32, device=device)
+
+    op = NSAVarlenFwdOp(block_size=4, is_causal=True)
+    out = op(q, k, v, ids, counts, offsets, tokens, cu_seqlens_k=keys)
+    expected = torch.zeros_like(q)
+    expected[:, :12] = 7
+    torch.testing.assert_close(out, expected)
+
+    # Two earlier splits each add four keys. The last split still contributes four.
+    v[:4, 0] = 1
+    ids[0, 0, 0] = 0
+    ids[0, 0, 48] = 0
+    out = op(q, k, v, ids, counts, offsets, tokens, cu_seqlens_k=keys)
+    expected[:, :12] = 3
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.smoke
+def test_nsa_selected_pairs_keep_independent_masks():
+    """Cover empty first pairs, an odd live count and duplicate partial blocks."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires an Ascend NPU and --tileops-device=npu")
+    device = run_device()
+    n = 67
+    q = torch.zeros((n, 16, 64), dtype=torch.float16, device=device)
+    k = torch.zeros((n, 1, 64), dtype=q.dtype, device=device)
+    v = torch.ones_like(k)
+    v[32:64] = 3
+    v[64:] = 5
+    offsets = torch.tensor([0, n], dtype=torch.int32, device=device)
+    positions = torch.arange(n, dtype=torch.int32, device=device)
+    tokens = torch.stack((torch.zeros_like(positions), positions), 1)
+    ids = torch.full((n, 1, 4), -1, dtype=torch.int32, device=device)
+    counts = torch.full((n, 1), 4, dtype=torch.int32, device=device)
+    ids[-3:, 0] = torch.tensor(
+        [[-1, -1, 0, 2], [2, 1, 2, 0], [-1, 0, 1, 2]], dtype=torch.int32, device=device
+    )
+    counts[-2:] = 3
+    op = NSAVarlenFwdOp(block_size=32, sm_scale=0.1, is_causal=True)
+    out = op(q, k, v, ids, counts, offsets, tokens)
+    expected = torch.zeros_like(q)
+    expected[-3] = (32 + 5) / 33
+    expected[-2] = (2 * 5 + 32 * 3 + 2 * 5) / 36
+    expected[-1] = 2
+    torch.testing.assert_close(out, expected)
