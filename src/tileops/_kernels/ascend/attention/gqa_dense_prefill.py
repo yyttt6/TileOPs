@@ -1090,17 +1090,25 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
             dst = S.make_ubuf_ptr(
                 T.access_ptr(prob[sequence % 2, 0, 0], "w", ROWS + 1, BC), out_dtype
             )
+            # Each Vector core handles two heads for the same 32 query rows.
+            # Share the masks and advance each head independently in NZ layout.
+            if share_kv:
+                dst_hi = S.make_ubuf_ptr(
+                    T.access_ptr(prob[sequence % 2, q_rows, 0], "w", ROWS + 1 - q_rows, BC),
+                    out_dtype,
+                )
             if not first:
                 saved = S.vld(maximum[ts, 0], "NORM")
             # For grouped Q, sid identifies the 32-row slice within a query tile.
             # The first two slices need only a single 64-lane score vector.
             if share_kv and sid < 2 and qk_offset == 0:
-                for pair_idx in range(0, ROWS, 2):
+                for pair_idx in range(q_rows):
+                    visible = sid * q_rows + pair_idx + 1
+                    active = S.update_mask(visible, 32)
                     for lane in T.unroll(2, explicit=True):
-                        r = pair_idx + lane
-                        visible = sid * q_rows + r % q_rows + 1
+                        r = pair_idx + lane * q_rows
                         x = S.vmuls(S.vld(score[ss, r, 0], "NORM"), T.float32(scale), full)
-                        x = S.vsel(x, neg, S.update_mask(visible, 32))
+                        x = S.vsel(x, neg, active)
                         peak = S.vcmax(x, full)
                         if not first:
                             peak = S.vmax(peak, S.vld(maximum[ts, r], "BRC_B32"), full)
@@ -1111,25 +1119,33 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         S.vsts(row_sum[r], total, one, "ONEPT_B32")
                         lo = S.vcvt(e, out_dtype, full, sat=False, part=0)
                         bits = S.vpack(T.reinterpret(lo, "uint32x64"), 0)
-                        dst = S.vsstb(
-                            T.reinterpret(bits, f"{out_dtype}x128"),
-                            dst,
-                            T.int32(((ROWS + 1) << 16) | 1),
-                            b16,
-                            update=True,
-                        )
+                        values = T.reinterpret(bits, f"{out_dtype}x128")
+                        stride = T.int32(((ROWS + 1) << 16) | 1)
+                        if lane == 0:
+                            dst = S.vsstb(values, dst, stride, b16, update=True)
+                        else:
+                            dst_hi = S.vsstb(values, dst_hi, stride, b16, update=True)
             else:
-                for pair_idx in range(0, ROWS, 2):
+                for pair_idx in range(ROWS // 2):
+                    if share_kv:
+                        visible = T.min(BC, T.max(0, qk_offset + sid * q_rows + pair_idx + 1))
+                        even_mask = S.update_mask((visible + 1) // 2, 32)
+                        odd_mask = S.update_mask(visible // 2, 32)
                     for lane in T.unroll(2, explicit=True):
-                        r = pair_idx + lane
-                        visible = sid * q_rows + r % q_rows + 1
-                        if partial:
-                            visible = T.min(BC, T.max(0, qk_offset + visible))
+                        if share_kv:
+                            r = pair_idx + lane * q_rows
+                        else:
+                            r = pair_idx * 2 + lane
+                            visible = sid * q_rows + r + 1
+                            if partial:
+                                visible = T.min(BC, T.max(0, qk_offset + visible))
+                            even_mask = S.update_mask((visible + 1) // 2, 32)
+                            odd_mask = S.update_mask(visible // 2, 32)
                         even, odd = S.vld2(score[ss, r, 0], "DINTLV_B32")
                         even = S.vmuls(even, T.float32(scale), full)
                         odd = S.vmuls(odd, T.float32(scale), full)
-                        even = S.vsel(even, neg, S.update_mask((visible + 1) // 2, 32))
-                        odd = S.vsel(odd, neg, S.update_mask(visible // 2, 32))
+                        even = S.vsel(even, neg, even_mask)
+                        odd = S.vsel(odd, neg, odd_mask)
                         peak = S.vcmax(S.vmax(even, odd, full), full)
                         if not first:
                             peak = S.vmax(peak, S.vld(maximum[ts, r], "BRC_B32"), full)
@@ -1144,13 +1160,12 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         bits = S.vor(  # codespell:ignore vor
                             T.reinterpret(lo, "uint16x128"), T.reinterpret(hi, "uint16x128"), b16
                         )
-                        dst = S.vsstb(
-                            T.reinterpret(bits, f"{out_dtype}x128"),
-                            dst,
-                            T.int32(((ROWS + 1) << 16) | 1),
-                            b16,
-                            update=True,
-                        )
+                        values = T.reinterpret(bits, f"{out_dtype}x128")
+                        stride = T.int32(((ROWS + 1) << 16) | 1)
+                        if not share_kv or lane == 0:
+                            dst = S.vsstb(values, dst, stride, b16, update=True)
+                        else:
+                            dst_hi = S.vsstb(values, dst_hi, stride, b16, update=True)
             S.mem_bar("VST_VLD")
             sums = S.vld(row_sum[0], "NORM")
             if not first:
