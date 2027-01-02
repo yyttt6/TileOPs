@@ -151,10 +151,11 @@ def _make_nsa_compressed_varlen_kernel(
             T.simd.vsts(maximum[0], high, full)
             total = T.simd.alloc_var("float32")
             total = zero
-            for key in T.serial(32):
+            # Only the closed prefix participates in softmax. The PV tile
+            # still consumes all 32 columns, including its zero padding.
+            for key in T.serial(valid):
                 x = T.simd.vmuls(T.simd.vld(scores[key, 0]), scale, full)
-                keep = T.simd.update_mask(64 * T.min(1, T.max(0, valid - key)), 32)
-                p = T.simd.vexpdif(T.simd.vsel(x, neg, keep), high, full)
+                p = T.simd.vexpdif(x, high, full)
                 total = T.simd.vadd(total, p, full)
                 y = T.simd.vcvt(p, dtype, full, round="ROUND_R", sat=False, part=0)
                 packed = T.simd.vpack(T.reinterpret(y, "uint32x64"), part=0)
@@ -164,10 +165,13 @@ def _make_nsa_compressed_varlen_kernel(
                     T.int32(33 << 16),
                     packed_mask,
                 )
+            padding = T.reinterpret(T.simd.vdup(T.uint32(0), "uint32"), dtype + "x128")
+            for key in T.serial(valid, 32):
+                T.simd.vsstb(padding, probabilities[key, 0], T.int32(33 << 16), packed_mask)
             T.simd.vsts(block_sum[0], total, full)
 
     if grouped:
-        return _grouped_chunks(dtype, parallel_softmax, normalize_rows)
+        return _grouped_chunks(dtype, parallel_softmax)
 
     @T.prim_func
     def main(
@@ -450,7 +454,7 @@ def _make_nsa_compressed_varlen_kernel(
     return main
 
 
-def _grouped_chunks(dtype: str, softmax_simd, normalize_rows):
+def _grouped_chunks(dtype: str, softmax_simd):
     """Use packed request offsets directly, preserving the token order of both outputs.
 
     A permutation of token_indices changes the old kernel's work order only.
@@ -465,7 +469,6 @@ def _grouped_chunks(dtype: str, softmax_simd, normalize_rows):
     chunk_num = T.dynamic("chunk_num")
     vector_rows = group * 8
     halves = group // 2
-    stats = max(64, vector_rows)
     bm = group * 16
 
     @T.prim_func
@@ -500,10 +503,11 @@ def _grouped_chunks(dtype: str, softmax_simd, normalize_rows):
             numerator = T.alloc_shared((vector_rows, 128), "float32")
             result = T.alloc_shared((vector_rows, 128), dtype)
             result_rows = T.view(result, (halves, 2048))
-            maximum = T.alloc_shared((stats,), "float32")
+            maximum = T.alloc_shared((vector_rows,), "float32")
             alpha = T.alloc_shared((vector_rows,), "float32")
-            denominator = T.alloc_shared((stats,), "float32")
+            denominator = T.alloc_shared((vector_rows,), "float32")
             block_sum = T.alloc_shared((vector_rows,), "float32")
+            inverse = T.alloc_shared((vector_rows,), "float32")
             lse_values = T.alloc_shared((16, 8), "float32")
             logrows = T.view(lse_values, (128,))
             T.annotate_buffer_versions(
@@ -609,33 +613,51 @@ def _grouped_chunks(dtype: str, softmax_simd, normalize_rows):
                                         T.simd.vsts(
                                             numerator[r, c * 64], out, mask, dist="NORM_B32"
                                         )
-                        normalize_rows(numerator, denominator, result)
+                        # The 64 row denominators fit in one FP32 vector. Reuse
+                        # the safe divisor for LSE and both halves of each value.
                         with T.SimdVF():
                             full = T.simd.pset(32, "PAT_ALL")
-                            valid = T.simd.pset(32, "PAT_ALL")
                             one = T.simd.vdup(T.float32(1.0), "float32", full)
                             neg = T.simd.vdup(-T.infinity("float32"), "float32", full)
-                            for r in T.serial(stats // 64):
-                                den = T.simd.vld(denominator[r * 64])
-                                high = T.simd.vld(maximum[r * 64])
-                                active = T.simd.vcmps(den, T.float32(0), full, op="gt")
-                                safe = T.simd.vsel(den, one, active)
-                                value = T.simd.vadd(high, T.simd.vln(safe, full), full)
-                                value = T.simd.vsel(value, neg, active)
-                                # The four positions occupy the first half of each
-                                # 32-byte local row. Keep DMA source rows aligned.
-                                lane = T.reinterpret(T.simd.vci(0, "int32"), "uint32x64")
-                                channel = T.simd.vand(
-                                    lane, T.simd.vdup(T.uint32(15), "uint32", full), full
-                                )
-                                index = T.simd.vadd(
-                                    T.simd.vshls(channel, 3, full),
-                                    T.simd.vshrs(lane, 4, full),
-                                    full,
-                                )
-                                T.simd.vscatter(
-                                    value, T.access_ptr(logrows[0], "w", extent=128), index, valid
-                                )
+                            den = T.simd.vld(denominator[0])
+                            high = T.simd.vld(maximum[0])
+                            active = T.simd.vcmps(den, T.float32(0), full, op="gt")
+                            safe = T.simd.vsel(den, one, active)
+                            reciprocal = T.simd.vdiv(one, safe, full, precision="exact")
+                            T.simd.vsts(inverse[0], reciprocal, full)
+                            value = T.simd.vadd(high, T.simd.vln(safe, full), full)
+                            value = T.simd.vsel(value, neg, active)
+                            # The four positions occupy the first half of each
+                            # 32-byte local row. Keep DMA source rows aligned.
+                            lane = T.reinterpret(T.simd.vci(0, "int32"), "uint32x64")
+                            channel = T.simd.vand(
+                                lane, T.simd.vdup(T.uint32(15), "uint32", full), full
+                            )
+                            index = T.simd.vadd(
+                                T.simd.vshls(channel, 3, full),
+                                T.simd.vshrs(lane, 4, full),
+                                full,
+                            )
+                            T.simd.vscatter(
+                                value, T.access_ptr(logrows[0], "w", extent=128), index, full
+                            )
+                        with T.SimdVF():
+                            mask = T.simd.pset(32, "PAT_ALL")
+                            zero = T.simd.vdup(T.float32(0), "float32", mask)
+                            for r in T.serial(vector_rows):
+                                inv = T.simd.vld(inverse[r], dist="BRC_B32")
+                                denom = T.simd.vld(denominator[r], dist="BRC_B32")
+                                positive = T.simd.vcmps(denom, T.float32(0), mask, op="gt")
+                                for j in T.serial(2):
+                                    val = T.simd.vld(numerator[r, j * 64])
+                                    scaled = T.simd.vmul(val, inv, mask)
+                                    normalized = T.simd.vsel(scaled, zero, positive)
+                                    packed = T.simd.vcvt(
+                                        normalized, dtype, mask, round="ROUND_R", sat=False
+                                    )
+                                    T.simd.vsts(
+                                        result[r, j * 64], packed, mask, dist="PK_B32", extent=64
+                                    )
                     else:
                         # An empty causal prefix has zero value and logsumexp -inf.
                         with T.SimdVF():
