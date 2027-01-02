@@ -176,6 +176,29 @@ def test_mixed_npu_indices_are_rejected_before_launch(name: str):
 
 
 @pytest.mark.smoke
+def test_nsa_topk_packed_query_tails():
+    """Exercise short and ranked tails on both vector cores in a single packed call."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires an Ascend NPU and --tileops-device=npu")
+    from workloads.sequence_metadata import prepare_chunk_offsets, prepare_token_indices
+
+    device = run_device()
+    name = "NSATopKVarlenFwdOp"
+    case = next(c for c in _cases(name) if c.case_id == "prefill-ragged-bfloat16")
+    workload = NSATopKCall(case)
+    offsets = torch.tensor([0, 3, 1032, 5129], dtype=torch.int32, device=device)
+    chunks = prepare_chunk_offsets(offsets, 32).int()
+    tokens = prepare_token_indices(offsets)
+    rng = torch.Generator(device=device).manual_seed(123)
+    q = torch.randn((5129, 32, 128), dtype=torch.bfloat16, device=device, generator=rng) * 0.1
+    k = torch.randn((163, 2, 128), dtype=q.dtype, device=device, generator=rng) * 0.1
+    op = _op(name, case)
+    inputs = (q, k, offsets, chunks, tokens)
+    expected = workload.ref_program(*inputs)
+    compare_outputs(op(*inputs), expected, workload.verification(*inputs))
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     "name, case",
     [

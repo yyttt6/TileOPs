@@ -66,10 +66,10 @@ def _make_nsa_topk_varlen_kernel(
     dtype: str,
     num_blocks: int,
 ):
-    """Pair queries within a request; each AIV ranks one complete importance row.
+    """Share one QK tile across adjacent queries within a request.
 
-    Only the model profile and the chunk capacity are compile-time: the packed
-    length, the request count and the compressed history length are dynamic.
+    The request count, token bucket and model profile are compile-time
+    parameters. Packed lengths and request offsets are runtime inputs.
     """
     assert batch > 0 and token_capacity > 0
     assert (
@@ -83,123 +83,34 @@ def _make_nsa_topk_varlen_kernel(
     assert dtype in ("float16", "bfloat16")
     assert num_blocks > 0
     group = heads // heads_kv
+    # Two vector cores each rank at most 64 rows of the shared QK tile.
+    per_vector = 64 // group
+    span = per_vector * 2
+    rows = group * per_vector
+    assert block_size % span == 0
     chunk_pad = CHUNK_CAPACITY
     tokens = T.dynamic("tokens")
     chunk_num = T.dynamic("chunk_num")
-    # Compact request-local pairs keep both vectors busy without assigning one
-    # permanently inactive parity of token tasks to half of the physical grid.
-    # The bound adds at most batch // 2 empty tasks when all lengths are even.
-    pair_bound = (tokens + batch) // 2
-    tasks = pair_bound * heads_kv
+    # Padding at each request end costs at most span - 1 positions.
+    # This bounds the sum of the per-request tile counts without a host read.
+    tile_bound = (tokens + batch * (span - 1)) // span
+    tasks = tile_bound * heads_kv
     # The step count and the grid must be lexical constants: with a symbolic bound,
     # InsertSync cannot prove the two AIVs touch disjoint regions and rejects the
     # kernel (`uncovered AIV1.V -> AIV0.V dependency`). The capacity bound costs only
     # the empty tail steps of the chosen bucket, which `task < tasks` skips.
     grid = num_blocks
-    steps = (((token_capacity + batch) // 2) * heads_kv + grid - 1) // grid
+    steps = (((token_capacity + batch * (span - 1)) // span) * heads_kv + grid - 1) // grid
 
     def make_compute(width):
         @T.macro
-        def compute(
-            q,
-            k_cmp,
-            block_indices,
-            sid,
-            token,
-            pair,
-            end,
-            position,
-            kv_head,
-            chunk_begin,
-            request_chunks,
-            reload_keys,
-            q_l1,
-            k_l1,
-            q_l0,
-            k_l0,
-            scores_l0c,
-            queries,
-            scores,
-            row_maximum,
-            importance,
-            selected,
-        ):
-            # Both rows have the same candidate window: block_size is even,
-            # and each pair starts at an even request-local position.
-            current = position // block_size
-            candidates = T.min(current + 1, request_chunks)
-            closed = T.min((position + sid + 1) // block_size, request_chunks)
-            # Read exactly one request-local query through DMA. Each AIV owns
-            # one ND query tile, including the zeroed odd-request tail.
-            if token + sid < end:
-                T.copy(
-                    q[token + sid, kv_head * group : (kv_head + 1) * group, :],
-                    queries,
-                )
-                if scale != 1.0:
-                    with T.SimdVF():
-                        full = T.simd.pset(32, "PAT_ALL")
-                        for g in T.serial(group):
-                            for part in T.serial(dim // 64):
-                                raw = T.simd.vld(queries[g, part * 64], dist="UNPK_B16")
-                                wide = T.simd.vcvt(raw, "float32", full, part=0)
-                                scaled = T.simd.vmuls(wide, T.cast(scale, "float32"), full)
-                                converted = T.simd.vcvt(
-                                    scaled, dtype, full, round="ROUND_R", sat=False, part=0
-                                )
-                                T.simd.vsts(
-                                    queries[g, part * 64],
-                                    converted,
-                                    full,
-                                    dist="PK_B32",
-                                    extent=64,
-                                )
-            else:
-                with T.SimdVF():
-                    zero = T.reinterpret(T.simd.vdup(T.uint32(0), "uint32"), dtype + "x128")
-                    mask = T.simd.pset(16, "PAT_ALL" if dim == 128 else "PAT_VL64")
-                    for g in T.serial(group):
-                        T.simd.vsts(queries[g, 0], zero, mask, dist="NORM_B16", extent=dim)
+        def rank_query(u, current, candidates, closed, scores, row_maximum, importance, selected):
             with T.SimdVF():
                 full = T.simd.pset(32, "PAT_ALL")
                 lanes = T.simd.vci(0, "int32")
                 selected_mask = T.simd.vcmps(lanes, selected_blocks, full, op="lt")
                 missing = T.simd.vdup(T.int32(-1), "int32", full)
                 T.simd.vsts(selected[0], missing, selected_mask, extent=selected_blocks)
-            T.dual_copy(queries[:group, :], q_l1)
-            key_tile = T.alloc_shared((width // 2, dim), dtype)
-            T.annotate_buffer_versions({key_tile: 1})
-            if reload_keys:
-                load_start = T.cast(chunk_begin + sid * (width // 2), "int32")
-                local_valid = T.max(
-                    0,
-                    T.min(
-                        T.min(width // 2, request_chunks - sid * (width // 2)),
-                        chunk_num - load_start,
-                    ),
-                )
-                if local_valid < width // 2:
-                    with T.SimdVF():
-                        zero = T.reinterpret(T.simd.vdup(T.uint32(0), "uint32"), dtype + "x128")
-                        mask = T.simd.pset(16, "PAT_ALL" if dim == 128 else "PAT_VL64")
-                        for row in T.serial(local_valid, width // 2):
-                            T.simd.vsts(key_tile[row, 0], zero, mask, dist="NORM_B16", extent=dim)
-                if local_valid > 0:
-                    T.copy(
-                        k_cmp[load_start : load_start + local_valid, kv_head, :],
-                        key_tile[:local_valid, :],
-                    )
-                T.dual_copy(key_tile[: width // 2, :], k_l1[:width, :])
-            T.copy(q_l1, q_l0)
-            T.copy(k_l1[:width, :], k_l0[:width, :])
-            T.gemm(
-                q_l0,
-                k_l0[:width, :],
-                scores_l0c[:, :width],
-                transpose_B=True,
-                clear_accum=True,
-            )
-            T.dual_copy(scores_l0c[:, :width], scores[:, :width])
             # Keep the masked scores and softmax reductions in vector registers.
             # Only the per-head LSE crosses UB between the two SIMD phases.
             with T.SimdVF():
@@ -217,15 +128,23 @@ def _make_nsa_topk_varlen_kernel(
                     closed2 = T.simd.vcmps(ids2, T.cast(closed, "int32"), full, op="lt")
                     closed3 = T.simd.vcmps(ids3, T.cast(closed, "int32"), full, op="lt")
                 for g in T.serial(group):
-                    score0 = T.simd.vsel(T.simd.vld(scores[g, 0]), negative_infinity, closed0)
+                    score0 = T.simd.vsel(
+                        T.simd.vld(scores[u * group + g, 0]), negative_infinity, closed0
+                    )
                     maximum = T.simd.alloc_var("float32")
                     maximum = T.simd.vcmax(score0, full)
                     if width >= 128:
-                        score1 = T.simd.vsel(T.simd.vld(scores[g, 64]), negative_infinity, closed1)
+                        score1 = T.simd.vsel(
+                            T.simd.vld(scores[u * group + g, 64]), negative_infinity, closed1
+                        )
                         maximum = T.simd.vmax(maximum, T.simd.vcmax(score1, full), full)
                     if width >= 256:
-                        score2 = T.simd.vsel(T.simd.vld(scores[g, 128]), negative_infinity, closed2)
-                        score3 = T.simd.vsel(T.simd.vld(scores[g, 192]), negative_infinity, closed3)
+                        score2 = T.simd.vsel(
+                            T.simd.vld(scores[u * group + g, 128]), negative_infinity, closed2
+                        )
+                        score3 = T.simd.vsel(
+                            T.simd.vld(scores[u * group + g, 192]), negative_infinity, closed3
+                        )
                         maximum = T.simd.vmax(maximum, T.simd.vcmax(score2, full), full)
                         maximum = T.simd.vmax(maximum, T.simd.vcmax(score3, full), full)
                     row_max = T.simd.vdupv(maximum, full)
@@ -257,7 +176,7 @@ def _make_nsa_topk_varlen_kernel(
                     value = T.simd.vdup(T.float32(0.0), "float32", full)
                     for g in T.serial(group):
                         lse = T.simd.vld(row_maximum[g], dist="BRC_B32")
-                        score = T.simd.vld(scores[g, part * 64])
+                        score = T.simd.vld(scores[u * group + g, part * 64])
                         probability = T.simd.vexpdif(score, lse, full)
                         value = T.simd.vadd(value, probability, full)
                     T.simd.vsts(
@@ -341,18 +260,63 @@ def _make_nsa_topk_varlen_kernel(
                         ids = rank_ids3
                         removed = T.simd.vcmp(ids, lowest, mask, op="eq")
                         importance3 = T.simd.vsel(negative_infinity, importance3, removed)
-            # Pair compaction gives token = 2 * pair - odd_prefix, with
-            # 0 <= odd_prefix <= batch - 1. Keep that explicit bound at the
-            # GM access so scheduling can prove successive tasks disjoint.
-            if token + sid < end:
-                T.copy(
-                    selected,
-                    block_indices[
-                        2 * pair - T.min(batch - 1, T.max(2 * pair - token, 0)) + sid,
-                        kv_head,
-                        0:selected_blocks,
-                    ],
+
+        @T.macro
+        def compute(
+            first_query,
+            k_cmp,
+            block_indices,
+            sid,
+            output_start,
+            end,
+            position,
+            kv_head,
+            chunk_begin,
+            request_chunks,
+            reload_keys,
+            q_l1,
+            k_l1,
+            q_l0,
+            k_l0,
+            scores_l0c,
+            scores,
+            row_maximum,
+            importance,
+            selected,
+        ):
+            # Tiles start at a multiple of span within the request. All
+            # queries in one tile therefore have the same current block.
+            current = position // block_size
+            candidates = T.min(current + 1, request_chunks)
+            # Read only this request's K prefix directly into L1. Both
+            # reductions mask out columns beyond each query's closed prefix.
+            if reload_keys:
+                count = T.min(width, T.min(request_chunks, chunk_num - chunk_begin))
+                T.copy(k_cmp[chunk_begin : chunk_begin + count, kv_head, :], k_l1[:width, :])
+            T.copy(q_l1, q_l0)
+            T.copy(k_l1[:width, :], k_l0[:width, :])
+            T.gemm(
+                q_l0,
+                k_l0[:width, :],
+                scores_l0c[:, :width],
+                transpose_B=True,
+                clear_accum=True,
+            )
+            T.dual_copy(scores_l0c[:, :width], scores[:, :width])
+            for u in T.serial(per_vector):
+                closed = T.min((position + sid * per_vector + u + 1) // block_size, request_chunks)
+                rank_query(
+                    u, current, candidates, closed, scores, row_maximum, importance, selected
                 )
+                if first_query + u < end:
+                    T.copy(
+                        selected,
+                        block_indices[
+                            output_start + u,
+                            kv_head,
+                            0:selected_blocks,
+                        ],
+                    )
 
         return compute
 
@@ -370,15 +334,17 @@ def _make_nsa_topk_varlen_kernel(
         block_indices: T.Tensor((tokens, heads_kv, selected_blocks), "int32"),
     ):
         with T.MixedKernel(grid, sids=2) as (bx, sid):
-            q_l1 = T.alloc_l1((2 * group, dim), dtype)
+            q_l1 = T.alloc_l1((2 * rows, dim), dtype)
             k_l1 = T.alloc_l1((chunk_pad, dim), dtype)
-            q_l0 = T.alloc_l0a((2 * group, dim), dtype)
+            q_l0 = T.alloc_l0a((2 * rows, dim), dtype)
             k_l0 = T.alloc_l0b((chunk_pad, dim), dtype)
-            scores_l0c = T.alloc_l0c((2 * group, chunk_pad), "float32")
-            # Each AIV stages one query in ND; dual_copy packs it into NZ.
-            # The shared K tile is split by columns across the two AIVs.
-            queries = T.alloc_shared((group, dim), dtype)
-            scores = T.alloc_shared((group, chunk_pad), "float32")
+            scores_l0c = T.alloc_l0c((2 * rows, chunk_pad), "float32")
+            # Each vector core stages its own contiguous range of queries.
+            # Flatten the heads for a strided DMA of one KV group per token.
+            queries = T.alloc_shared((rows, dim), dtype)
+            q_flat = T.view(q, (tokens, heads * dim))
+            query_rows = T.view(queries, (per_vector, group * dim))
+            scores = T.alloc_shared((rows, chunk_pad), "float32")
             row_maximum = T.alloc_shared((group,), "float32")
             importance = T.alloc_shared((1, chunk_pad), "float32")
             selected = T.alloc_shared((selected_blocks,), "int32")
@@ -402,7 +368,7 @@ def _make_nsa_topk_varlen_kernel(
             for step in T.serial(steps):
                 task = step * grid + bx
                 if task < tasks:
-                    pair = task // heads_kv
+                    tile = task // heads_kv
                     kv_head = task % heads_kv
                     request = T.alloc_var("int32", init=0)
                     position = T.alloc_var("int32", init=0)
@@ -410,23 +376,21 @@ def _make_nsa_topk_varlen_kernel(
                     end = T.alloc_var("int32", init=0)
                     prefix = T.alloc_var("int32", init=0)
                     active = T.alloc_var("bool", init=False)
-                    # The number of odd request lengths is runtime metadata.
-                    # Locate its compact pair prefix on device rather than
-                    # assuming global even tokens begin request-local pairs.
+                    # Start each request on its own tile boundary. Its last
+                    # tile can contain fewer than span tokens.
                     for r in T.serial(batch):
                         length = offsets[r + 1] - offsets[r]
-                        pair_end = prefix + T.ceildiv(length, 2)
-                        if pair >= prefix and pair < pair_end:
+                        tile_end = prefix + T.ceildiv(length, span)
+                        if tile >= prefix and tile < tile_end:
                             request = r
-                            position = 2 * (pair - prefix)
+                            position = span * (tile - prefix)
                             begin = offsets[r]
                             end = offsets[r + 1]
                             active = True
-                        prefix = pair_end
+                        prefix = tile_end
                     if active:
                         token = begin + position
-                        # Retain the public metadata ABI and use its canonical
-                        # query identity after locating the compact pair.
+                        # The token table supplies the request-local identity.
                         request = token_indices[token, 0]
                         position = token_indices[token, 1]
                         chunk_begin = chunk_offsets[request]
@@ -435,16 +399,18 @@ def _make_nsa_topk_varlen_kernel(
                             T.ceildiv(end - begin, block_size),
                         )
                         candidates = T.min(position // block_size + 1, request_chunks)
+                        # Bound the sum of previous tail padding explicitly so
+                        # scheduling can prove successive GM stores disjoint.
+                        padding = T.min((batch - 1) * (span - 1), T.max(span * tile - token, 0))
+                        output_start = span * tile - padding + sid * per_vector
                         if candidates <= 4:
                             # At four candidates the sole non-priority block is 1.
                             # The priority scores tie at the maximum group size.
                             with T.SimtVF(threads=128):
-                                for rank in T.Parallel(selected_blocks):
-                                    if token + sid < end:
+                                for u, rank in T.Parallel(per_vector, selected_blocks):
+                                    if token + sid * per_vector + u < end:
                                         block_indices[
-                                            2 * pair
-                                            - T.min(batch - 1, T.max(2 * pair - token, 0))
-                                            + sid,
+                                            output_start + u,
                                             kv_head,
                                             rank,
                                         ] = T.if_then_else(
@@ -457,6 +423,47 @@ def _make_nsa_topk_varlen_kernel(
                                             -1,
                                         )
                         else:
+                            first_query = token + sid * per_vector
+                            live = T.max(0, T.min(per_vector, end - first_query))
+                            if live < per_vector:
+                                with T.SimdVF():
+                                    T.fill(queries, T.cast(0, dtype))
+                            if live > 0:
+                                T.copy(
+                                    q_flat[
+                                        first_query : first_query + live,
+                                        kv_head * group * dim : (kv_head + 1) * group * dim,
+                                    ],
+                                    query_rows[:live, :],
+                                )
+                                if scale != 1.0:
+                                    with T.SimdVF():
+                                        full = T.simd.pset(32, "PAT_ALL")
+                                        for g in T.serial(rows):
+                                            for part in T.serial(dim // 64):
+                                                raw = T.simd.vld(
+                                                    queries[g, part * 64], dist="UNPK_B16"
+                                                )
+                                                wide = T.simd.vcvt(raw, "float32", full, part=0)
+                                                scaled = T.simd.vmuls(
+                                                    wide, T.cast(scale, "float32"), full
+                                                )
+                                                converted = T.simd.vcvt(
+                                                    scaled,
+                                                    dtype,
+                                                    full,
+                                                    round="ROUND_R",
+                                                    sat=False,
+                                                    part=0,
+                                                )
+                                                T.simd.vsts(
+                                                    queries[g, part * 64],
+                                                    converted,
+                                                    full,
+                                                    dist="PK_B32",
+                                                    extent=64,
+                                                )
+                            T.dual_copy(queries[:rows, :], q_l1)
                             width = T.if_then_else(
                                 candidates <= 64, 64, T.if_then_else(candidates <= 128, 128, 256)
                             )
@@ -467,12 +474,11 @@ def _make_nsa_topk_varlen_kernel(
                             )
                             if candidates <= 64:
                                 compute64(
-                                    q,
+                                    first_query,
                                     k_cmp,
                                     block_indices,
                                     sid,
-                                    token,
-                                    pair,
+                                    output_start,
                                     end,
                                     position,
                                     kv_head,
@@ -484,7 +490,6 @@ def _make_nsa_topk_varlen_kernel(
                                     q_l0,
                                     k_l0,
                                     scores_l0c,
-                                    queries,
                                     scores,
                                     row_maximum,
                                     importance,
@@ -493,12 +498,11 @@ def _make_nsa_topk_varlen_kernel(
                             elif candidates <= 128:
                                 if chunk_pad >= 128:
                                     compute128(
-                                        q,
+                                        first_query,
                                         k_cmp,
                                         block_indices,
                                         sid,
-                                        token,
-                                        pair,
+                                        output_start,
                                         end,
                                         position,
                                         kv_head,
@@ -510,7 +514,6 @@ def _make_nsa_topk_varlen_kernel(
                                         q_l0,
                                         k_l0,
                                         scores_l0c,
-                                        queries,
                                         scores,
                                         row_maximum,
                                         importance,
@@ -519,12 +522,11 @@ def _make_nsa_topk_varlen_kernel(
                             else:
                                 if chunk_pad >= 256:
                                     compute256(
-                                        q,
+                                        first_query,
                                         k_cmp,
                                         block_indices,
                                         sid,
-                                        token,
-                                        pair,
+                                        output_start,
                                         end,
                                         position,
                                         kv_head,
@@ -536,7 +538,6 @@ def _make_nsa_topk_varlen_kernel(
                                         q_l0,
                                         k_l0,
                                         scores_l0c,
-                                        queries,
                                         scores,
                                         row_maximum,
                                         importance,
