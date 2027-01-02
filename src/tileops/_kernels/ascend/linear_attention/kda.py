@@ -1,11 +1,15 @@
 """KDA recurrence correctness route with FP32 state and per-key-channel gates."""
 
+# Target operator anchor for CI operator scope selection.
+TARGET_OPERATOR = "KDAFwdOp"
+
 import functools
 from typing import ClassVar
 
 import tilelang
 import tilelang.ascend.language as T
 import torch
+from tilelang.carver.arch.driver import get_num_cube_cores, get_num_vector_cores
 
 from tileops._kernels.ascend.linear_attention.kda_gate import log_decay
 from tileops._kernels.kernel_base import Kernel
@@ -39,20 +43,23 @@ def recurrent(
     offsets,
     lower_bound,
     has_bias,
+    vector_cores,
     column_tile=0,
 ):
     packed = bool(offsets)
     N = len(offsets) - 1 if packed else B
-    cols = 16 if N * HV < 16 else 32
-    if S == 1 and not packed and N * HV >= 32:
-        cols = min(tilelang.next_power_of_2(V), 64 if N * HV < 64 else 128)
+    # A decode SIMD group consumes 64 columns. Widen it only when the
+    # independent sequence/head pairs already fill the Vector grid.
     if S == 1 and not packed:
-        cols = max(64, cols)
+        width = 128 if N * HV >= vector_cores else 64
+        cols = max(64, min(tilelang.next_power_of_2(V), width))
+    else:
+        cols = 16 if N * HV * 4 < vector_cores else 32
     cols = column_tile or cols
     kp = tilelang.next_power_of_2(K)
     tiles = (V + cols - 1) // cols
     jobs = N * HV * tiles
-    grid = min(64, jobs)
+    grid = min(vector_cores, jobs)
     starts = offsets[:-1] if packed else (0,) * N
     ends = offsets[1:] if packed else (S,) * N
     state_shape = (N, HV, V, K) if vfirst else (N, HV, K, V)
@@ -240,8 +247,82 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
         return call, lambda: cls(call)
 
     def __init__(self, call):
-        super().__init__()
+        super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
+        self.vector_cores = int(get_num_vector_cores(device_id=self.device_index) or 0)
+        self.cube_cores = int(get_num_cube_cores(device_id=self.device_index) or 0)
+        if self.vector_cores <= 0 or self.cube_cores <= 0:
+            raise RuntimeError("cannot determine the Ascend core counts for KDA")
+
+        c = call
+        v_major_tile = (
+            c.state_v_first
+            and c.dtype == torch.bfloat16
+            and c.heads == 64
+            and c.has_initial_state
+            and not c.gate_in_kernel
+            and (c.batch, c.seq_len, c.sequences) in _V_MAJOR_SHAPES
+        )
+        # For long, bounded raw gates the chunk solve amortizes gate
+        # preparation over the whole head, including the incoming state.
+        chunk_raw = (
+            (c.batch, c.seq_len, c.sequences) == (1, 4096, 1)
+            and not c.varlen
+            and c.dtype == torch.bfloat16
+            and c.heads == c.value_heads == 64
+            and c.dim_k == c.dim_v == 128
+            and c.has_initial_state
+            and not c.state_v_first
+            and c.l2norm
+            and c.scale == c.dim_k**-0.5
+            and c.lower_bound == -5.0
+            and c.gate_in_kernel
+            and c.has_dt_bias
+            and not c.beta_sigmoid
+            and not c.allow_neg_eigval
+        )
+        # Keep the tiled path within the profiled layout and parameter range.
+        self._tiled = (
+            0 < c.seq_len < 2**31
+            and c.sequences > 0
+            and c.dim_k == c.dim_v == 128
+            and c.heads == c.value_heads
+            and c.dtype in (torch.float16, torch.bfloat16)
+            and (c.seq_len > 1 or c.dtype == torch.bfloat16)
+            and c.l2norm
+            and c.scale == c.dim_k**-0.5
+            and c.lower_bound in (None, -5.0)
+            and (not c.state_v_first or v_major_tile)
+            and not chunk_raw
+            and not c.beta_sigmoid
+            and not c.allow_neg_eigval
+        )
+        # WY reads the state as [key, value]. Keep native value-major tiles on run_tiled.
+        self._wy = self._tiled and (
+            not c.state_v_first
+            and c.seq_len >= 256
+            and (c.varlen or c.seq_len % 64 == 0)
+            and c.heads % 2 == 0
+            and (not c.gate_in_kernel or c.dtype == torch.bfloat16)
+            and c.sequences <= 1024
+            # The four projection planes share a signed 32-bit element index.
+            and 4 * c.batch * c.seq_len * c.heads * c.dim_k <= 2**31
+        )
+        # Packed bounds depend on the layout, but never on device offset values.
+        # Highly fragmented packs stay on the streaming path.
+        self._ragged_wy = (
+            self._wy
+            and c.varlen
+            and c.dtype == torch.bfloat16
+            and c.sequences <= 32
+            and c.seq_len >= 64 * c.sequences
+            and 4 * (c.seq_len + 64 * c.sequences) * c.heads * c.dim_k <= 2**31
+        )
+        self._short_pack = None
+        if self._ragged_wy:
+            from tileops._kernels.ascend.linear_attention.kda_wy import build_short_pack
+
+            self._short_pack = build_short_pack(c, self.cube_cores)
 
     def forward(
         self,
@@ -272,56 +353,32 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             if A_log is not None
             else torch.empty((c.value_heads,), device=q.device, dtype=torch.float32)
         )
+        if self._short_pack is not None:
+            return self._short_pack(q, k, v, g, beta, h0, a, dt_bias, cu_seqlens)
         bias = (
             dt_bias
             if dt_bias is not None
             else torch.empty((c.value_heads * c.dim_k,), device=q.device, dtype=torch.float32)
         )
-        v_major_tile = (
-            c.state_v_first
-            and c.dtype == torch.bfloat16
-            and c.heads == 64
-            and c.has_initial_state
-            and not c.gate_in_kernel
-            and (c.batch, c.seq_len, c.sequences) in _V_MAJOR_SHAPES
-        )
-        # For long, bounded raw gates the chunk solve amortizes gate
-        # preparation over the whole head, including the incoming state.
-        chunk_raw = (
-            (c.batch, c.seq_len, c.sequences) == (1, 4096, 1)
-            and not c.varlen
-            and c.dtype == torch.bfloat16
-            and c.heads == c.value_heads == 64
-            and c.dim_k == c.dim_v == 128
-            and c.has_initial_state
-            and not c.state_v_first
-            and c.l2norm
-            and c.scale == c.dim_k**-0.5
-            and c.lower_bound == -5.0
-            and c.gate_in_kernel
-            and c.has_dt_bias
-            and not c.beta_sigmoid
-            and not c.allow_neg_eigval
-        )
-        # Keep the tiled path within the profiled layout and parameter range.
-        if (
-            0 < c.seq_len < 2**31
-            and c.sequences > 0
-            and c.dim_k == c.dim_v == 128
-            and c.heads == c.value_heads
-            and c.dtype in (torch.float16, torch.bfloat16)
-            and (c.seq_len > 1 or c.dtype == torch.bfloat16)
-            and c.l2norm
-            and c.scale == c.dim_k**-0.5
-            and c.lower_bound in (None, -5.0)
-            and (not c.state_v_first or v_major_tile)
-            and not chunk_raw
-            and not c.beta_sigmoid
-            and not c.allow_neg_eigval
-        ):
+        if self._tiled:
+            if self._wy:
+                from tileops._kernels.ascend.linear_attention.kda_wy import run as run_wy
+
+                # Only a host mirror can prove alignment without synchronizing.
+                # Otherwise index the packed chunks directly on the device.
+                ragged = c.varlen and not (
+                    cu_seqlens_cpu is not None
+                    and cu_seqlens_cpu.device.type == "cpu"
+                    and all(offset % 64 == 0 for offset in cu_seqlens_cpu.tolist())
+                )
+                if not ragged or self._ragged_wy:
+                    return run_wy(
+                        c, q, k, v, g, beta, h0, a, bias, cu_seqlens, self.cube_cores, ragged
+                    )
+
             from tileops._kernels.ascend.linear_attention.kda_tiled import run as run_tiled
 
-            return run_tiled(c, q, k, v, g, beta, h0, a, bias, cu_seqlens)
+            return run_tiled(c, q, k, v, g, beta, h0, a, bias, cu_seqlens, self.vector_cores)
 
         offsets = (
             tuple((cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.cpu()).tolist())
@@ -337,7 +394,9 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
         ):
             from tileops._kernels.ascend.linear_attention.kda_chunked import run
 
-            return run(c, q, k, v, g, beta, h0, a, bias, offsets)
+            return run(
+                c, q, k, v, g, beta, h0, a, bias, offsets, self.vector_cores, self.cube_cores
+            )
         fn = recurrent(
             c.batch,
             c.seq_len,
@@ -356,6 +415,7 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             offsets,
             c.lower_bound,
             c.has_dt_bias,
+            self.vector_cores,
         )
         return fn(q, k, v, g, beta, h0, a, bias)
 

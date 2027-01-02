@@ -1,5 +1,8 @@
 """Fused KDA recurrence with shared token preparation and SIMD state tiles."""
 
+# Target operator anchor for CI operator scope selection.
+TARGET_OPERATOR = "KDAFwdOp"
+
 import math
 
 import tilelang
@@ -27,6 +30,7 @@ def _kda_kernel(
     beta_sigmoid,
     neg_eigval,
     scale,
+    vector_cores,
     values_per_warp=0,
 ):
     BK = (DK + 31) // 32 * 32
@@ -36,42 +40,41 @@ def _kda_kernel(
         full_grid = N * HV == 32 and not packed and has_state and not raw_gate
         VPW = 8 if N * HV >= 64 or full_grid else 4
     else:
-        # Estimate the slowest block's work, including one shared token preparation.
+        # Estimate the longest block in units of eight value columns. Raw gates
+        # cost more to prepare, so amortize them across more columns when the
+        # number of waves still leaves enough independent work for the AIVs.
+        prep_cost = 2 if raw_gate else 0.5
         VPW = min(
-            (1, 2, 4),
-            key=lambda g: (math.ceil(N * HV * math.ceil(DV / (8 * g)) / 64) * (2 + g), -g),
+            (1, 2, 4, 8),
+            key=lambda g: (
+                math.ceil(N * HV * math.ceil(DV / (8 * g)) / vector_cores) * (prep_cost + g),
+                -g,
+            ),
         )
     VECTOR = (
-        norm
-        and abs(scale) <= 1.0
-        and not raw_gate
-        and not beta_sigmoid
-        and not has_state
-        and S > 1
-        and DK % 64 == 0
-        and DK <= 128
-        and DV % 16 == 0
+        norm and abs(scale) <= 1.0 and not beta_sigmoid and not vfirst and S > 1 and DK == DV == 128
     )
-    if VECTOR:
-        VPW = 1
     # A whole 128-column head fits the long value-major scan. Retain
     # two owners per head on single-token decode.
     v_columns = 16 if S == 4096 and B == 1 and N == 3 and HV == 64 and DK == DV == 128 else 8
     VPW = values_per_warp or (v_columns if vfirst else VPW)
+    # Keep the exceptional SIMT path small even for wide SIMD tiles. Decode
+    # still processes the entire warp's columns together.
+    SIMT_COLS = 1 if VECTOR else VPW
     BV = 8 * VPW
     PV = max(BV, 16)
     VT = (DV + BV - 1) // BV
     TASKS = N * HV * VT
-    NB = min(64, TASKS)
+    NB = min(vector_cores, TASKS)
     SP = BV + 8
-    available = 216 * 1024 - BK * SP * 4 - 4096
+    native_v = vfirst and has_state and DK == DV == 128
+    tile_shape = (BV, BK) if VECTOR else ((BV, BK + 8) if native_v else (BK, SP))
+    available = 216 * 1024 - tile_shape[0] * tile_shape[1] * 4 - 4096
     max_tokens = available // (18 * BK + (8 if VECTOR else 4) * PV + 18)
     CT = 1 if S == 1 or max_tokens < 8 else min(64, max_tokens // 8 * 8)
     PREP_WARPS = 1 if CT == 1 else 8
     CHECK_RANGE = norm and abs(scale) <= 1.0
     STATE_DMA = not vfirst and DV % 8 == 0
-    native_v = vfirst and has_state and DK == DV == 128
-    tile_shape = (BV, BK) if VECTOR else ((BV, BK + 8) if native_v else (BK, SP))
     state_shape = (N, HV, DV, DK) if vfirst else (N, HV, DK, DV)
 
     @T.macro
@@ -197,7 +200,7 @@ def _kda_kernel(
                 key[j] = nk[token, channel]
                 decay[j] = ng[token, channel]
             strength = strength_buf[token]
-            for u in T.unroll(VPW):
+            for u in T.unroll(SIMT_COLS):
                 if column + u < valid_v:
                     max_state = T.alloc_var("float32", init=0)
                     for j in T.unroll(RD):
@@ -244,6 +247,102 @@ def _kda_kernel(
                         yu[token, column + u] = T.cast(out, dtype)
 
     @T.macro
+    def advance_simt(su, nq, nk, ng, strength, qf, kf, vu, yu, safe_token, valid_t, valid_v):
+        with T.SimtVF(threads=256):
+            tx = T.get_thread_binding()
+            lane = tx % 32
+            for group in T.serial(VPW // SIMT_COLS):
+                column = (group * 8 + tx // 32) * SIMT_COLS
+                state = T.alloc_local((SIMT_COLS, RD), "float32")
+                unsafe = T.alloc_var("float32", init=0)
+                for u in T.unroll(SIMT_COLS):
+                    for j in T.unroll(RD):
+                        state[u, j] = T.float32(0)
+                        if lane + j * 32 < DK and column + u < valid_v:
+                            if VECTOR or native_v:
+                                state[u, j] = su[column + u, lane + j * 32]
+                            else:
+                                state[u, j] = su[lane + j * 32, column + u]
+                            if CHECK_RANGE:  # noqa: SIM102
+                                if not (T.abs(state[u, j]) <= 1099511627776.0):
+                                    unsafe = T.float32(1)
+                if CHECK_RANGE:
+                    # Normalized K, beta in [0,1], and decay <= 1 give a
+                    # contractive homogeneous update. The state column
+                    # norm grows by at most |v| per token. This range
+                    # leaves ample FP32 headroom for both dot products.
+                    for j in T.unroll(T.ceildiv(CT, 32)):
+                        t = lane + j * 32
+                        if t < valid_t:
+                            if safe_token[t] == 0:
+                                unsafe = T.float32(1)
+                            for u in T.unroll(SIMT_COLS):
+                                if column + u < valid_v:  # noqa: SIM102
+                                    if not (
+                                        T.abs(T.cast(vu[t, column + u], "float32"))
+                                        <= 1099511627776.0
+                                    ):
+                                        unsafe = T.float32(1)
+                    if T.warp_reduce_max(unsafe) == 0.0:
+                        advance(
+                            state,
+                            nq,
+                            nk,
+                            ng,
+                            strength,
+                            qf,
+                            kf,
+                            vu,
+                            yu,
+                            valid_t,
+                            valid_v,
+                            lane,
+                            column,
+                            True,
+                        )
+                    else:
+                        advance(
+                            state,
+                            nq,
+                            nk,
+                            ng,
+                            strength,
+                            qf,
+                            kf,
+                            vu,
+                            yu,
+                            valid_t,
+                            valid_v,
+                            lane,
+                            column,
+                            False,
+                        )
+                else:
+                    advance(
+                        state,
+                        nq,
+                        nk,
+                        ng,
+                        strength,
+                        qf,
+                        kf,
+                        vu,
+                        yu,
+                        valid_t,
+                        valid_v,
+                        lane,
+                        column,
+                        False,
+                    )
+                for u in T.unroll(SIMT_COLS):
+                    for j in T.unroll(RD):
+                        if lane + j * 32 < DK and column + u < valid_v:
+                            if VECTOR or native_v:
+                                su[column + u, lane + j * 32] = state[u, j]
+                            else:
+                                su[lane + j * 32, column + u] = state[u, j]
+
+    @T.macro
     def check_vector_range(su, vu, safe_token, warp_flags, tile_flag, valid_t):
         with T.SimtVF(threads=256):
             tx = T.get_thread_binding()
@@ -274,219 +373,51 @@ def _kda_kernel(
 
     @T.macro
     def advance_vector(su, nq, nk, ng, strength, vu, yf, yu, valid_t):
-        # The explicit names keep the state rows live across the whole token tile.
+        # Four columns keep eight FP32 vectors live across the token tile. Other
+        # groups reuse the prepared inputs in UB, with no intervening GM stores.
         with T.SimdVF():
             full = T.simd.pset(32)
             first_lane = T.simd.update_mask(1, 32)
-            state_0_lo = T.simd.alloc_var("float32")
-            state_0_lo = T.simd.vld(su[0, 0])
-            if DK > 64:
-                state_0_hi = T.simd.alloc_var("float32")
-                state_0_hi = T.simd.vld(su[0, 64])
-            state_1_lo = T.simd.alloc_var("float32")
-            state_1_lo = T.simd.vld(su[1, 0])
-            if DK > 64:
-                state_1_hi = T.simd.alloc_var("float32")
-                state_1_hi = T.simd.vld(su[1, 64])
-            state_2_lo = T.simd.alloc_var("float32")
-            state_2_lo = T.simd.vld(su[2, 0])
-            if DK > 64:
-                state_2_hi = T.simd.alloc_var("float32")
-                state_2_hi = T.simd.vld(su[2, 64])
-            state_3_lo = T.simd.alloc_var("float32")
-            state_3_lo = T.simd.vld(su[3, 0])
-            if DK > 64:
-                state_3_hi = T.simd.alloc_var("float32")
-                state_3_hi = T.simd.vld(su[3, 64])
-            state_4_lo = T.simd.alloc_var("float32")
-            state_4_lo = T.simd.vld(su[4, 0])
-            if DK > 64:
-                state_4_hi = T.simd.alloc_var("float32")
-                state_4_hi = T.simd.vld(su[4, 64])
-            state_5_lo = T.simd.alloc_var("float32")
-            state_5_lo = T.simd.vld(su[5, 0])
-            if DK > 64:
-                state_5_hi = T.simd.alloc_var("float32")
-                state_5_hi = T.simd.vld(su[5, 64])
-            state_6_lo = T.simd.alloc_var("float32")
-            state_6_lo = T.simd.vld(su[6, 0])
-            if DK > 64:
-                state_6_hi = T.simd.alloc_var("float32")
-                state_6_hi = T.simd.vld(su[6, 64])
-            state_7_lo = T.simd.alloc_var("float32")
-            state_7_lo = T.simd.vld(su[7, 0])
-            if DK > 64:
-                state_7_hi = T.simd.alloc_var("float32")
-                state_7_hi = T.simd.vld(su[7, 64])
-            for token in T.serial(valid_t):
-                qlo = T.simd.vld(nq[token, 0])
-                klo = T.simd.vld(nk[token, 0])
-                dlo = T.simd.vld(ng[token, 0])
-                if DK > 64:
+            for group in T.serial(BV // 4):
+                lo = T.simd.alloc_local(4, "float32")
+                hi = T.simd.alloc_local(4, "float32")
+                for u in T.unroll(4):
+                    col = group * 4 + u
+                    lo[u] = T.simd.vld(su[col, 0])
+                    hi[u] = T.simd.vld(su[col, 64])
+                for token in T.serial(valid_t):
+                    qlo = T.simd.vld(nq[token, 0])
                     qhi = T.simd.vld(nq[token, 64])
+                    klo = T.simd.vld(nk[token, 0])
                     khi = T.simd.vld(nk[token, 64])
+                    dlo = T.simd.vld(ng[token, 0])
                     dhi = T.simd.vld(ng[token, 64])
-                step = T.simd.vld(strength[token], dist="BRC_B32")
-                state_0_lo = T.simd.vmul(state_0_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_0_lo, klo), full)
-                if DK > 64:
-                    state_0_hi = T.simd.vmul(state_0_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_0_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 0], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_0_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_0_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_0_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_0_hi, qhi), full))
-                T.simd.vsts(yf[token, 0], answer, first_lane, dist="ONEPT_B32")
-                state_1_lo = T.simd.vmul(state_1_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_1_lo, klo), full)
-                if DK > 64:
-                    state_1_hi = T.simd.vmul(state_1_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_1_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 1], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_1_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_1_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_1_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_1_hi, qhi), full))
-                T.simd.vsts(yf[token, 1], answer, first_lane, dist="ONEPT_B32")
-                state_2_lo = T.simd.vmul(state_2_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_2_lo, klo), full)
-                if DK > 64:
-                    state_2_hi = T.simd.vmul(state_2_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_2_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 2], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_2_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_2_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_2_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_2_hi, qhi), full))
-                T.simd.vsts(yf[token, 2], answer, first_lane, dist="ONEPT_B32")
-                state_3_lo = T.simd.vmul(state_3_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_3_lo, klo), full)
-                if DK > 64:
-                    state_3_hi = T.simd.vmul(state_3_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_3_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 3], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_3_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_3_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_3_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_3_hi, qhi), full))
-                T.simd.vsts(yf[token, 3], answer, first_lane, dist="ONEPT_B32")
-                state_4_lo = T.simd.vmul(state_4_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_4_lo, klo), full)
-                if DK > 64:
-                    state_4_hi = T.simd.vmul(state_4_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_4_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 4], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_4_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_4_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_4_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_4_hi, qhi), full))
-                T.simd.vsts(yf[token, 4], answer, first_lane, dist="ONEPT_B32")
-                state_5_lo = T.simd.vmul(state_5_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_5_lo, klo), full)
-                if DK > 64:
-                    state_5_hi = T.simd.vmul(state_5_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_5_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 5], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_5_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_5_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_5_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_5_hi, qhi), full))
-                T.simd.vsts(yf[token, 5], answer, first_lane, dist="ONEPT_B32")
-                state_6_lo = T.simd.vmul(state_6_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_6_lo, klo), full)
-                if DK > 64:
-                    state_6_hi = T.simd.vmul(state_6_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_6_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 6], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_6_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_6_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_6_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_6_hi, qhi), full))
-                T.simd.vsts(yf[token, 6], answer, first_lane, dist="ONEPT_B32")
-                state_7_lo = T.simd.vmul(state_7_lo, dlo)
-                projection = T.simd.vcadd(T.simd.vmul(state_7_lo, klo), full)
-                if DK > 64:
-                    state_7_hi = T.simd.vmul(state_7_hi, dhi)
-                    projection = T.simd.vadd(
-                        projection, T.simd.vcadd(T.simd.vmul(state_7_hi, khi), full)
-                    )
-                value = T.simd.vcvt(T.simd.vld(vu[token, 7], dist="BRC_B16"), "float32", part=0)
-                correction = T.simd.vsub(
-                    T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
-                )
-                T.simd.vmula(state_7_lo, klo, correction, full)
-                answer = T.simd.vcadd(T.simd.vmul(state_7_lo, qlo), full)
-                if DK > 64:
-                    T.simd.vmula(state_7_hi, khi, correction, full)
-                    answer = T.simd.vadd(answer, T.simd.vcadd(T.simd.vmul(state_7_hi, qhi), full))
-                T.simd.vsts(yf[token, 7], answer, first_lane, dist="ONEPT_B32")
-            T.simd.vsts(su[0, 0], state_0_lo)
-            if DK > 64:
-                T.simd.vsts(su[0, 64], state_0_hi)
-            T.simd.vsts(su[1, 0], state_1_lo)
-            if DK > 64:
-                T.simd.vsts(su[1, 64], state_1_hi)
-            T.simd.vsts(su[2, 0], state_2_lo)
-            if DK > 64:
-                T.simd.vsts(su[2, 64], state_2_hi)
-            T.simd.vsts(su[3, 0], state_3_lo)
-            if DK > 64:
-                T.simd.vsts(su[3, 64], state_3_hi)
-            T.simd.vsts(su[4, 0], state_4_lo)
-            if DK > 64:
-                T.simd.vsts(su[4, 64], state_4_hi)
-            T.simd.vsts(su[5, 0], state_5_lo)
-            if DK > 64:
-                T.simd.vsts(su[5, 64], state_5_hi)
-            T.simd.vsts(su[6, 0], state_6_lo)
-            if DK > 64:
-                T.simd.vsts(su[6, 64], state_6_hi)
-            T.simd.vsts(su[7, 0], state_7_lo)
-            if DK > 64:
-                T.simd.vsts(su[7, 64], state_7_hi)
+                    step = T.simd.vld(strength[token], dist="BRC_B32")
+                    for u in T.unroll(4):
+                        col = group * 4 + u
+                        lo[u] = T.simd.vmul(lo[u], dlo)
+                        hi[u] = T.simd.vmul(hi[u], dhi)
+                        projection = T.simd.vadd(
+                            T.simd.vcadd(T.simd.vmul(lo[u], klo), full),
+                            T.simd.vcadd(T.simd.vmul(hi[u], khi), full),
+                        )
+                        value = T.simd.vcvt(
+                            T.simd.vld(vu[token, col], dist="BRC_B16"), "float32", part=0
+                        )
+                        correction = T.simd.vsub(
+                            T.simd.vmul(value, step), T.simd.vmul(T.simd.vdupv(projection), step)
+                        )
+                        T.simd.vmula(lo[u], klo, correction, full)
+                        T.simd.vmula(hi[u], khi, correction, full)
+                        answer = T.simd.vadd(
+                            T.simd.vcadd(T.simd.vmul(lo[u], qlo), full),
+                            T.simd.vcadd(T.simd.vmul(hi[u], qhi), full),
+                        )
+                        T.simd.vsts(yf[token, col], answer, first_lane, dist="ONEPT_B32")
+                for u in T.unroll(4):
+                    col = group * 4 + u
+                    T.simd.vsts(su[col, 0], lo[u])
+                    T.simd.vsts(su[col, 64], hi[u])
         with T.SimtVF(threads=256):
             for t, c in T.Parallel(CT, BV):
                 if t < valid_t:
@@ -563,6 +494,10 @@ def _kda_kernel(
                         T.fill(su, 0.0)
                     elif native_v:
                         T.copy(initial[seq, hv, voff : voff + valid_v, 0:DK], su[0:valid_v, 0:DK])
+                    elif VECTOR:
+                        with T.SimtVF(threads=256):
+                            for j, c in T.Parallel(DK, BV):
+                                su[c, j] = initial[seq, hv, j, voff + c]
                     elif STATE_DMA:
                         T.copy(initial[seq, hv, 0:DK, voff : voff + valid_v], su[0:DK, 0:valid_v])
                     else:
@@ -606,187 +541,35 @@ def _kda_kernel(
                             if tile_flag[0] == 0.0:
                                 advance_vector(su, nq, nk, ng, strength, vu, yf, yu, valid_t)
                             else:
-                                with T.SimtVF(threads=256):
-                                    tx = T.get_thread_binding()
-                                    lane = tx % 32
-                                    column = tx // 32 * VPW
-                                    state = T.alloc_local((VPW, RD), "float32")
-                                    unsafe = T.alloc_var("float32", init=0)
-                                    for u in T.unroll(VPW):
-                                        for j in T.unroll(RD):
-                                            state[u, j] = T.float32(0)
-                                            if lane + j * 32 < DK and column + u < valid_v:
-                                                state[u, j] = su[column + u, lane + j * 32]
-                                                if CHECK_RANGE:  # noqa: SIM102
-                                                    if not (T.abs(state[u, j]) <= 1099511627776.0):
-                                                        unsafe = T.float32(1)
-                                    if CHECK_RANGE:
-                                        # Normalized K, beta in [0,1], and decay <= 1 give a
-                                        # contractive homogeneous update. The state column
-                                        # norm grows by at most |v| per token. This range
-                                        # leaves ample FP32 headroom for both dot products.
-                                        for j in T.unroll(T.ceildiv(CT, 32)):
-                                            t = lane + j * 32
-                                            if t < valid_t:
-                                                if safe_token[t] == 0:
-                                                    unsafe = T.float32(1)
-                                                for u in T.unroll(VPW):
-                                                    if column + u < valid_v:  # noqa: SIM102
-                                                        if not (
-                                                            T.abs(
-                                                                T.cast(vu[t, column + u], "float32")
-                                                            )
-                                                            <= 1099511627776.0
-                                                        ):
-                                                            unsafe = T.float32(1)
-                                        if T.warp_reduce_max(unsafe) == 0.0:
-                                            advance(
-                                                state,
-                                                nq,
-                                                nk,
-                                                ng,
-                                                strength,
-                                                qf,
-                                                kf,
-                                                vu,
-                                                yu,
-                                                valid_t,
-                                                valid_v,
-                                                lane,
-                                                column,
-                                                True,
-                                            )
-                                        else:
-                                            advance(
-                                                state,
-                                                nq,
-                                                nk,
-                                                ng,
-                                                strength,
-                                                qf,
-                                                kf,
-                                                vu,
-                                                yu,
-                                                valid_t,
-                                                valid_v,
-                                                lane,
-                                                column,
-                                                False,
-                                            )
-                                    else:
-                                        advance(
-                                            state,
-                                            nq,
-                                            nk,
-                                            ng,
-                                            strength,
-                                            qf,
-                                            kf,
-                                            vu,
-                                            yu,
-                                            valid_t,
-                                            valid_v,
-                                            lane,
-                                            column,
-                                            False,
-                                        )
-                                    for u in T.unroll(VPW):
-                                        for j in T.unroll(RD):
-                                            if lane + j * 32 < DK and column + u < valid_v:
-                                                su[column + u, lane + j * 32] = state[u, j]
+                                advance_simt(
+                                    su,
+                                    nq,
+                                    nk,
+                                    ng,
+                                    strength,
+                                    qf,
+                                    kf,
+                                    vu,
+                                    yu,
+                                    safe_token,
+                                    valid_t,
+                                    valid_v,
+                                )
                         else:
-                            with T.SimtVF(threads=256):
-                                tx = T.get_thread_binding()
-                                lane = tx % 32
-                                column = tx // 32 * VPW
-                                state = T.alloc_local((VPW, RD), "float32")
-                                unsafe = T.alloc_var("float32", init=0)
-                                for u in T.unroll(VPW):
-                                    for j in T.unroll(RD):
-                                        state[u, j] = T.float32(0)
-                                        if lane + j * 32 < DK and column + u < valid_v:
-                                            if native_v:
-                                                state[u, j] = su[column + u, lane + j * 32]
-                                            else:
-                                                state[u, j] = su[lane + j * 32, column + u]
-                                            if CHECK_RANGE:  # noqa: SIM102
-                                                if not (T.abs(state[u, j]) <= 1099511627776.0):
-                                                    unsafe = T.float32(1)
-                                if CHECK_RANGE:
-                                    # Normalized K, beta in [0,1], and decay <= 1 give a
-                                    # contractive homogeneous update. The state column
-                                    # norm grows by at most |v| per token. This range
-                                    # leaves ample FP32 headroom for both dot products.
-                                    for j in T.unroll(T.ceildiv(CT, 32)):
-                                        t = lane + j * 32
-                                        if t < valid_t:
-                                            if safe_token[t] == 0:
-                                                unsafe = T.float32(1)
-                                            for u in T.unroll(VPW):
-                                                if column + u < valid_v:  # noqa: SIM102
-                                                    if not (
-                                                        T.abs(T.cast(vu[t, column + u], "float32"))
-                                                        <= 1099511627776.0
-                                                    ):
-                                                        unsafe = T.float32(1)
-                                    if T.warp_reduce_max(unsafe) == 0.0:
-                                        advance(
-                                            state,
-                                            nq,
-                                            nk,
-                                            ng,
-                                            strength,
-                                            qf,
-                                            kf,
-                                            vu,
-                                            yu,
-                                            valid_t,
-                                            valid_v,
-                                            lane,
-                                            column,
-                                            True,
-                                        )
-                                    else:
-                                        advance(
-                                            state,
-                                            nq,
-                                            nk,
-                                            ng,
-                                            strength,
-                                            qf,
-                                            kf,
-                                            vu,
-                                            yu,
-                                            valid_t,
-                                            valid_v,
-                                            lane,
-                                            column,
-                                            False,
-                                        )
-                                else:
-                                    advance(
-                                        state,
-                                        nq,
-                                        nk,
-                                        ng,
-                                        strength,
-                                        qf,
-                                        kf,
-                                        vu,
-                                        yu,
-                                        valid_t,
-                                        valid_v,
-                                        lane,
-                                        column,
-                                        False,
-                                    )
-                                for u in T.unroll(VPW):
-                                    for j in T.unroll(RD):
-                                        if lane + j * 32 < DK and column + u < valid_v:
-                                            if native_v:
-                                                su[column + u, lane + j * 32] = state[u, j]
-                                            else:
-                                                su[lane + j * 32, column + u] = state[u, j]
+                            advance_simt(
+                                su,
+                                nq,
+                                nk,
+                                ng,
+                                strength,
+                                qf,
+                                kf,
+                                vu,
+                                yu,
+                                safe_token,
+                                valid_t,
+                                valid_v,
+                            )
                         T.copy(
                             yu[0:valid_t, 0:valid_v],
                             output[row, t0 : t0 + valid_t, hv, voff : voff + valid_v],
@@ -796,10 +579,7 @@ def _kda_kernel(
                     elif VECTOR:
                         with T.SimtVF(threads=256):
                             for j, c in T.Parallel(DK, BV):
-                                if vfirst:
-                                    final[seq, hv, voff + c, j] = su[c, j]
-                                else:
-                                    final[seq, hv, j, voff + c] = su[c, j]
+                                final[seq, hv, j, voff + c] = su[c, j]
                     elif STATE_DMA:
                         T.copy(su[0:DK, 0:valid_v], final[seq, hv, 0:DK, voff : voff + valid_v])
                     else:
@@ -814,8 +594,8 @@ def _kda_kernel(
     return kernel
 
 
-def run(call, q, k, v, g, beta, h0, a_log, dt_bias, offsets):
-    """Run the fused path on the key-major, 128-wide state."""
+def run(call, q, k, v, g, beta, h0, a_log, dt_bias, offsets, vector_cores):
+    """Run the fused path on supported 128-wide state layouts."""
     if offsets is None:
         offsets = torch.empty(call.sequences + 1, device=q.device, dtype=torch.int64)
     output = torch.empty_like(v)
@@ -839,5 +619,6 @@ def run(call, q, k, v, g, beta, h0, a_log, dt_bias, offsets):
         call.beta_sigmoid,
         call.allow_neg_eigval,
         call.scale,
+        vector_cores,
     )(q, k, v, g, beta, h0, offsets, a_log, dt_bias, output, final)
     return output, final
