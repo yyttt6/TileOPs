@@ -819,6 +819,11 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
     # streaming slots independent of the pinned prefix.
     same_head = partial and num_heads == num_cores
     share_kv = same_head and group == 4
+    # A pair of PV tiles can keep the older multiplier live for one extra step.
+    alpha_slots = 2 * pv_lag if share_kv else pv_lag
+    # Keep each tile sum until PV consumes it and the next tile can read
+    # the accumulated denominator. Other paths use one scratch row.
+    sum_slots = alpha_slots if share_kv else 1
     # The two DMA rings, Q and P leave five 32 KiB tiles for reuse on D128.
     pinned_keys = 2 if share_kv else (4 if same_head else 0)
     pinned_values = 3 if share_kv else 0
@@ -860,6 +865,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
             b16 = S.pset(16, "PAT_VL128")
             ss = sequence % 3
             ts = task % pv_lag
+            sum_base = sequence % sum_slots * ROWS
             dst = S.make_ubuf_ptr(
                 T.access_ptr(prob[sequence % 2, 0, 0], "w", ROWS + 1, BC), out_dtype
             )
@@ -972,7 +978,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     x10 = S.vmuls(x10, T.float32(scale), full)
                     x11 = S.vmuls(x11, T.float32(scale), full)
                     sum0 = S.vcadd(S.vadd(e00, e01, full), full)
-                    S.vsts(row_sum[r], sum0, one, "ONEPT_B32")
+                    S.vsts(row_sum[sum_base + r], sum0, one, "ONEPT_B32")
                     e10 = S.vexpdif(x10, m1, full)
                     e11 = S.vexpdif(x11, m1, full)
                     even0 = S.vcvt(e00, out_dtype, full, sat=False, part=0)
@@ -988,7 +994,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         update=True,
                     )
                     sum1 = S.vcadd(S.vadd(e10, e11, full), full)
-                    S.vsts(row_sum[r + 1], sum1, one, "ONEPT_B32")
+                    S.vsts(row_sum[sum_base + r + 1], sum1, one, "ONEPT_B32")
                     even1 = S.vcvt(e10, out_dtype, full, sat=False, part=0)
                     odd1 = S.vcvt(e11, out_dtype, full, sat=False, part=1)
                     bits1 = S.vor(  # codespell:ignore vor
@@ -1018,8 +1024,8 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                     e11 = S.vexpdif(x11, m1, full)
                     sum0 = S.vcadd(S.vadd(e00, e01, full), full)
                     sum1 = S.vcadd(S.vadd(e10, e11, full), full)
-                    S.vsts(row_sum[r], sum0, one, "ONEPT_B32")
-                    S.vsts(row_sum[r + 1], sum1, one, "ONEPT_B32")
+                    S.vsts(row_sum[sum_base + r], sum0, one, "ONEPT_B32")
+                    S.vsts(row_sum[sum_base + r + 1], sum1, one, "ONEPT_B32")
                     even0 = S.vcvt(e00, out_dtype, full, sat=False, part=0)
                     even1 = S.vcvt(e10, out_dtype, full, sat=False, part=0)
                     odd0 = S.vcvt(e01, out_dtype, full, sat=False, part=1)
@@ -1044,21 +1050,27 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         b16,
                         update=True,
                     )
-            S.mem_bar("VST_VLD")
-            if first:
-                S.vsts(denominator[ts, 0], S.vld(row_sum[0], "NORM"), full, "NORM_B32")
+            if share_kv:
+                if not first:
+                    S.vsts(alpha[sequence % alpha_slots, 0], rescale[0], full, "NORM_B32")
             else:
-                if VECTOR_UPDATE:
-                    a = rescale[0]
+                S.mem_bar("VST_VLD")
+                if first:
+                    S.vsts(denominator[ts, 0], S.vld(row_sum[0], "NORM"), full, "NORM_B32")
                 else:
-                    a = S.vexpdif(S.vld(old_max[0], "NORM"), S.vld(maximum[ts, 0], "NORM"), full)
-                S.vsts(alpha[sequence % pv_lag, 0], a, full, "NORM_B32")
-                updated = S.vadd(
-                    S.vmul(S.vld(denominator[ts, 0], "NORM"), a, full),
-                    S.vld(row_sum[0], "NORM"),
-                    full,
-                )
-                S.vsts(denominator[ts, 0], updated, full, "NORM_B32")
+                    if VECTOR_UPDATE:
+                        a = rescale[0]
+                    else:
+                        a = S.vexpdif(
+                            S.vld(old_max[0], "NORM"), S.vld(maximum[ts, 0], "NORM"), full
+                        )
+                    S.vsts(alpha[sequence % alpha_slots, 0], a, full, "NORM_B32")
+                    updated = S.vadd(
+                        S.vmul(S.vld(denominator[ts, 0], "NORM"), a, full),
+                        S.vld(row_sum[0], "NORM"),
+                        full,
+                    )
+                    S.vsts(denominator[ts, 0], updated, full, "NORM_B32")
 
     @T.macro
     def diagonal_softmax(
@@ -1087,6 +1099,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
             neg = S.vdup(T.float32(float("-inf")), "float32", full)
             ss = sequence % 3
             ts = task % pv_lag
+            sum_base = sequence % sum_slots * ROWS
             dst = S.make_ubuf_ptr(
                 T.access_ptr(prob[sequence % 2, 0, 0], "w", ROWS + 1, BC), out_dtype
             )
@@ -1116,7 +1129,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         m = S.vdupv(peak, full)
                         e = S.vexpdif(x, m, full)
                         total = S.vcadd(e, full)
-                        S.vsts(row_sum[r], total, one, "ONEPT_B32")
+                        S.vsts(row_sum[sum_base + r], total, one, "ONEPT_B32")
                         lo = S.vcvt(e, out_dtype, full, sat=False, part=0)
                         bits = S.vpack(T.reinterpret(lo, "uint32x64"), 0)
                         values = T.reinterpret(bits, f"{out_dtype}x128")
@@ -1154,7 +1167,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         even = S.vexpdif(even, m, full)
                         odd = S.vexpdif(odd, m, full)
                         total = S.vcadd(S.vadd(even, odd, full), full)
-                        S.vsts(row_sum[r], total, one, "ONEPT_B32")
+                        S.vsts(row_sum[sum_base + r], total, one, "ONEPT_B32")
                         lo = S.vcvt(even, out_dtype, full, sat=False, part=0)
                         hi = S.vcvt(odd, out_dtype, full, sat=False, part=1)
                         bits = S.vor(  # codespell:ignore vor
@@ -1167,12 +1180,14 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         else:
                             dst_hi = S.vsstb(values, dst_hi, stride, b16, update=True)
             S.mem_bar("VST_VLD")
-            sums = S.vld(row_sum[0], "NORM")
             if not first:
                 a = S.vexpdif(saved, S.vld(maximum[ts, 0], "NORM"), full)
-                S.vsts(alpha[sequence % pv_lag, 0], a, full, "NORM_B32")
-                sums = S.vadd(S.vmul(S.vld(denominator[ts, 0], "NORM"), a, full), sums, full)
-            S.vsts(denominator[ts, 0], sums, full, "NORM_B32")
+                S.vsts(alpha[sequence % alpha_slots, 0], a, full, "NORM_B32")
+            if not share_kv:
+                sums = S.vld(row_sum[0], "NORM")
+                if not first:
+                    sums = S.vadd(S.vmul(S.vld(denominator[ts, 0], "NORM"), a, full), sums, full)
+                S.vsts(denominator[ts, 0], sums, full, "NORM_B32")
 
     last_softmax = diagonal_softmax if packed_d128 else softmax
 
@@ -1190,6 +1205,7 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         sequence,
         first,
         last,
+        pair=False,
     ):
         with T.SimdVF():
             full = S.pset(32, "PAT_ALL")
@@ -1211,9 +1227,36 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                 divisor = S.vadd(S.vmul(d, weight, full), S.vexpdif(sink, merged, full), full)
                 S.vsts(normalizer[0], S.vdiv(weight, divisor, full), full, "NORM_B32")
                 S.mem_bar("VST_VLD")
+            if share_kv:
+                # The first tile already has its row sums in the ring. Advance
+                # the denominator with the same multipliers as the PV accumulator.
+                cur = sequence % sum_slots * ROWS
+                prior = (sequence + sum_slots - 1) % sum_slots * ROWS
+                if not first and not last:
+                    running = S.vld(normalizer[prior], "NORM")
+                    if pair:
+                        older = (sequence + sum_slots - 2) % sum_slots * ROWS
+                        base = S.vld(normalizer[older], "NORM")
+                        scale_prev = S.vld(
+                            alpha[(sequence + alpha_slots - 1) % alpha_slots, 0], "NORM"
+                        )
+                        running = S.vadd(S.vmul(base, scale_prev, full), running, full)
+                    scale_now = S.vld(alpha[sequence % alpha_slots, 0], "NORM")
+                    new_sum = S.vadd(
+                        S.vmul(running, scale_now, full), S.vld(normalizer[cur], "NORM"), full
+                    )
+                    S.vsts(normalizer[cur], new_sum, full, "NORM_B32")
             for r in range(ROWS):
                 if not first:
-                    a = S.vld(alpha[sequence % pv_lag, r], "BRC_B32")
+                    a = S.vld(alpha[sequence % alpha_slots, r], "BRC_B32")
+                if pair:
+                    previous = (sequence + alpha_slots - 1) % alpha_slots
+                    a_prev = S.vld(alpha[previous, r], "BRC_B32")
+                if share_kv and last:
+                    divisor = S.vld(normalizer[cur + r], "BRC_B32")
+                    if not first:
+                        old_sum = S.vld(normalizer[prior + r], "BRC_B32")
+                        divisor = S.vadd(S.vmul(old_sum, a, full), divisor, full)
                 # Reuse the row scaling factor across both D128 vectors.
                 for chunk in T.unroll(D0 // VL, explicit=packed_d128):
                     c = chunk * VL
@@ -1225,6 +1268,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         if packed_d128 or (VECTOR_UPDATE and last):
                             result = S.alloc_local((1,), "float32")
                             result[0] = prev
+                            if pair:
+                                mid = S.vld(pv[(sequence + 1) % 2, r, c], "NORM")
+                                S.vmadd(result[0], a_prev, mid, full)
                             S.vmadd(result[0], a, current, full)
                             updated = result[0]
                         else:
@@ -1233,7 +1279,11 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                         if call.has_sinks:
                             normalized = S.vmul(updated, S.vld(normalizer[r], "BRC_B32"), full)
                         else:
-                            d = S.vld(denominator[task % pv_lag, r], "BRC_B32")
+                            d = (
+                                divisor
+                                if share_kv
+                                else S.vld(denominator[task % pv_lag, r], "BRC_B32")
+                            )
                             normalized = S.vdiv(updated, d, full)
                         bf16 = S.vcvt(normalized, out_dtype, full)
                         S.vsts(output[r, c], bf16, full, "PK_B32")
@@ -1321,9 +1371,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
         pv = T.alloc_shared((3, ROWS, D0), "float32")
         maximum = T.alloc_shared((pv_lag, ROWS), "float32")
         denominator = T.alloc_shared((pv_lag, ROWS), "float32")
-        alpha = T.alloc_shared((pv_lag, ROWS), "float32")
+        alpha = T.alloc_shared((alpha_slots, ROWS), "float32")
         old_max = T.alloc_shared((ROWS,), "float32")
-        row_sum = T.alloc_shared((ROWS,), "float32")
+        row_sum = T.alloc_shared((sum_slots * ROWS,), "float32")
         output = T.alloc_shared((ROWS, D0), out_dtype)
         if call.return_lse:
             row_lse = T.alloc_shared((ROWS,), "float32")
@@ -1715,13 +1765,19 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
             output_task = T.alloc_var("int32", init=0)
             okv = T.alloc_var("int32", init=0)
 
-            # Consume the oldest PV before softmax reuses its alpha slot.
+            # Process PV before softmax reuses its statistics. A held tile
+            # keeps its multiplier and row sum until the next PV arrives.
             # Separate Q-task cursors keep the previous denominator live.
             for step in T.serial(total + pv_lag):
                 if step >= pv_lag:
                     g = step - pv_lag
                     tile = output_task * num_cores + cid
-                    last = okv == visible_tiles(tile, M_TILES, PREFIX, delta, kv_len) - 1
+                    columns = visible_tiles(tile, M_TILES, PREFIX, delta, kv_len)
+                    last = okv == columns - 1
+                    # Combine interior tiles in pairs so each pair reads and writes
+                    # the running output once. Leave the last tile for normalization.
+                    hold = share_kv and okv % 2 == 0 and okv + 2 < columns
+                    combine = share_kv and okv > 1 and okv % 2 == 1 and okv + 1 < columns
                     T.ascend_cross_core_wait_flag(4, "PIPE_V", 9 + g % 2)
                     # A multi-tile row starts with PV itself. Hold the first slot
                     # until the second tile consumes it, avoiding a full UB copy.
@@ -1780,7 +1836,23 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             True,
                             False,
                         )
-                    elif okv != 0:
+                    elif combine:
+                        update_output(
+                            pv,
+                            2,
+                            output,
+                            alpha,
+                            denominator,
+                            maximum,
+                            sink_ub,
+                            row_sum,
+                            output_task,
+                            g,
+                            False,
+                            False,
+                            True,
+                        )
+                    elif okv != 0 and not hold:
                         update_output(
                             pv,
                             prior_slot,
@@ -1795,9 +1867,9 @@ def prefill_query_major(call, num_cores, packed=False, partial=False):
                             False,
                             False,
                         )
-                    if partial and okv == 1:
+                    if partial and (okv == 1 or combine):
                         T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + (g + 1) % 2)
-                    if not partial or last or okv != 0:
+                    if not partial or last or (okv != 0 and not hold):
                         T.ascend_cross_core_set_flag(4, "PIPE_V", 3 + g % 2)
                     if last:
                         T.assume(0 <= tile < TASKS)
