@@ -65,6 +65,31 @@ def select_kernel(call, cube_cores):
             return "prefill-query-major", dict(num_cores=cube_cores)
         # The general packing path handles ragged lengths, windows and softcap.
         return "packed-attention", dict(kv_view=False)
+    if (
+        call.is_causal
+        and not call.has_sinks
+        and not call.fuse_rope
+        and not call.softcap
+        and call.dtype == torch.bfloat16
+        and call.window_size_left == call.window_size_right == -1
+        and (call.batch, call.heads, call.heads_kv) == (1, 32, 8)
+    ):
+        if not call.is_fp8 and (call.max_seqlen_q, call.seqlen_kv, call.dim) == (512, 512, 64):
+            return "prefill-query-major", dict(num_cores=cube_cores)
+        if (
+            call.is_fp8
+            and (call.max_seqlen_q, call.seqlen_kv, call.dim) == (1, 4096, 128)
+            and cube_cores == 32
+        ):
+            return "decode-multibuffer", dict(
+                query_block=32,
+                kv_block=128,
+                l0_k=128,
+                splits=4,
+                grid_fuse=True,
+                fuse_output=False,
+                cores=32,
+            )
     if call.max_seqlen_q == 1:
         return select_decode(call, cube_cores)
     if call.has_sinks:
@@ -2377,7 +2402,7 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
         if variant == "decode-multibuffer":
             assert options["fuse_output"] or self.grid_fused
             self.fused = tilelang.compile(
-                decode_multibuffer(call, **options),
+                decode_multibuffer(replace(call, is_fp8=False) if call.is_fp8 else call, **options),
                 target="ascend",
                 # Allocate scratch tensors with the output, then execute one
                 # kernel containing both split attention and normalization.
@@ -2424,6 +2449,12 @@ class AscendGQADenseKernel(Kernel, GQADenseFwdInterface):
         if variant == "decode-multibuffer":
             if call.has_sinks:
                 return self.fused(q, k, v, sinks)
+            if call.is_fp8:
+                # The FP8 scales index KV heads, including the scale shared
+                # by each group of four query heads.
+                q = (q.float() * q_scale.repeat_interleave(4, 1)[:, None, :, None]).bfloat16()
+                k = (k.float() * k_scale[:, None, :, None]).bfloat16()
+                v = (v.float() * v_scale[:, None, :, None]).bfloat16()
             result = self.fused(q, k, v)
             return result[-1] if self.grid_fused else result
         if variant == "prefill-preprocess" and call.has_sinks:

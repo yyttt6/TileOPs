@@ -23,6 +23,8 @@ class FP8QuantCall(CallSpec):
     kv_group: int = 0
     index_dim: int = 0
     dtype: Optional[torch.dtype] = None
+    group_eps: Optional[float] = None
+    power_of_two: bool = False
 
 
 class FP8QuantFwdInterface(KernelInterface):

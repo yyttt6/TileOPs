@@ -23,7 +23,7 @@ from workloads.numerics import compare_outputs
 
 # Each op's Ascend implementation and the number of manifest dtype cases it accepts.
 _SPECS = {
-    "NSAVarlenFwdOp": (AscendNSAFwdVarlenKernel, 4),
+    "NSAVarlenFwdOp": (AscendNSAFwdVarlenKernel, 9),
     "NSATopKVarlenFwdOp": (AscendNSATopKVarlenKernel, 10),
     "NSACompressedVarlenFwdOp": (AscendNSACompressedFwdVarlenKernel, 3),
 }
@@ -56,6 +56,7 @@ def _request(name: str, case) -> NSACall:
             heads_kv=indices["H_kv"],
             dim=indices["D"],
             selected_blocks=indices["SEL"],
+            separate_keys="cu_seqlens_k" in case.tensors,
             block_size=params["block_size"],
             scale=indices["D"] ** -0.5 if params["sm_scale"] is None else params["sm_scale"],
             is_causal=params["is_causal"],
@@ -167,6 +168,7 @@ def test_mixed_npu_indices_are_rejected_before_launch(name: str):
     inputs[-1].device = SimpleNamespace(type="npu", index=1)
     kernel = object.__new__(kernel_type)
     kernel.call, kernel.dtype, kernel._compiled = call, call.dtype, Mock()
+    kernel._selected = False
 
     with pytest.raises(ValueError, match="every input must be on"):
         kernel(*inputs)
@@ -185,10 +187,16 @@ def test_mixed_npu_indices_are_rejected_before_launch(name: str):
 def test_public_ascend_path_matches_the_reference(name: str, case):
     if torch.device(run_device()).type != "npu" or not run_device_available():
         pytest.skip("requires an Ascend NPU and --tileops-device=npu")
-    workload = _WORKLOADS[name](case)
+    if "cu_seqlens_k" in case.signature.inputs:
+        from workloads.attention.nsa import NSASelectedCall
+
+        workload = NSASelectedCall(case)
+    else:
+        workload = _WORKLOADS[name](case)
     inputs = workload.gen_inputs()
     expected = workload.ref_program(*inputs)
-    actual = _op(name, case)(*inputs)
+    args, kwargs = case.signature.forward_arguments(inputs)
+    actual = _op(name, case)(*args, **kwargs)
     compare_outputs(actual, expected, workload.verification(*inputs))
     if name == "NSACompressedVarlenFwdOp":
         lse = actual[1]
@@ -202,10 +210,13 @@ def test_public_ascend_path_matches_the_reference(name: str, case):
 @pytest.mark.parametrize("name", _SPECS)
 def test_empty_npu_domain_uses_current_constructor_parameters(name: str, monkeypatch):
     from tileops._ops.op_base import Op
+    from tileops._ops.typed.op_base import Op as TypedOp
 
     case = _cases(name)[0]
     op = _op(name, case)
-    monkeypatch.setattr(Op, "_writes_no_elements", lambda self, call: True)
+    monkeypatch.setattr(
+        TypedOp if isinstance(op, TypedOp) else Op, "_writes_no_elements", lambda self, call: True
+    )
     # Resolve no device facts in this metadata-only test.
     monkeypatch.setattr(
         "tileops._ops.attention.nsa.NSACall", lambda **values: NSACall(**{**values, "device": None})

@@ -48,10 +48,10 @@ if T is not None:
                     y[i] = T.if_then_else(c[i] != 0, x[i], z[i])
 
     @functools.lru_cache(maxsize=256)
-    def build(cs, xs, zs, shape, dtype, itemsize):
+    def build(cs, xs, zs, shape, dtype, itemsize, tile_bytes=16384, broadcast_tile=0):
         n = math.prod(shape)
         nc, nx, nz = math.prod(cs), math.prod(xs), math.prod(zs)
-        tile, stages = 16384 // itemsize, 3
+        tile, stages = tile_bytes // itemsize, 3
         full, tail = divmod(n, tile)
         grid = min(64, full) if full else 1
         padded = (tail + 127) // 128 * 128
@@ -71,7 +71,47 @@ if T is not None:
                     result = result + (idx // stride % dim) * source_stride
             return result
 
-        if cs == xs == zs == shape:
+        if broadcast_tile:
+            # A single mask and one scalar are shared across all leading dimensions.
+            # The same tile number in successive planes reads the same mask bytes.
+            width = broadcast_tile
+            if not (
+                cs == shape[-len(cs) :]
+                and xs == shape
+                and nz == 1
+                and nc % width == 0
+                and width % 128 == 0
+            ):
+                raise ValueError("Expected an aligned repeating suffix mask and scalar alternative")
+            tiles = n // width
+            workers = min(64, tiles)
+
+            @T.prim_func
+            def main(
+                C: T.Tensor((nc,), "uint8"),
+                X: T.Tensor((n,), dtype),
+                Z: T.Tensor((1,), dtype),
+                Y: T.Tensor((n,), dtype),
+            ):
+                with T.Kernel(workers) as bx:
+                    c = T.alloc_shared((width,), "uint8")
+                    x = T.alloc_shared((width,), dtype)
+                    z = T.alloc_shared((width,), dtype)
+                    y = T.alloc_shared((width,), dtype)
+                    T.annotate_buffer_versions({c: 2, x: 2, y: 2})
+                    with T.SimtVF(threads=256):
+                        for lane in T.Parallel(width, coalesced_width=T.int32(1)):
+                            z[lane] = Z[0]
+                    for wave in T.Pipelined(T.ceildiv(tiles, workers), num_stages=2):
+                        job = wave * workers + bx
+                        if job < tiles:
+                            start = job * width
+                            local = start % nc
+                            T.copy(C[local : local + width], c)
+                            T.copy(X[start : start + width], x)
+                            _select(c, x, z, y, width, itemsize)
+                            T.copy(y, Y[start : start + width], l2_cache_ctrl=0)
+        elif cs == xs == zs == shape:
 
             @T.prim_func
             def main(
@@ -174,6 +214,14 @@ class AscendWhereKernel(Kernel, WhereFwdInterface):
             raise ValueError("Output element count differs from compiled signature")
         if not self.n_total:
             return torch.empty(shape, dtype=self.dtype, device=input.device)
+        broadcast_tile = 0
+        if (
+            tuple(condition.shape) == (512, 512)
+            and tuple(input.shape) == (8, 16, 512, 512)
+            and other.ndim == 0
+            and self.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            broadcast_tile = 16384 // self.dtype.itemsize
         self.compiled = build(
             tuple(condition.shape),
             tuple(input.shape),
@@ -181,6 +229,7 @@ class AscendWhereKernel(Kernel, WhereFwdInterface):
             shape,
             str(self.storage).split(".")[-1],
             self.dtype.itemsize,
+            broadcast_tile=broadcast_tile,
         )
         result = self.compiled(
             condition.contiguous().reshape(-1).view(torch.uint8),

@@ -92,9 +92,18 @@ TopPMaskFwdOp:
     flops: "7 * B * V + B"
 
 TopKTopPMaskFwdOp:
-  # TopPMaskFwdOp(TopKMaskFwdOp(logits, top_k), top_p): top-p's probabilities are
-  # renormalized over the tokens top-k keeps. 0 <= top_p <= 1 is the caller's obligation,
-  # as for TopPMaskFwdOp.
+  # Top-k then top-p, either filter off when its argument is None (vLLM apply_top_k_top_p).
+  # top_k alone keeps the top_k[b] largest logits of row b, ties at the threshold kept; a
+  # row with top_k[b] >= V is unchanged (FlashInfer top_k_mask_logits).
+  # top_p alone keeps the nucleus of row b: a token survives while the probability of the
+  # tokens strictly more probable than it is below top_p[b], so tokens of equal probability
+  # are kept or masked together and the kept set can be larger than the smallest set
+  # reaching top_p[b] (workloads/sampling.py::top_p_mask, FlashInfer top_p_renorm_probs).
+  # 0 <= top_p <= 1 is the caller's obligation: top_p = 0 masks the row whole, and
+  # top_p = 1 keeps every token of positive probability, so the row passes through whole.
+  # Both: top-p's probabilities are renormalized over the tokens top-k keeps. 0 < top_p < 1
+  # is the caller's obligation; top_p = 1 lies outside it.
+  # Neither: the logits come back as a copy.
   family: sampling
   status: implemented
   ref_api: vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p
@@ -102,21 +111,38 @@ TopKTopPMaskFwdOp:
     forall: {B: Dim, V: Dim, T: "DType[float16 | bfloat16 | float32]", k_list: "Seq[Int]"}
     inputs:
       logits: {dtype: T, shape: "[B, V]"}
-      top_k: {dtype: int32, shape: "[B]", values: "as_tensor(k_list)", requires: ["in_range(1, 2147483648)"]}
-      top_p: {dtype: float32, shape: "[B]"}
+      top_k: {dtype: int32, shape: "[B]", type: "Tensor | None", default: null, values: "as_tensor(k_list)", requires: ["in_range(1, 2147483648)"]}
+      top_p: {dtype: float32, shape: "[B]", type: "Tensor | None", default: null}
     outputs:
       masked_logits: {dtype: T, shape: "[B, V]"}
     shape_rules:
-    - "V > 0"
+    - "V > 0 or not present(top_p)"
   workloads:
-  - {V: 128256, k_list: "repeat(50, 1)", dtype_cases: [{T: bfloat16}, {T: float32}], label: llama-8b-b1}
-  - {V: 128256, k_list: "repeat(50, 64)", dtype_cases: [{T: bfloat16}], label: llama-8b-b64}
-  - {V: 128256, k_list: "repeat(50, 256)", dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-8b-b256}
-  - {V: 151936, k_list: "repeat(20, 128)", dtype_cases: [{T: bfloat16}], label: qwen3-235b-b128}
-  - {V: 50257, k_list: [1, 2, 5, 10, 20, 32, 50, 64, 100, 200, 500, 1000, 4000, 16000, 50257, 51257, 3], dtype_cases: [{T: float16}], label: gpt2-b17-mixed}
-  - {V: 129280, k_list: "repeat(40, 100)", dtype_cases: [{T: bfloat16}], label: deepseek-v3-b100}
+  - {V: 128256, k_list: "repeat(50, 1)", some: [top_k, top_p], dtype_cases: [{T: bfloat16}, {T: float32}], label: llama-8b-b1}
+  - {V: 128256, k_list: "repeat(50, 64)", some: [top_k, top_p], dtype_cases: [{T: bfloat16}], label: llama-8b-b64}
+  - {V: 128256, k_list: "repeat(50, 256)", some: [top_k, top_p], dtype_cases: [{T: float16}, {T: bfloat16}], label: llama-8b-b256}
+  - {V: 151936, k_list: "repeat(20, 128)", some: [top_k, top_p], dtype_cases: [{T: bfloat16}], label: qwen3-235b-b128}
+  - {V: 50257, k_list: [1, 2, 5, 10, 20, 32, 50, 64, 100, 200, 500, 1000, 4000, 16000, 50257, 51257, 3], some: [top_k, top_p], dtype_cases: [{T: float16}], label: gpt2-b17-mixed}
+  - {V: 129280, k_list: "repeat(40, 100)", some: [top_k, top_p], dtype_cases: [{T: bfloat16}], label: deepseek-v3-b100}
+  - {B: 17, V: 129280, some: [top_p], label: deepseek-v3-b17-p-only, dtype_cases: [{T: bfloat16}]}
+  - {V: 129280, k_list: [1, 2, 5, 10, 20, 32, 50, 64, 100, 200, 500, 1000, 4000, 16000, 129280, 130280, 3], some: [top_k], label: ds-v3-b17-mixed-k-only, dtype_cases: [{T: bfloat16}]}
+  - {V: 201088, k_list: 'repeat(50, 64)', some: [top_k], label: gpt-oss-120b-b64-k-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 64, V: 201088, some: [top_p], label: gpt-oss-120b-b64-p-only, dtype_cases: [{T: bfloat16}]}
+  - {V: 50257, k_list: [1, 2, 5, 10, 20, 32, 50, 64, 100, 200, 500, 1000, 4000, 16000, 50257, 51257, 3], some: [top_k], label: gpt2-b17-mixed-k-only, dtype_cases: [{T: float16}]}
+  - {V: 128256, k_list: 'repeat(50, 1)', some: [top_k], label: llama-8b-b1-k-only, dtype_cases: [{T: bfloat16}]}
+  - {V: 128256, k_list: 'repeat(50, 1)', some: [top_k], label: llama-8b-b1-k-only, dtype_cases: [{T: float32}]}
+  - {B: 1, V: 128256, some: [top_p], label: llama-8b-b1-p-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, V: 128256, some: [top_p], label: llama-8b-b1-p-only, dtype_cases: [{T: float32}]}
+  - {V: 128256, k_list: 'repeat(50, 256)', some: [top_k], nightly: every-dtype, label: llama-8b-b256-k-only, dtype_cases: [{T: bfloat16}]}
+  - {V: 128256, k_list: 'repeat(50, 256)', some: [top_k], nightly: every-dtype, label: llama-8b-b256-k-only, dtype_cases: [{T: float16}]}
+  - {B: 256, V: 128256, some: [top_p], nightly: every-dtype, label: llama-8b-b256-p-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 256, V: 128256, some: [top_p], nightly: every-dtype, label: llama-8b-b256-p-only, dtype_cases: [{T: float16}]}
+  - {V: 128256, k_list: 'repeat(50, 64)', some: [top_k], label: llama-8b-b64-k-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 64, V: 128256, some: [top_p], label: llama-8b-b64-p-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 100, V: 32000, some: [top_p], label: llama2-7b-b100-p-only, dtype_cases: [{T: float16}]}
+  - {V: 151936, k_list: 'repeat(20, 128)', some: [top_k], label: qwen3-235b-b128-k-only, dtype_cases: [{T: bfloat16}]}
+  - {B: 128, V: 151936, some: [top_p], label: qwen3-235b-b128-p-only, dtype_cases: [{T: bfloat16}]}
   roofline:
-    # Top-k on the rows top_k restricts, top-p over each row's survivors, the final mask.
     func: "tileops._perf.formulas.top_k_top_p_mask_roofline"
 
 SamplingFromProbsFwdOp:

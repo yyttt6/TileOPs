@@ -246,6 +246,7 @@ class DSAPagedCall(CallSpec):
     topk: int = 0
     page_size: int = 0
     sm_scale: Optional[float] = None
+    head_dim_v: int = 512
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,6 +280,7 @@ class NSACall(CallSpec):
     scale: float = 1.0
     is_causal: bool = True
     dtype: Optional[torch.dtype] = None
+    separate_keys: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1122,4 +1124,116 @@ class MLAKVCacheWriteFwdInterface(KernelInterface):
 
         Returns:
             ``None``; the cache is mutated and no other tensor is touched.
+        """
+
+
+@dataclasses.dataclass(frozen=True)
+class ReLUIndexScoresCall(CallSpec):
+    """Unquantized rectified head scores over one key head."""
+
+    batch: int = 0
+    queries: int = 0
+    heads: int = 0
+    dim: int = 0
+    keys: int = 0
+    weighted: bool = False
+
+
+class ReLUIndexScoresFwdInterface(KernelInterface):
+    """BF16 dot products accumulated in FP32, rectified and summed across heads."""
+
+    request = ReLUIndexScoresCall
+
+    @abstractmethod
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        starts: torch.Tensor,
+        ends: torch.Tensor,
+        head_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return fresh FP32 [B, S, N] scores; inputs are read-only and contiguous.
+
+        All tensors are on call.device. q is BF16 [B, S, H, D], k BF16 [B, N, D],
+        starts/ends int32 [B, S]. For each key inside [starts[b,s], ends[b,s]),
+        sum relu(dot(q[b,s,h], k[b,n])) over h, each term times head_weights[b,s,h],
+        FP32 [B, S, H], exactly when call.weighted. Every other slot is -inf, including
+        all slots of an empty or inverted window. B/S/H/D/N are respectively the
+        call's batch/queries/heads/dim/keys. No input is mutated or aliased.
+        """
+
+
+@dataclasses.dataclass(frozen=True)
+class BlockIndexPrepareCall(CallSpec):
+    """Static head geometry; batch, cache capacity and device positions remain dynamic."""
+
+    heads: int = 4
+    dim: int = 128
+    ratio: int = 4
+    table_dtype: torch.dtype = torch.float32
+    rotary_dim: int = 64
+    eps: float = 1e-6
+
+
+class BlockIndexPrepareFwdInterface(KernelInterface):
+    """Prepare queries and completed block keys in place, with fixed-shape device bounds."""
+
+    request = BlockIndexPrepareCall
+
+    @abstractmethod
+    def forward(self, q, raw_key, q_weight, k_weight, positions, cos_sin, raw_ring, block_keys):
+        """All inputs are contiguous on call.device. BF16 q [B,H,D], raw_key [B,D],
+        weights [D], raw_ring [B,C,D], block_keys [B,N,D]; int64 positions [B] and
+        cos_sin [P,R] in call.table_dtype. Mutate only raw_ring and block_keys. Return BF16 q [B,H,D]
+        and int32 starts, ends, tail, each [B,1], with the public op's rounding contract.
+        """
+
+
+@dataclasses.dataclass(frozen=True)
+class FP8LightningIndexQueryCall(CallSpec):
+    """Heads, head width, rotary half width, the weights' dtype and whether the table offset
+    is a tensor; the token count and the table's rows are dynamic in every kernel."""
+
+    heads: int = 0
+    head_dim: int = 0
+    rotary_half: int = 0
+    weights_dtype: torch.dtype = torch.bfloat16
+    offset_tensor: bool = False
+
+
+class FP8LightningIndexQueryFwdInterface(KernelInterface):
+    """The FP8 queries and folded head weights of the lightning indexer."""
+
+    request = FP8LightningIndexQueryCall
+
+    @abstractmethod
+    def forward(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        seqlen_offsets: int | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize each head row of *q*; nothing is written in place.
+
+        Token ``s`` reads table row ``s + seqlen_offsets``. A head row rotates its trailing
+        ``2 * call.rotary_half`` columns by adjacent pairs, takes the Hadamard transform scaled
+        by ``1 / sqrt(call.head_dim)``, is fake-quantized to e2m1 per 32 columns under
+        power-of-two scales, and is quantized to e4m3 under its power-of-two scale, whose
+        product with the row's weight is its folded weight.
+
+        Args:
+            q: bfloat16 ``(S, call.heads, call.head_dim)``, contiguous.
+            weights: ``call.weights_dtype`` ``(S, call.heads)``, contiguous.
+            cos: float32 ``(P, call.rotary_half)``, contiguous.
+            sin: float32 ``(P, call.rotary_half)``, contiguous.
+            seqlen_offsets: An int from 0 to ``P - S``, or int32 ``(1,)`` where
+                ``call.offset_tensor``, a token whose row falls outside the tables reading
+                its nearest row.
+
+        Returns:
+            New contiguous ``(index_q, index_weights)``: float8_e4m3fn shaped as *q* and
+            float32 shaped as *weights*.
         """

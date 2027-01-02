@@ -28,8 +28,12 @@ def test_top_k_top_p_mask_bench(case) -> None:
     }
     apply_top_k_top_p = vllm_op("apply_top_k_top_p", "v1.sample.ops.topk_topp_sampler")
 
-    def vllm_mask(vllm_logits: torch.Tensor, k: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
-        return apply_top_k_top_p(vllm_logits, k.clamp(max=logits.shape[-1]), p).to(logits.dtype)
+    def vllm_mask(
+        vllm_logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+    ) -> torch.Tensor:
+        return apply_top_k_top_p(
+            vllm_logits, None if k is None else k.clamp(max=logits.shape[-1]), p
+        ).to(logits.dtype)
 
     implementations[VLLM_TAG] = private_float32_logits(
         vllm_mask,

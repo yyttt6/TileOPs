@@ -22,7 +22,6 @@ from workloads.quantization.quantize import (
 )
 
 ENTRIES = {
-    "FP8QuantPerTokenGroupFwdOp": Entry(FP8QuantWorkload.from_call),
     "FP8QuantPerBlockFwdOp": Entry(FP8QuantPerBlockWorkload.from_call),
     "INT4QuantPerGroupFwdOp": Entry(INT4QuantPerGroupWorkload.from_call),
     "INT8DequantPerTensorFwdOp": Entry(INT8DequantPerTensorWorkload.from_call),
@@ -38,12 +37,15 @@ ENTRIES = {
 def _quantize_binder(op: Any, case: Any) -> Implementation:
     """The op on private copies of what it writes: ``x`` where it fake-quantizes ``x`` in
     place, otherwise any ``out_q`` the call passes after ``x``."""
+    if "inplace" not in case.arguments:
+        return default_binder(op, case)
     positions = (0,) if case.arguments["inplace"] else range(1, len(case.inputs))
     return private_inputs(default_binder(op, case).run, case.inputs, *positions)
 
 
 ENTRIES.update(
     {
+        "FP8QuantPerTokenGroupFwdOp": Entry(FP8QuantWorkload.from_call, binder=_quantize_binder),
         "FP4QuantPerGroupFwdOp": Entry(FP4QuantWorkload.from_call, binder=_quantize_binder),
     }
 )

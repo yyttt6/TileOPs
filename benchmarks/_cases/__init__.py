@@ -59,6 +59,7 @@ _FAMILIES = (
     "reduction",
     "rope",
     "sampling",
+    "stream",
     "transform",
 )
 

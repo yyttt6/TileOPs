@@ -12,7 +12,10 @@ class FusedTopKWorkload(CallWorkload):
     """Router logits, and the optional bias, of one ``FusedTopKFwdOp`` call."""
 
     def ref_program(
-        self, gating_output: torch.Tensor, correction_bias: torch.Tensor | None = None
+        self,
+        gating_output: torch.Tensor,
+        correction_bias: torch.Tensor | None = None,
+        expert_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Score, select ``top_k`` (on the biased scores when a bias is passed) inside the best
         expert groups, renormalize, scale."""
@@ -26,11 +29,19 @@ class FusedTopKWorkload(CallWorkload):
             p["num_expert_group"],
             p["topk_group"],
             p["routed_scaling_factor"],
+            expert_ids,
         )
 
     def verification(self, *inputs):
         from workloads.numerics import Custom
 
+        if len(inputs) == 3 and inputs[2] is not None:
+
+            def given(got, expected):
+                assert got[1].dtype == torch.int32 and torch.equal(got[1], inputs[2])
+                torch.testing.assert_close(got[0], expected[0], rtol=1e-4, atol=0)
+
+            return Custom(given, "experts in caller order and their weights")
         gating_output, *bias = inputs
         correction_bias = bias[0] if bias else None
         p = self.call.params
@@ -305,6 +316,12 @@ class MoEGroupedGEMMFP8Workload(CallWorkload):
         layout_metadata: torch.Tensor,
     ) -> torch.Tensor:
         """Each operand dequantized in fp32 under its block scales, then the masked GEMM."""
+        if self.call.params["layout"].kind == "contiguous":
+            from workloads.fp8_experts import _ref_moe_grouped_gemm_fp8
+
+            return _ref_moe_grouped_gemm_fp8(
+                a, a_scale, b, b_scale, layout_metadata, self.call.params["layout"]
+            )
         a_f = a.float() * a_scale.repeat_interleave(128, dim=-1)
         b_f = b.float() * b_scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
         return ref_moe_grouped_gemm(
@@ -386,11 +403,16 @@ class MoEExpertMLPWorkload(CallWorkload):
 class MoEPostPermuteWorkload(CallWorkload):
     """Expert outputs, routing weights and inverse indices of one ``MoEPostPermuteFwdOp`` call."""
 
+    def gen_inputs(self):
+        inputs = super().gen_inputs()
+        return inputs if inputs[-1] is not None else inputs[:3]
+
     def ref_program(
         self,
         expert_output: torch.Tensor,
         topk_weights: torch.Tensor,
         inverse_indices: torch.Tensor,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``out[t] = scale * sum_k w[t, k] * rows[inverse[t * K + k]]`` in fp32, then cast."""
         p = self.call.params
@@ -401,6 +423,8 @@ class MoEPostPermuteWorkload(CallWorkload):
         if p["epilogue"] is not None:
             out = out * p["epilogue"].routed_scaling_factor
         dtype = expert_output.dtype if p["out_dtype"] is None else getattr(torch, p["out_dtype"])
+        if residual is not None:
+            out = out + residual.float()
         return out.to(dtype)
 
     def verification(self, *inputs):
@@ -567,6 +591,24 @@ def ref_group_scores(select: torch.Tensor, num_groups: int, biased: bool) -> tor
     return grouped.max(dim=-1).values
 
 
+def ref_router_scores(gating_output: torch.Tensor, scoring_func: str) -> torch.Tensor:
+    """The float32 scores of router logits: softmax, sigmoid or ``sqrt(softplus(x))``. A
+    sigmoid score below the normal float32 range is 0, as FusedTopKFwdOp declares."""
+    logits = gating_output.float()
+    if scoring_func == "softmax":
+        return logits.softmax(-1)
+    if scoring_func == "sigmoid":
+        scores = logits.sigmoid()
+        return scores
+    return torch.nn.functional.softplus(logits).sqrt()
+
+
+def _topk_weights(scores: torch.Tensor, ids: torch.Tensor, renormalize: bool) -> torch.Tensor:
+    """The scores of each token's experts *ids*, renormalized to sum to one when asked."""
+    weights = scores.gather(-1, ids.long())
+    return weights / weights.sum(dim=-1, keepdim=True) if renormalize else weights
+
+
 def ref_fused_topk(
     gating_output: torch.Tensor,
     correction_bias: torch.Tensor | None,
@@ -576,15 +618,18 @@ def ref_fused_topk(
     num_expert_group: int = 1,
     topk_group: int = 1,
     routed_scaling_factor: float = 1.0,
+    expert_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score, select ``top_k`` (on the biased scores when a bias is passed), renormalize, scale.
 
     With ``num_expert_group > 1`` the selection is restricted to the ``topk_group`` best groups
     of :func:`ref_group_scores`, ties to the lower group index, as vLLM's ``grouped_topk``
-    torch fallback computes it in float32.
+    torch fallback computes it in float32. ``expert_ids`` replaces the selection.
     """
-    logits = gating_output.float()
-    scores = torch.softmax(logits, dim=-1) if scoring_func == "softmax" else logits.sigmoid()
+    scores = ref_router_scores(gating_output, scoring_func)
+    if expert_ids is not None:
+        weights = _topk_weights(scores, expert_ids, renormalize)
+        return weights * routed_scaling_factor, expert_ids.clone()
     select = scores if correction_bias is None else scores + correction_bias
     if num_expert_group > 1:
         group_scores = ref_group_scores(select, num_expert_group, correction_bias is not None)
@@ -594,9 +639,7 @@ def ref_fused_topk(
         expert_mask = group_mask.repeat_interleave(select.shape[-1] // num_expert_group, dim=-1)
         select = select.masked_fill(~expert_mask, float("-inf"))
     topk_ids = torch.topk(select, top_k, dim=-1, sorted=False).indices
-    topk_weights = scores.gather(1, topk_ids)
-    if renormalize:
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    topk_weights = _topk_weights(scores, topk_ids, renormalize)
     if routed_scaling_factor != 1.0:
         topk_weights = topk_weights * routed_scaling_factor
     return topk_weights, topk_ids.int()
@@ -623,8 +666,7 @@ class _Router:
         num_groups,
         topk_group,
     ):
-        logits = gating_output.float()
-        self.scores = logits.softmax(-1) if scoring_func == "softmax" else logits.sigmoid()
+        self.scores = ref_router_scores(gating_output, scoring_func)
         self.selection = (
             self.scores if correction_bias is None else self.scores + correction_bias.float()
         )
@@ -1112,6 +1154,31 @@ def ref_moe_grouped_gemm_mxfp4(
         return power.masked_fill(exponent == 255, float("nan"))
 
     a_f = a.float() * fp32(a_scale).repeat_interleave(128, dim=-1)
+    if layout.kind == "contiguous" and layout.metadata_kind == "physical_psum":
+        # The largest expert bank has 2**32 logical E2M1 elements. Decode
+        # live experts individually so no full-size integer index is needed.
+        edges = layout_metadata.tolist()
+        output = torch.zeros((a.size(0), b.size(1)), device=a.device, dtype=torch.bfloat16)
+        start = 0
+        for expert, end in enumerate(edges):
+            start = (start + layout.alignment - 1) // layout.alignment * layout.alignment
+            if end > start:
+                scales = fp32(b_scale[expert]).repeat_interleave(32, dim=-1)
+                bank = b[expert]
+                if bank.device.type == "npu":
+                    from workloads.quantization.quantize import _e2m1_values
+
+                    # Use the same lookup-table reference with a device-resident
+                    # int32 mask. uint8 bitwise-and is a CPU task on Ascend 950.
+                    low = bank.int() & 15
+                    high = (bank >> 4).int()
+                    codes = torch.stack((low, high), dim=-1).flatten(-2)
+                    weight = _e2m1_values(codes) * scales
+                else:
+                    weight = unpack_e2m1(bank) * scales
+                output[start:end] = (a_f[start:end] @ weight.T).bfloat16()
+            start = end
+        return output
     b_f = unpack_e2m1(b) * fp32(b_scale).repeat_interleave(32, dim=-1)
     return ref_moe_grouped_gemm(a_f, b_f, layout_metadata, layout, torch.bfloat16)
 
@@ -1150,3 +1217,71 @@ class MoEGroupedGEMMMXFP4Workload(MoEGroupedGEMMFP8Workload):
         return ref_moe_grouped_gemm_mxfp4(
             a, a_scale, b, b_scale, layout_metadata, self.call.params["layout"]
         )
+
+
+class MoEPrePermuteWithScalesWorkload(CallWorkload):
+    """Tight expert rows, including optional FP8 scales and per-route weights."""
+
+    def ref_program(self, hidden_states, local_expert_ids, hidden_scales=None, topk_weights=None):
+        ids = local_expert_ids.cpu().flatten().long()
+        order = torch.argsort(ids, stable=True)
+        groups = self.call.params["num_local_experts"]
+        ends = torch.bincount(ids, minlength=groups).cumsum(0).int()
+        inverse = torch.empty_like(order, dtype=torch.int32)
+        inverse[order] = torch.arange(order.numel(), dtype=torch.int32)
+        tokens = order // local_expert_ids.shape[1]
+
+        def gather(x, rows):
+            return x.cpu().contiguous().view(torch.uint8)[rows].view(x.dtype).to(x.device)
+
+        return (
+            gather(hidden_states, tokens),
+            ends.to(hidden_states.device),
+            inverse.to(hidden_states.device),
+            None if hidden_scales is None else gather(hidden_scales, tokens),
+            None
+            if topk_weights is None
+            else topk_weights.flatten().cpu()[order].to(hidden_states.device),
+        )
+
+    def torch_program(self, hidden_states, local_expert_ids, hidden_scales=None, topk_weights=None):
+        ids = local_expert_ids.flatten()
+        groups = self.call.params["num_local_experts"]
+        order = torch.argsort(ids.float() if groups <= 2**24 else ids)
+        flat = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
+        inverse = torch.empty_like(ids).scatter_(0, order, flat)
+        tokens = order // local_expert_ids.shape[1]
+        counts = ids.new_zeros((groups,)).scatter_add_(0, ids.long(), torch.ones_like(ids))
+        ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
+
+        def rows(x):
+            return x.view(torch.uint8).index_select(0, tokens).view(x.dtype)
+
+        return (
+            rows(hidden_states),
+            ends,
+            inverse,
+            None if hidden_scales is None else rows(hidden_scales),
+            None if topk_weights is None else topk_weights.flatten().index_select(0, order),
+        )
+
+    def verification(self, *inputs):
+        from workloads.numerics import Custom
+
+        ids = inputs[1].flatten().cpu()
+
+        def verify(got, expected):
+            ends, inverse = got[1].cpu(), got[2].cpu()
+            assert torch.equal(ends, expected[1].cpu())
+            assert torch.equal(inverse.sort().values, torch.arange(ids.numel(), dtype=torch.int32))
+            assert torch.equal(torch.searchsorted(ends, inverse, right=True).int(), ids)
+            for i in (0, 3, 4):
+                assert (got[i] is None) == (expected[i] is None)
+                if got[i] is None:
+                    continue
+                assert got[i].shape == expected[i].shape and got[i].dtype == expected[i].dtype
+                actual = got[i].cpu().reshape(ids.numel(), -1).view(torch.uint8)
+                reference = expected[i].cpu().reshape(ids.numel(), -1).view(torch.uint8)
+                assert torch.equal(actual[inverse.long()], reference[expected[2].cpu().long()])
+
+        return Custom(verify, "expert ownership, route bijection and byte-exact gathered payloads")

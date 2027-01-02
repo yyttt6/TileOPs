@@ -6,6 +6,7 @@ from typing import Any
 import torch
 
 from workloads.device import run_device
+from workloads.numerics import Custom, Exact, NegativeControl
 from workloads.workload_base import WorkloadBase
 
 W4A16_GROUP_SIZE = 128
@@ -53,6 +54,8 @@ class GEMMWorkload(WorkloadBase):
     @classmethod
     def from_call(cls, call: Any) -> "GEMMWorkload":
         """The workload of one manifest call of ``GEMMFwdOp``."""
+        if call.present("bias") or call.params.get("out_dtype") or call.params.get("activation"):
+            return ExtendedGEMMWorkload.from_call(call)
         indices = call.indices
         return cls(
             indices["M"],
@@ -254,7 +257,16 @@ class GEMMINT8W8A8Workload(WorkloadBase):
         """
         a, b, a_scale, b_scale = inputs[:4]
         bias = inputs[4] if len(inputs) == 5 else None
-        acc = torch.matmul(a.double(), b.double().T).float()
+        if a.device.type == "npu":
+            # The integer product of each 512-wide slice is within 2**23,
+            # including every partial sum, even with -128 in both inputs.
+            # Sum these exact FP32 products in INT32 before rounding once.
+            total = torch.zeros(a.shape[0], b.shape[0], dtype=torch.int32, device=a.device)
+            for left, right in zip(a.split(512, 1), b.split(512, 1), strict=True):
+                total.add_((left.float() @ right.float().T).int())
+            acc = total.float()
+        else:
+            acc = torch.matmul(a.double(), b.double().T).float()
         out = acc * a_scale * b_scale
         if bias is not None:
             out = out + bias.float()
@@ -454,9 +466,7 @@ class GEMMW4A16Workload(WorkloadBase):
         weight_scale: torch.Tensor,
         weight_zero: torch.Tensor,
     ) -> torch.Tensor:
-        weight = dequantize_row_major_w4a16_weight(
-            packed_weight, weight_scale, weight_zero
-        )
+        weight = dequantize_row_major_w4a16_weight(packed_weight, weight_scale, weight_zero)
         return torch.matmul(activation.float(), weight.T).to(activation.dtype)
 
     def verification(self, *inputs):
@@ -870,7 +880,7 @@ class GroupedGEMMWorkload(WorkloadBase):
     def from_call(cls, call: Any) -> "GroupedGEMMWorkload":
         """The workload of one manifest call of ``GroupedGEMMFwdOp``."""
         indices = call.indices
-        return cls(
+        workload = cls(
             indices["M"],
             indices["G"],
             indices["N"],
@@ -879,6 +889,9 @@ class GroupedGEMMWorkload(WorkloadBase):
             indices["trans_a"],
             indices["trans_b"],
         )
+
+        workload.batch_sizes_list = list(call.metadata_values("batch_sizes"))
+        return workload
 
     def gen_inputs(self) -> tuple[torch.Tensor, ...]:
         batch_sizes_list = self.batch_sizes_list
@@ -1039,3 +1052,243 @@ def w4a16_partition_verification():
     from workloads.numerics import Exact
 
     return Exact(atol=1e-5, rtol=2e-3)
+
+
+def _summation_order_verification(dtype: torch.dtype, length: int):
+    """Tolerances of a product rounded to *dtype* that sums *length* terms per output element.
+
+    A cancelled output keeps only the summation order's error, which grows with *length*. A
+    float32 output of 16-bit products keeps the tensor cores' truncating accumulation, whose
+    error on standard-normal operands grows as ``length ** 1.5``; the bound stays far below
+    the error of rounding to bfloat16.
+    """
+    if dtype == torch.float32:
+        return Exact(atol=max(1e-4, 2e-3 * (length / 2048) ** 1.5), rtol=1e-5)
+    tol = 1e-3 if dtype == torch.float16 else 1.6e-2
+    return Exact(atol=tol * max(1.0, length / 2048), rtol=tol)
+
+
+def dequantize_block_scaled(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """``[B, N, K]`` e4m3 codes, each times its 128x128 block's scale in ``weight_scale``
+    (``[B, ceil(N / 128), K / 128]``), in float32."""
+    n, k = weight.shape[1:]
+    scale = weight_scale.repeat_interleave(128, 1)[:, :n].repeat_interleave(128, 2)[..., :k]
+    return weight.float() * scale
+
+
+def bmm_w8a16_reference(
+    activation: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """The batched W8A16 product: each weight the code times its block's scale.
+
+    Args:
+        activation: ``[B, M, K]`` bfloat16.
+        weight: ``[B, N, K]`` e4m3 codes.
+        weight_scale: ``[B, ceil(N / 128), K / 128]`` float32, one per 128x128 block.
+
+    Returns:
+        ``activation`` times the transpose of :func:`dequantize_block_scaled`'s weight,
+        contracted in float32 and rounded to bfloat16, ``[B, M, N]``.
+    """
+    w = dequantize_block_scaled(weight, weight_scale)
+    return torch.bmm(activation.float(), w.transpose(1, 2)).to(torch.bfloat16)
+
+
+@dataclass(eq=False)
+class BMMW8A16Workload(WorkloadBase):
+    """Batched bfloat16 activations ``[B, M, K]`` against e4m3 weights ``[B, N, K]`` under
+    128x128 block scales ``[B, ceil(N / 128), K / 128]``.
+
+    Activations are standard normal; weights are standard normal samples rounded to e4m3,
+    under power-of-two scales from 2^-12 to 2^-9, the range DeepSeek-V4-Flash's ``wo_a``
+    scales span.
+    """
+
+    batch: int
+    m: int
+    n: int
+    k: int
+
+    @classmethod
+    def from_call(cls, call: Any) -> "BMMW8A16Workload":
+        """The workload of one manifest call of ``BMMW8A16FwdOp``."""
+        indices = call.indices
+        return cls(indices["B"], indices["M"], indices["N"], indices["K"])
+
+    def gen_inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        device = run_device()
+        activation = torch.randn(
+            (self.batch, self.m, self.k),
+            generator=self.rng("activation", device=device),
+            device=device,
+            dtype=torch.float32,
+        ).bfloat16()
+        weight = torch.randn(
+            (self.batch, self.n, self.k),
+            generator=self.rng("weight", device=device),
+            device=device,
+            dtype=torch.float32,
+        ).to(torch.float8_e4m3fn)
+        blocks = (self.batch, -(-self.n // 128), self.k // 128)
+        exponent = torch.randint(
+            -12, -8, blocks, device=device, generator=self.rng("exponent", device=device)
+        )
+        return activation, weight, torch.exp2(exponent.float())
+
+    def ref_program(self, *inputs: torch.Tensor) -> torch.Tensor:
+        return bmm_w8a16_reference(*inputs)
+
+    def verification(self, *inputs):
+        """The unit-scale bounds of a bfloat16 product summing ``k`` terms, the absolute one
+        scaled by 2^-9, the largest block scale ``gen_inputs`` draws, so it follows the
+        outputs' magnitude."""
+        unit = _summation_order_verification(torch.bfloat16, self.k)
+        return Exact(atol=unit.atol * 2**-9, rtol=unit.rtol)
+
+    def torch_program(self, activation, weight, weight_scale):
+        # Dequantization is part of the timed call. Scale each weight block
+        # before contracting the activation with the expanded weights.
+        b, n, k = weight.shape
+        codes = weight.float().view(b, n, k // 128, 128)
+        scales = weight_scale.index_select(1, torch.arange(n, device=weight.device) // 128)
+        full = (codes * scales.unsqueeze(-1)).view(b, n, k)
+        return torch.bmm(activation.float(), full.transpose(1, 2)).bfloat16()
+
+
+@dataclass(eq=False)
+class ExtendedGEMMWorkload(WorkloadBase):
+    m: int
+    n: int
+    k: int
+    dtype: torch.dtype
+    trans_a: bool = False
+    trans_b: bool = False
+    bias: bool = False
+    out_dtype: torch.dtype | None = None
+    activation: str | None = None
+
+    @classmethod
+    def from_call(cls, call: Any) -> "ExtendedGEMMWorkload":
+        """The workload of one manifest call of ``GEMMFwdOp``."""
+        indices = call.indices
+        return cls(
+            indices["M"],
+            indices["N"],
+            indices["K"],
+            getattr(torch, indices["T"]),
+            indices["trans_a"],
+            indices["trans_b"],
+            bias=call.present("bias"),
+            out_dtype=None
+            if call.params["out_dtype"] is None
+            else getattr(torch, call.params["out_dtype"]),
+            activation=call.params["activation"],
+        )
+
+    @property
+    def b_width(self) -> int:
+        """Rows of ``b`` (columns under NN): the gate rows and the up rows under ``activation``."""
+        return 2 * self.n if self.activation else self.n
+
+    def gen_inputs(self) -> tuple[torch.Tensor, ...]:
+        shape_a = (self.k, self.m) if self.trans_a else (self.m, self.k)
+        a = torch.randn(*shape_a, device=run_device(), dtype=self.dtype)
+        shape_b = (self.b_width, self.k) if self.trans_b else (self.k, self.b_width)
+        b = torch.randn(*shape_b, device=run_device(), dtype=self.dtype)
+        if self.bias:
+            return a, b, torch.randn(self.b_width, device=run_device(), dtype=self.dtype)
+        return a, b
+
+    def _gemm(
+        self, a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if self.trans_a:
+            a = a.T
+        if self.trans_b:
+            b = b.T
+        out = torch.matmul(a.float(), b.float())
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(self.out_dtype or a.dtype)
+
+    def ref_program(
+        self, a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        out = self._gemm(a, b, bias)
+        if self.activation is None:
+            return out
+        gate, up = out.chunk(2, dim=-1)
+        return (torch.nn.functional.silu(gate.float()) * up.float()).to(out.dtype)
+
+    def torch_program(
+        self, a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        a, b = a.T if self.trans_a else a, b.T if self.trans_b else b
+        if self.out_dtype is not None:
+            # F.linear on float32-cast operands, as DeepSeek-V4-Flash computes router logits.
+            out = torch.matmul(a.float(), b.float())
+            out = out if bias is None else out + bias.float()
+        else:
+            out = matmul_fp32_reduction(a, b) if bias is None else torch.addmm(bias, a, b)
+        if self.activation is None:
+            return out
+        gate, up = out.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
+    def verification(self, *inputs):
+        gemm = _summation_order_verification(self.out_dtype or self.dtype, self.k)
+        if self.activation is None:
+            return gemm
+
+        def validate(got: torch.Tensor, expected: torch.Tensor) -> None:
+            # Gate and up may each differ from the reference's by the GEMM's tolerance. The
+            # bound is silu's largest change over the gate's interval (its ends, and its
+            # minimum when inside) times |up|, plus |silu(gate)| times up's error, plus the
+            # roundings of silu(gate) and the output; float64 keeps silu of a very negative gate
+            # from flushing to 0.
+            assert got.shape == expected.shape and got.dtype == expected.dtype
+            assert torch.equal(got.isfinite(), expected.isfinite()), "nonfinite mask mismatch"
+            silu, arg_min = torch.nn.functional.silu, -1.27846  # silu's minimum
+            # Below every relative term: the spacing of a subnormal output, and a float32 silu
+            # flushing to 0 once sigmoid(gate) falls under float32's smallest normal.
+            finfo = torch.finfo(expected.dtype)
+            subnormal = finfo.smallest_normal * finfo.eps
+            flush = torch.finfo(torch.float32).smallest_normal
+            out = self._gemm(*inputs).view(-1, 2 * self.n)
+            if out.device.type == "npu":
+                out, expected, got = out.cpu(), expected.cpu(), got.cpu()
+            # Blocks of about 2**20 outputs keep the float64 temporaries near 8 MiB each.
+            rows = max(1, (1 << 20) // max(1, self.n))
+            got, expected = got.reshape(-1, self.n), expected.reshape(-1, self.n)
+            past = 0
+            for start in range(0, out.shape[0], rows):
+                gate, up = out[start : start + rows].double().chunk(2, dim=-1)
+                gate_error = gemm.atol + gemm.rtol * gate.abs()
+                low, high = gate - gate_error, gate + gate_error
+                centre = silu(gate)
+                swing = torch.maximum((silu(low) - centre).abs(), (silu(high) - centre).abs())
+                inside = (low < arg_min) & (high > arg_min)
+                swing = swing.where(
+                    ~inside, swing.maximum((silu(gate.new_tensor(arg_min)) - centre).abs())
+                )
+                target = expected[start : start + rows].double()
+                bound = (
+                    swing * up.abs()
+                    + (centre.abs() + swing) * (gemm.atol + gemm.rtol * up.abs())
+                    + gemm.rtol * target.abs()
+                    + (up.abs() + 1) * (subnormal + flush * gate.abs())
+                )
+                error = (got[start : start + rows].double() - target).abs()
+                past += int((error > bound)[target.isfinite()].sum())
+            assert not past, f"{past} elements past the bound"
+
+        def gate_up_swapped(reference, inputs):
+            a, b, *bias = inputs
+            gate, up = b.chunk(2, dim=0 if self.trans_b else 1)
+            return reference(a, torch.cat((up, gate), dim=0 if self.trans_b else 1), *bias)
+
+        return Custom(
+            validate,
+            "gate and up errors carried through silu(gate) * up",
+            controls=(NegativeControl("gate-up-swapped", gate_up_swapped),),
+        )

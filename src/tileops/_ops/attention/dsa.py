@@ -20,13 +20,14 @@ from tileops._kernels.attention.call_spec import (
 from tileops._kernels.attention.dsa.paged_mma import DSAPagedMMAKernel
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op as TypedOp
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
 __all__ = ["DSADenseFwdOp", "DSAPagedFwdOp", "DSASeparateKVFwdOp"]
 
 
-class DSADenseFwdOp(Op):
+class DSADenseFwdOp(TypedOp):
     """DeepSeek Sparse Attention (DSA) decode.
 
     This operation is part of a sparse attention mechanism, designed for use in decoding
@@ -120,7 +121,14 @@ class DSADenseFwdOp(Op):
             device=q.device,
         )
 
-    def forward(self, q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        attn_sink: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         Performs the forward pass of the sparse attention operation.
 
@@ -137,6 +145,8 @@ class DSADenseFwdOp(Op):
         """
         inputs = (q, kv, indices)
         kernel = self.kernel_for("dsa_decode", lambda: self._dsa_decode_call(q, kv, indices))
+        if attn_sink is not None:
+            return kernel(*inputs, attn_sink)
         return kernel(*inputs)
 
     def roof_key(self) -> str:
@@ -201,7 +211,7 @@ class DSASeparateKVFwdOp(Op):
         return tensor_core_roof(self.last_call.tensors["q"][1])
 
 
-class DSAPagedFwdOp(Op):
+class DSAPagedFwdOp(TypedOp):
     """DeepSeek Sparse Attention (DSA) decode over a paged FP8 latent cache.
 
     Each query row attends to the cache positions ``indices`` names, resolved through the
@@ -224,7 +234,9 @@ class DSAPagedFwdOp(Op):
     }
     interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {"dsa_paged": DSAPagedFwdInterface}
 
-    def __init__(self, sm_scale: Optional[float] = None, *, target: Target = None) -> None:
+    def __init__(
+        self, sm_scale: Optional[float] = None, head_dim_v: int = 512, *, target: Target = None
+    ) -> None:
         """Build the op. Shapes are taken from each call.
 
         Args:
@@ -234,6 +246,7 @@ class DSAPagedFwdOp(Op):
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
         self.sm_scale = sm_scale
+        self.head_dim_v = head_dim_v
         super().__init__(target=target)
 
     def forward(
@@ -243,6 +256,8 @@ class DSAPagedFwdOp(Op):
         block_table: torch.Tensor,
         cache_seqlens: torch.Tensor,
         indices: torch.Tensor,
+        *,
+        attn_sink: torch.Tensor | None = None,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         """Attend each query row to the cache rows its positions resolve to.
 
@@ -258,9 +273,10 @@ class DSAPagedFwdOp(Op):
             ``(batch, heads, seq_len)``, the head-major layout flash-attn returns.
         """
         batch, seq_len, heads, _ = q.shape
-        return self.kernel_for(
+        kernel = self.kernel_for(
             "dsa_paged",
             lambda: DSAPagedCall(
+                head_dim_v=self.head_dim_v,
                 batch=batch,
                 seq_len=seq_len,
                 heads=heads,
@@ -269,7 +285,11 @@ class DSAPagedFwdOp(Op):
                 sm_scale=self.sm_scale,
                 device=q.device,
             ),
-        )(q, kv_cache, block_table, cache_seqlens, indices)
+        )
+        inputs = (q, kv_cache, block_table, cache_seqlens, indices)
+        if attn_sink is not None:
+            return kernel(*inputs, attn_sink)
+        return kernel(*inputs)
 
     def roof_key(self) -> str:
         """FLOPs are bfloat16 matmul contractions; priced on tensor cores."""

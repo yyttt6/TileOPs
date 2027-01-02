@@ -99,6 +99,23 @@ def _bench_rope(op_cls, case: bench.Case) -> None:
     """Check and time the rotation using this variant's independent frequency tables."""
     params = case.arguments
     op = op_cls(**params)
+    if "head_size" in params:
+        programs = {"torch-ref": case.torch, TORCH_COMPILE_TAG: compiled_reference(case.torch)}
+        if params.get("inplace"):
+            programs = {
+                name: private_inputs(fn, case.inputs, 1, 2) for name, fn in programs.items()
+            }
+            rot = vllm_op("rotary_embedding")
+            cache = torch.cat(case.workload.tables, -1)
+
+            def vllm_positions(positions, q, k, offsets=None):
+                ids = positions if offsets is None else positions + offsets
+                rot(ids.long(), q, k, params["head_size"], cache, params["is_neox_style"])
+                return q, k
+
+            programs[VLLM_TAG] = private_inputs(vllm_positions, case.inputs, 1, 2)
+        bench.Runner(op, case).compare(programs)
+        return
     (x,) = case.inputs
     input_layout = params["input_layout"]
     seq_len = x.shape[0] if input_layout == "1d" else x.shape[1]

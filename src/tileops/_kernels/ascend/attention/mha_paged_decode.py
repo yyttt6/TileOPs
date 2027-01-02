@@ -757,8 +757,8 @@ class AscendMHAPagedDecodeKernel(Kernel, MHAPagedDecodeFwdInterface):
 
     @classmethod
     def refusal(cls, call: AttentionCall) -> str | None:
-        if call.heads != call.heads_kv or call.dim not in (64, 128):
-            return "requires equal query and KV heads and dimension 64 or 128"
+        if call.heads != call.heads_kv or call.dim not in (64, 80, 128, 256):
+            return "requires equal query and KV heads and dimension 64, 80, 128 or 256"
         if call.dtype not in (torch.float16, torch.bfloat16) or call.cache_dtype != call.dtype:
             return "requires matching FP16 or BF16 query and cache"
         if call.page_size <= 0 or call.page_size % 16 or call.seqlen_kv % call.page_size:

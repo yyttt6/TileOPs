@@ -2209,6 +2209,27 @@ def _make_epilogue(m: int, n: int, out_dtype: str, has_bias: bool, has_scale: bo
     )
 
 
+_SPLIT_TILES = {
+    (8, 4096, 512, (8, 4), (32, 4)): (16, 128, 128),
+    (8, 4096, 12288, (8, 96), (32, 96)): (16, 128, 128),
+    (16, 1280, 8192, (1, 1), (1, 1)): (16, 128, 128),
+    (16, 4096, 4096, (16, 32), (32, 32)): (16, 128, 128),
+    (512, 512, 4096, (512, 32), (4, 32)): (128, 128, 128),
+    (512, 1024, 4096, (512, 32), (8, 32)): (128, 256, 64),
+}
+
+
+@functools.lru_cache(maxsize=32)
+def _split_product(m, n, k, tile, per_tensor):
+    # Per-tensor scaling follows the FP8 product. For block scales the
+    # separate input folds feed the 16-bit product with a fused final cast.
+    args = (m, n, k, *tile, 2, 32)
+    program = _fp8_program(*args) if per_tensor else _gemm16_program(*args, "bfloat16")
+    return tilelang.compile(
+        program, target="ascend", out_idx=-1, pass_configs={"tl.enable_fast_math": False}
+    )
+
+
 class AscendGEMMFP8Kernel(Kernel, GEMMFP8FwdInterface):
     """FP8 NT matmul on the Ascend 950 matrix unit.
 
@@ -2245,6 +2266,20 @@ class AscendGEMMFP8Kernel(Kernel, GEMMFP8FwdInterface):
         self._per_tensor = per_tensor
         self._scale_grid = None
         self._joint_grid = None
+        key = call.m, call.n, call.k, tuple(call.scale_a_shape), tuple(call.scale_b_shape)
+        tile = _SPLIT_TILES.get(key)
+        if cubes == 32 and not call.has_bias and out_dtype == "bfloat16" and tile is not None:
+            self._single_row = False
+            self._block_mixed = False
+            self._gemm = _split_product(call.m, call.n, call.k, tile, per_tensor)
+            if per_tensor:
+                self._epilogue = _make_epilogue(call.m, call.n, out_dtype, False)
+            else:
+                self._fold_a = _make_fold(call.m, call.k, call.m, 1)
+                self._fold_b = _make_fold(call.n, call.k, (call.n + 127) // 128, 128)
+                self._fused_cast = True
+                self._epilogue = None
+            return
         tile_n = (
             _gemv_tile(call.n, call.k, per_tensor, call.scale_b_shape[0] == call.n)
             if call.m == 1

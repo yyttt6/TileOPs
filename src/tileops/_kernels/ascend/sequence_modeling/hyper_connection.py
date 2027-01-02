@@ -59,10 +59,29 @@ def _mix(rows, streams, channels, mix_dtype, post):
     return tilelang.compile(main, target="ascend", out_idx=[4])
 
 
-def _project(residual, fn, eps):
+_POST_PRE_TILES = {(1, "bfloat16"), (4096, "float32"), (1, "float32")}
+
+
+def _project(residual, fn, eps, *, mix_dtype=None):
     n, c = residual.shape[-2:]
     rows = residual.numel() // (n * c)
     values = residual.contiguous().view(rows, n * c)
+    if (n, c) == (4, 4096) and (rows, mix_dtype) in _POST_PRE_TILES:
+        if rows >= 32:
+            from tileops._kernels.ascend.gemm.dense_product import contract
+
+            promoted = values.float()
+            program = contract(1, rows, fn.shape[0], n * c, 128, 32, 64, "float32")
+            dots = program(promoted[None], fn.contiguous()[None])[0]
+            return values.view(rows, n, c), dots * torch.rsqrt(
+                promoted.square().mean(-1, keepdim=True) + eps
+            )
+        parts = _projection(rows, n * c, fn.shape[0], "bfloat16", chunk=128)(
+            fn.T.contiguous(), values
+        )
+        summed = parts.sum(1)
+        logits = summed[:, :-1] * torch.rsqrt(summed[:, -1:] / (n * c) + eps)
+        return values.view(rows, n, c), logits
     if rows >= 32:
         # Bound intermediate storage for long prefills; the projection and inverse
         # RMS share the same promoted input, with no change to the stream mixtures.
@@ -213,6 +232,7 @@ class AscendHyperConnectionHeadKernel(Kernel, HyperConnectionHeadFwdInterface):
 
 
 class AscendHyperConnectionPreKernel(Kernel, HyperConnectionPreFwdInterface):
+    post_pre_dtype = None
     devices = frozenset({"npu"})
     supported_archs = None
 
@@ -223,7 +243,8 @@ class AscendHyperConnectionPreKernel(Kernel, HyperConnectionPreFwdInterface):
     def forward(self, residual, fn, hc_scale, hc_base):
         n = self.call.n
         leading = residual.shape[:-2]
-        flat, logits = _project(residual, fn, self.call.rms_eps)
+        # Only the combined post/pre op requests these measured projections.
+        flat, logits = _project(residual, fn, self.call.rms_eps, mix_dtype=self.post_pre_dtype)
         pre = torch.sigmoid(logits[:, :n] * hc_scale[:1] + hc_base[:n]) + self.call.hc_pre_eps
         post = torch.sigmoid(logits[:, n : 2 * n] * hc_scale[1:2] + hc_base[n : 2 * n])
         matrix = (logits[:, 2 * n :] * hc_scale[2:] + hc_base[2 * n :]).view(-1, n, n)

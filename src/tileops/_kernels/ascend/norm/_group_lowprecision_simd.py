@@ -10,14 +10,21 @@ from tileops._kernels.ascend.norm import _group_lowprecision_resident as fallbac
 
 
 @functools.lru_cache(maxsize=128)
-def build_simd(batch, channels, spatial, groups, dtype, eps, weighted, biased):
+def build_simd(batch, channels, spatial, groups, dtype, eps, weighted, biased, resident=False):
     cpg = channels // groups
     m = batch * groups
     n = cpg * spatial
     pitch = n + 128
     blocks = min(64, m)
-    assert n % 128 == 0 and spatial % 16 == 0 and 8 * pitch + 12 * channels < 208 * 1024
+    assert (
+        n % 128 == 0
+        and spatial % 16 == 0
+        and (2 if resident else 8) * pitch + 12 * channels < 208 * 1024
+    )
     zero_inverse = 1.0 / math.sqrt(eps)
+
+    def scan(steps):
+        return T.serial(steps) if resident else T.Pipelined(steps, num_stages=2)
 
     @T.prim_func
     def main(
@@ -28,12 +35,18 @@ def build_simd(batch, channels, spatial, groups, dtype, eps, weighted, biased):
     ):
         with T.Kernel(blocks) as bx:
             x = T.alloc_shared((pitch,), dtype)
-            y = T.alloc_shared((pitch,), dtype)
+            # Once the row statistics are complete, each affine output can
+            # overwrite its own input vector in UB on the resident path.
+            if not resident:
+                y = T.alloc_shared((pitch,), dtype)
             w = T.alloc_shared((channels,), dtype)
             b = T.alloc_shared((channels,), dtype)
             wf = T.alloc_shared((channels,), "float32")
             bf = T.alloc_shared((channels,), "float32")
-            T.annotate_buffer_versions({x: 2, y: 2})
+            if resident:
+                T.annotate_buffer_versions({x: 1})
+            else:
+                T.annotate_buffer_versions({x: 2, y: 2})
             if weighted:
                 T.copy(W[:channels], w[:channels])
             if biased:
@@ -44,7 +57,7 @@ def build_simd(batch, channels, spatial, groups, dtype, eps, weighted, biased):
                         wf[c] = T.cast(w[c], "float32")
                     if biased:
                         bf[c] = T.cast(b[c], "float32")
-            for step in T.Pipelined((m + blocks - 1) // blocks, num_stages=2):
+            for step in scan((m + blocks - 1) // blocks):
                 row = step * blocks + bx
                 if row < m:
                     T.copy(X[row, :n], x[:n])
@@ -131,12 +144,22 @@ def build_simd(batch, channels, spatial, groups, dtype, eps, weighted, biased):
                                     T.reinterpret(odd_out, "uint16x128"),
                                     narrow,
                                 )
-                                T.simd.vsts(
-                                    y[c * spatial + i * 128],
-                                    T.reinterpret(merged, dtype + "x128"),
-                                    narrow_tail,
-                                )
-                    T.copy(y[:n], Y[row, :n])
+                                if resident:
+                                    T.simd.vsts(
+                                        x[c * spatial + i * 128],
+                                        T.reinterpret(merged, dtype + "x128"),
+                                        narrow_tail,
+                                    )
+                                else:
+                                    T.simd.vsts(
+                                        y[c * spatial + i * 128],
+                                        T.reinterpret(merged, dtype + "x128"),
+                                        narrow_tail,
+                                    )
+                    if resident:
+                        T.copy(x[:n], Y[row, :n])
+                    else:
+                        T.copy(y[:n], Y[row, :n])
 
     return tilelang.compile(main, target="ascend", out_idx=[3])
 

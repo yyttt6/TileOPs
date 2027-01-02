@@ -466,6 +466,16 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
 
     @classmethod
     def refusal(cls, call: MGroupedGEMMFP8Call) -> str | None:
+        if call.kind == "contiguous":
+            if call.ab_dtype != torch.float8_e4m3fn or call.max_m is not None:
+                return "contiguous experts need E4M3 input rows without a masked slab size"
+            if len(call.a_scale_shape) != 2 or call.a_scale_shape[1] != call.k // 128:
+                return "expected one activation scale per row and 128 input columns"
+            if tuple(call.b_scale_shape) != (call.num_groups, call.n // 128, call.k // 128):
+                return "expected one weight scale per 128 by 128 block"
+            if call.k % 128 or call.n % 256:
+                return "requires whole 128-column scale blocks and paired output panels"
+            return super().refusal(call)
         if call.kind != "masked":
             return f"serves only the masked layout, got {call.kind}"
         if call.ab_dtype is not torch.float8_e4m3fn:
@@ -492,6 +502,8 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
             raise ValueError(reason)
         super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
+        if call.kind == "contiguous":
+            return
         props = torch.npu.get_device_properties(call.device.index if call.device else None)
         blocks = (
             props.cube_core_num
@@ -518,6 +530,11 @@ class AscendMoEGroupedGEMMFP8Kernel(Kernel, MGroupedGEMMFP8FwdInterface):
             layout_metadata=layout_metadata,
             out=out,
         )
+        if c.kind == "contiguous":
+            from tileops._kernels.ascend.moe.fp8_projections import grouped
+
+            result = grouped(a, a_scale, b, b_scale, layout_metadata, c)
+            return result if out is None else out.copy_(result)
         rows = (c.num_groups, c.max_m)
         if a.shape != (*rows, c.k) or a.dtype != c.ab_dtype:
             raise ValueError("a does not match the grouped GEMM specialization")

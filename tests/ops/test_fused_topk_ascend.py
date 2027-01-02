@@ -45,6 +45,7 @@ def _request(case):
         top_k=p["top_k"],
         scoring_func=p["scoring_func"],
         renormalize=p["renormalize"],
+        given_ids="expert_ids" in case.tensors,
         with_correction_bias="correction_bias" in case.tensors,
         num_expert_group=p["num_expert_group"],
         topk_group=p["topk_group"],
@@ -56,7 +57,8 @@ def _request(case):
 @pytest.mark.smoke
 def test_every_manifest_case_is_served():
     cases = _cases()
-    assert len(cases) == 17
+    assert len(cases) == 24
+    assert sum("expert_ids" in case.tensors for case in cases) == 2
     assert issubclass(_KERNEL, FusedTopKFwdInterface)
     for case in cases:
         assert _KERNEL.refusal(_request(case)) is None
@@ -70,7 +72,7 @@ def test_every_manifest_case_is_served():
         {"top_k": 0},
         {"top_k": 385},
         {"dtype": torch.float64},
-        {"scoring_func": "softmax", "with_correction_bias": True},
+        {"scoring_func": "unsupported", "with_correction_bias": True},
         {"num_expert_group": 0},
         {"num_expert_group": 7},
         {"topk_group": 2},
@@ -162,3 +164,19 @@ def test_partial_warp_selects_only_real_experts_with_negative_bias():
         assert row.unique().numel() == 4 and (row // 17).unique().numel() == 1
     selected = logits.sigmoid().gather(1, ids_cpu)
     torch.testing.assert_close(weights.cpu(), selected * (1.5 / selected.sum(dim=1, keepdim=True)))
+
+
+def test_bias_on_softmax_can_steer_selection():
+    call = dataclasses.replace(
+        _request(_cases()[0]), scoring_func="softmax", with_correction_bias=True
+    )
+    assert _KERNEL.refusal(call) is None
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        return
+    x = torch.zeros((call.num_tokens, call.num_experts), device=run_device(), dtype=call.dtype)
+    bias = torch.zeros(call.num_experts, dtype=torch.float32, device=x.device)
+    bias[-call.top_k :] = 10
+    weights, ids = _KERNEL(call)(x, bias)
+    assert (ids >= call.num_experts - call.top_k).all()
+    scale = call.routed_scaling_factor / (call.top_k if call.renormalize else call.num_experts)
+    torch.testing.assert_close(weights, torch.full_like(weights, scale))

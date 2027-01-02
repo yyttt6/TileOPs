@@ -165,7 +165,11 @@ class AscendDSAPagedKernel(Kernel, DSAPagedFwdInterface):
         super().__init__(device_index=call.device.index)
         self.call = call
 
-    def forward(self, q, kv_cache, block_table, cache_seqlens, indices):
+    def forward(self, q, kv_cache, block_table, cache_seqlens, indices, attn_sink=None):
+        if kv_cache.dtype != torch.uint8 or attn_sink is not None:
+            from tileops._kernels.ascend.attention.selected_rows import paged
+
+            return paged(q, kv_cache, block_table, cache_seqlens, indices, attn_sink, self.call)
         b, s, h, d = q.shape
         topk = indices.shape[-1]
         if not b or not s or not h or not topk:

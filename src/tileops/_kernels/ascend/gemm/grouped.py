@@ -30,6 +30,10 @@ _DTYPE_NAMES = {torch.float16: "float16", torch.bfloat16: "bfloat16"}
 # Under NT/NN the tile is the output tile and the K loop runs over ``k``; under TN
 # the tile is the output tile over ``n`` and ``k`` and the K loop runs over the group.
 _CONFIGS: dict[tuple[int, int, int, int, bool, bool], tuple[int, int, int, int, int]] = {
+    # Uneven serving loads. The dynamic row walk includes empty groups.
+    (172, 16, 1536, 2048, False, True): (64, 256, 256, 2, 32),
+    (6843, 16, 2048, 768, False, True): (128, 128, 256, 2, 32),
+    (6843, 16, 1536, 2048, False, True): (128, 128, 256, 2, 32),
     # moe-fwd: 256 rows a group, so one M tile covers the whole group.
     (4096, 16, 4096, 4096, False, True): (256, 256, 256, 2, 32),
     # moe-dgrad: the same tile with the weights stored (k, n).

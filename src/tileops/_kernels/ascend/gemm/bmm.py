@@ -43,6 +43,9 @@ def _make_bmm_kernel(batch: int, m: int, n: int, k: int, dtype: str, device_inde
     """Build (and cache) the persistent batched-GEMM kernel for one ``(batch, m, n, k,
     dtype)`` combination."""
     block_m, block_n, block_k = (_BLOCK_M, _BLOCK_N, _BLOCK_K)
+    if (batch, m, n, k, dtype) == (64, 1, 512, 256, "bfloat16"):
+        # One token per matrix on the decode route.
+        block_m = 16
     m_tiles = -(-m // block_m)
     n_tiles = -(-n // block_n)
     num_k_blocks = -(-k // block_k)

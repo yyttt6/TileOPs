@@ -16,6 +16,7 @@ def main():
         "--run-dir", type=Path, required=True, help="new directory; existing output is never reused"
     )
     parser.add_argument("--owner", required=True)
+    parser.add_argument("--device", type=int, help="Logical device for a per-card host guard")
     parser.add_argument("--wait", type=int, default=600)
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument(
@@ -43,6 +44,7 @@ def main():
         str(args.wait),
         "--timeout",
         str(args.timeout),
+        *(["--device", str(args.device)] if args.device is not None else []),
         "--",
         sys.executable,
         "-m",

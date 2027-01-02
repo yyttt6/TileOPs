@@ -39,6 +39,7 @@ def recurrent(
     offsets,
     lower_bound,
     has_bias,
+    column_tile=0,
 ):
     packed = bool(offsets)
     N = len(offsets) - 1 if packed else B
@@ -47,6 +48,7 @@ def recurrent(
         cols = min(tilelang.next_power_of_2(V), 64 if N * HV < 64 else 128)
     if S == 1 and not packed:
         cols = max(64, cols)
+    cols = column_tile or cols
     kp = tilelang.next_power_of_2(K)
     tiles = (V + cols - 1) // cols
     jobs = N * HV * tiles
@@ -227,6 +229,9 @@ def recurrent(
     return tilelang.compile(main, target="ascend", out_idx=[8, 9])
 
 
+_V_MAJOR_SHAPES = ((1, 4096, 3), (64, 1, 64))
+
+
 class AscendKDAKernel(Kernel, KDAFwdInterface):
     devices: ClassVar[frozenset[str]] = frozenset({"npu"})
 
@@ -272,6 +277,32 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             if dt_bias is not None
             else torch.empty((c.value_heads * c.dim_k,), device=q.device, dtype=torch.float32)
         )
+        v_major_tile = (
+            c.state_v_first
+            and c.dtype == torch.bfloat16
+            and c.heads == 64
+            and c.has_initial_state
+            and not c.gate_in_kernel
+            and (c.batch, c.seq_len, c.sequences) in _V_MAJOR_SHAPES
+        )
+        # For long, bounded raw gates the chunk solve amortizes gate
+        # preparation over the whole head, including the incoming state.
+        chunk_raw = (
+            (c.batch, c.seq_len, c.sequences) == (1, 4096, 1)
+            and not c.varlen
+            and c.dtype == torch.bfloat16
+            and c.heads == c.value_heads == 64
+            and c.dim_k == c.dim_v == 128
+            and c.has_initial_state
+            and not c.state_v_first
+            and c.l2norm
+            and c.scale == c.dim_k**-0.5
+            and c.lower_bound == -5.0
+            and c.gate_in_kernel
+            and c.has_dt_bias
+            and not c.beta_sigmoid
+            and not c.allow_neg_eigval
+        )
         # Keep the tiled path within the profiled layout and parameter range.
         if (
             0 < c.seq_len < 2**31
@@ -283,7 +314,8 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             and c.l2norm
             and c.scale == c.dim_k**-0.5
             and c.lower_bound in (None, -5.0)
-            and not c.state_v_first
+            and (not c.state_v_first or v_major_tile)
+            and not chunk_raw
             and not c.beta_sigmoid
             and not c.allow_neg_eigval
         ):

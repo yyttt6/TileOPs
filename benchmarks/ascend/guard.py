@@ -5,7 +5,10 @@ import json
 import os
 from pathlib import Path
 
-LOCK_PATH = Path("/run/lock/ascend-npu/device-0.lock")
+LOCK_DIR = Path("/run/lock/ascend-npu")
+LOCK_PATH = Path(os.environ.get("NPU_GUARD_LOCK_PATH", LOCK_DIR / "device-0.lock"))
+if LOCK_PATH not in {LOCK_DIR / "device-0.lock", *(LOCK_DIR / f"card-{i}.lock" for i in range(6))}:
+    raise RuntimeError("Invalid NPU guard lock path")
 
 
 def require_reservation() -> dict:

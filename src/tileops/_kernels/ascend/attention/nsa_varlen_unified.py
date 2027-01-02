@@ -467,6 +467,8 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
             call.scale,
             Kernel.dtype_to_str(call.dtype),
         )
+        if call.separate_keys or (call.block_size == 4 and call.dim == 256):
+            return super().refusal(call)
         if profile not in _PROFILES:
             return "requires one of the four declared NSAVarlenFwdOp model profiles"
         if call.batch <= 0 or call.c_seq_len <= 0:
@@ -480,6 +482,9 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
         super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
         self.dtype = call.dtype
+        self._selected = call.separate_keys or (call.block_size == 4 and call.dim == 256)
+        if self._selected:
+            return
         self._compiled = _compile_nsa_varlen_kernel(
             call.heads,
             call.heads_kv,
@@ -501,7 +506,24 @@ class AscendNSAFwdVarlenKernel(Kernel, NSAFwdInterface):
         block_counts: torch.Tensor,
         offsets: torch.Tensor,
         token_indices: torch.Tensor,
+        key_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self._selected:
+            self._require_devices(
+                q=q,
+                k=k,
+                v=v,
+                block_indices=block_indices,
+                block_counts=block_counts,
+                offsets=offsets,
+                token_indices=token_indices,
+                key_offsets=key_offsets,
+            )
+            from tileops._kernels.ascend.attention.selected_rows import nsa
+
+            return nsa(
+                q, k, v, block_indices, block_counts, offsets, token_indices, key_offsets, self.call
+            )
         tokens = q.shape[0]
         batch = offsets.shape[0] - 1
         heads_kv = self.call.heads_kv

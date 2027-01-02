@@ -16,7 +16,7 @@ def _flashmla(case: bench.Case) -> bench.Implementation:
     """
     run = vllm_op("flash_mla_with_kvcache", "v1.attention.ops.flashmla")
     metadata = vllm_op("get_mla_metadata", "v1.attention.ops.flashmla")
-    q, kv_cache, block_table, cache_seqlens, indices = case.inputs
+    q, kv_cache, block_table, cache_seqlens, indices = case.inputs[:5]
     page_size = kv_cache.shape[1]
     pos = indices.long()
     live = (pos >= 0) & (pos < cache_seqlens.long()[:, None, None])
@@ -42,4 +42,10 @@ def _flashmla(case: bench.Case) -> bench.Implementation:
 @pytest.mark.parametrize("case", bench.cases(DSAPagedFwdOp), ids=lambda case: case.id)
 def test_dsa_paged_bench(case) -> None:
     op = DSAPagedFwdOp(**case.arguments)
+    if "attn_sink" in case._call.signature.inputs:
+        programs = {"torch-gather": case.torch}
+        if case.inputs[1].dtype == torch.uint8 and case.inputs[5] is None:
+            programs["flashmla"] = _flashmla(case)
+        bench.Runner(op, case).compare(programs)
+        return
     bench.Runner(op, case).compare({"flashmla": _flashmla(case)})

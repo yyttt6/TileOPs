@@ -33,6 +33,11 @@ def test_moe_pre_permute_bench(case) -> None:
 
 @pytest.mark.parametrize("case", bench.cases(MoEPostPermuteFwdOp), ids=lambda case: case.id)
 def test_moe_post_permute_bench(case) -> None:
+    if len(case.inputs) > 3 or case.arguments.get("out_dtype") not in (None, case.inputs[0].dtype):
+        # vLLM writes the input dtype and does not fuse a residual.
+        op = MoEPostPermuteFwdOp(**case.arguments)
+        bench.Runner(op, case).compare({"torch-ref": case.torch})
+        return
     expert_output, weights, _ = case.inputs
     op = MoEPostPermuteFwdOp(**case.arguments)
     tokens, hidden = weights.shape[0], expert_output.shape[-1]

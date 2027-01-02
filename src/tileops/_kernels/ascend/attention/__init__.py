@@ -1,6 +1,7 @@
 """Ascend attention implementations and registrations."""
 
 from tileops._kernels.ascend.attention import mla_cache_write, paged_cache_write
+from tileops._kernels.ascend.attention.block_index_prepare import AscendBlockIndexPrepareKernel
 from tileops._kernels.ascend.attention.dsa_dense import AscendDSADenseKernel
 from tileops._kernels.ascend.attention.dsa_paged import AscendDSAPagedKernel
 from tileops._kernels.ascend.attention.dsa_separate_kv import AscendDSASeparateKVKernel
@@ -38,9 +39,11 @@ from tileops._kernels.ascend.attention.paged_cache_gather import (
     AscendPagedKVCacheGatherGenericKernel,
     AscendPagedKVCacheGatherKernel,
 )
+from tileops._kernels.ascend.attention.relu_index_scores import AscendReLUIndexScoresKernel
 from tileops._kernels.ascend.attention.topk_select import AscendTopKSelectKernel
 
 __all__ = [
+    "AscendBlockIndexPrepareKernel",
     "AscendDSADenseKernel",
     "AscendDSAPagedKernel",
     "AscendDSASeparateKVKernel",
@@ -64,5 +67,6 @@ __all__ = [
     "AscendNSATopKVarlenKernel",
     "AscendPagedKVCacheGatherGenericKernel",
     "AscendPagedKVCacheGatherKernel",
+    "AscendReLUIndexScoresKernel",
     "AscendTopKSelectKernel",
 ]

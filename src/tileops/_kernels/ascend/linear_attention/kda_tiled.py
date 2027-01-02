@@ -27,6 +27,7 @@ def _kda_kernel(
     beta_sigmoid,
     neg_eigval,
     scale,
+    values_per_warp=0,
 ):
     BK = (DK + 31) // 32 * 32
     RD = BK // 32
@@ -53,6 +54,10 @@ def _kda_kernel(
     )
     if VECTOR:
         VPW = 1
+    # A whole 128-column head fits the long value-major scan. Retain
+    # two owners per head on single-token decode.
+    v_columns = 16 if S == 4096 and B == 1 and N == 3 and HV == 64 and DK == DV == 128 else 8
+    VPW = values_per_warp or (v_columns if vfirst else VPW)
     BV = 8 * VPW
     PV = max(BV, 16)
     VT = (DV + BV - 1) // BV
@@ -65,7 +70,8 @@ def _kda_kernel(
     PREP_WARPS = 1 if CT == 1 else 8
     CHECK_RANGE = norm and abs(scale) <= 1.0
     STATE_DMA = not vfirst and DV % 8 == 0
-    tile_shape = (BV, BK) if VECTOR else (BK, SP)
+    native_v = vfirst and has_state and DK == DV == 128
+    tile_shape = (BV, BK) if VECTOR else ((BV, BK + 8) if native_v else (BK, SP))
     state_shape = (N, HV, DV, DK) if vfirst else (N, HV, DK, DV)
 
     @T.macro
@@ -555,6 +561,8 @@ def _kda_kernel(
                         length = T.cast(offsets[seq + 1], "int32") - first
                     if not has_state:
                         T.fill(su, 0.0)
+                    elif native_v:
+                        T.copy(initial[seq, hv, voff : voff + valid_v, 0:DK], su[0:valid_v, 0:DK])
                     elif STATE_DMA:
                         T.copy(initial[seq, hv, 0:DK, voff : voff + valid_v], su[0:DK, 0:valid_v])
                     else:
@@ -697,7 +705,10 @@ def _kda_kernel(
                                     for j in T.unroll(RD):
                                         state[u, j] = T.float32(0)
                                         if lane + j * 32 < DK and column + u < valid_v:
-                                            state[u, j] = su[lane + j * 32, column + u]
+                                            if native_v:
+                                                state[u, j] = su[column + u, lane + j * 32]
+                                            else:
+                                                state[u, j] = su[lane + j * 32, column + u]
                                             if CHECK_RANGE:  # noqa: SIM102
                                                 if not (T.abs(state[u, j]) <= 1099511627776.0):
                                                     unsafe = T.float32(1)
@@ -772,12 +783,17 @@ def _kda_kernel(
                                 for u in T.unroll(VPW):
                                     for j in T.unroll(RD):
                                         if lane + j * 32 < DK and column + u < valid_v:
-                                            su[lane + j * 32, column + u] = state[u, j]
+                                            if native_v:
+                                                su[column + u, lane + j * 32] = state[u, j]
+                                            else:
+                                                su[lane + j * 32, column + u] = state[u, j]
                         T.copy(
                             yu[0:valid_t, 0:valid_v],
                             output[row, t0 : t0 + valid_t, hv, voff : voff + valid_v],
                         )
-                    if VECTOR:
+                    if native_v:
+                        T.copy(su[0:valid_v, 0:DK], final[seq, hv, voff : voff + valid_v, 0:DK])
+                    elif VECTOR:
                         with T.SimtVF(threads=256):
                             for j, c in T.Parallel(DK, BV):
                                 if vfirst:

@@ -43,4 +43,13 @@ def test_kda_fwd_bench(case) -> None:
         )
         return chunk_kda(q, k, v, g, beta, cu_seqlens_cpu=cu_cpu, safe_gate=safe_gate, **arguments)
 
+    if "state_indices" in case._call.signature.inputs:
+        from benchmarks._cases.linear_attention import private_pool
+        from tileops._ops.linear_attention.state_pool import run_pooled
+
+        bench.Runner(op, case).compare(
+            {"fla": private_pool(lambda *args: run_pooled(fla_fn, *args), case)}
+        )
+        return
+
     bench.Runner(op, case).compare({"fla": fla_fn})

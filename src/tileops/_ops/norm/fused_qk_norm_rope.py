@@ -13,7 +13,7 @@ from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._kernels.norm import FusedQKNormRoPEKernel
 from tileops._kernels.norm.call_spec import FusedQKNormRoPECall, FusedQKNormRoPEFwdInterface
 from tileops._kernels.norm.fused_extended_call_spec import QKNormRoPECall, QKNormRoPEFwdInterface
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["FusedQKNormRoPEFwdOp"]
@@ -55,6 +55,9 @@ class FusedQKNormRoPEFwdOp(Op):
         eps: float = 1e-6,
         rope_layout: str = "neox",
         *,
+        zero_centered: bool = False,
+        mrope_section: list[int] | None = None,
+        mrope_interleaved: bool = False,
         target: Target = None,
     ) -> None:
         """Build the op. The head dim, rotary width, token count and dtypes come with each call.
@@ -67,6 +70,9 @@ class FusedQKNormRoPEFwdOp(Op):
                 layer.
             rope_layout: ``"neox"`` to rotate the halves of the rotary values against each
                 other, ``"interleaved"`` to rotate adjacent pairs.
+            zero_centered: Add one after promoting each head weight to float32.
+            mrope_section: Frequency counts for temporal, height and width positions.
+            mrope_interleaved: Use interleaved frequency sections.
             target: Which set of kernels serves this op — a target name, ``BUILTIN``
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
@@ -74,6 +80,9 @@ class FusedQKNormRoPEFwdOp(Op):
         self.num_kv_heads = num_kv_heads
         self.eps = eps
         self.rope_layout = rope_layout
+        self.zero_centered = zero_centered
+        self.mrope_section = mrope_section
+        self.mrope_interleaved = mrope_interleaved
         super().__init__(target=target)
 
     def forward(
@@ -111,6 +120,9 @@ class FusedQKNormRoPEFwdOp(Op):
                 cache_dtype=cos_sin_cache.dtype,
                 eps=self.eps,
                 layout=self.rope_layout,
+                centered=self.zero_centered,
+                sections=None if self.mrope_section is None else tuple(self.mrope_section),
+                interleaved=self.mrope_interleaved,
             )
             contiguous = qkv.contiguous()
             self.kernel_for("ascend_qk_norm_rope", lambda: ascend_call)(

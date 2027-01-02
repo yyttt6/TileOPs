@@ -18,7 +18,7 @@ from tileops._kernels.mamba import (
     CausalConv1dUpdateFwdInterface,
     CausalConv1dUpdateKernel,
 )
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["CausalConv1dFwdOp", "CausalConv1dUpdateFwdOp"]
@@ -52,6 +52,7 @@ class CausalConv1dFwdOp(Op):
         self,
         activation: Optional[str] = "silu",
         *,
+        dilation: int = 1,
         validate_inputs: bool = False,
         target: Target = None,
     ) -> None:
@@ -66,6 +67,7 @@ class CausalConv1dFwdOp(Op):
         """
         self.activation = activation
         self.validate_inputs = validate_inputs
+        self.dilation = dilation
         super().__init__(target=target)
 
     def forward(
@@ -76,6 +78,8 @@ class CausalConv1dFwdOp(Op):
         cu_seqlens: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
         has_initial_state: Optional[torch.Tensor] = None,
+        *,
+        cache_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Convolve every packed sequence and leave its last ``W - 1`` tokens in its state.
 
@@ -86,15 +90,25 @@ class CausalConv1dFwdOp(Op):
                 set and overwritten in place.
             cu_seqlens: int32 ``(B + 1,)`` packed offsets, from 0 to ``Tt``.
             bias: Optional ``(D,)`` bias.
+            cache_indices: Optional state-pool slots. A negative slot is left alone.
             has_initial_state: Optional bool ``(B,)``; absent, every sequence starts from
                 zeros.
 
         Returns:
             A new ``(Tt, D)`` tensor in ``x``'s dtype.
         """
+        extended = (
+            self.dilation != 1
+            or cache_indices is not None
+            or weight.dtype != x.dtype
+            or conv_state.size(-1) != weight.size(1) - 1
+        )
         kernel = self.kernel_for(
             "causal_conv1d",
             lambda: CausalConv1dCall(
+                extended=extended,
+                dilation=self.dilation,
+                round_products=False,
                 dim=x.shape[1],
                 width=weight.shape[1],
                 dtype=x.dtype,
@@ -111,6 +125,7 @@ class CausalConv1dFwdOp(Op):
             cu_seqlens.contiguous(),
             None if bias is None else bias.contiguous(),
             None if has_initial_state is None else has_initial_state.contiguous(),
+            *((cache_indices,) if extended else ()),
         )
 
 
@@ -135,7 +150,16 @@ class CausalConv1dUpdateFwdOp(Op):
         "causal_conv1d_update": CausalConv1dUpdateFwdInterface
     }
 
-    def __init__(self, activation: Optional[str] = "silu", *, target: Target = None) -> None:
+    def __init__(
+        self,
+        activation: Optional[str] = "silu",
+        *,
+        dilation: int = 1,
+        max_query_len: int = -1,
+        round_products: bool = False,
+        validate_inputs: bool = False,
+        target: Target = None,
+    ) -> None:
         """Build the op. Shapes and dtype are taken from each call.
 
         Args:
@@ -144,6 +168,10 @@ class CausalConv1dUpdateFwdOp(Op):
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
         self.activation = activation
+        self.dilation = dilation
+        self.max_query_len = max_query_len
+        self.round_products = round_products
+        self.validate_inputs = validate_inputs
         super().__init__(target=target)
 
     def forward(
@@ -152,6 +180,10 @@ class CausalConv1dUpdateFwdOp(Op):
         weight: torch.Tensor,
         conv_state: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
+        *,
+        conv_state_indices: torch.Tensor | None = None,
+        num_accepted_tokens: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Convolve each sequence's new token with its state and shift the token into it.
 
@@ -164,9 +196,22 @@ class CausalConv1dUpdateFwdOp(Op):
         Returns:
             A new ``(B, D)`` tensor in ``x``'s dtype.
         """
+        extended = (
+            self.dilation != 1
+            or conv_state_indices is not None
+            or weight.dtype != x.dtype
+            or conv_state.size(-1) != weight.size(1) - 1
+            or self.round_products
+            or num_accepted_tokens is not None
+            or query_start_loc is not None
+            or not conv_state.is_contiguous()
+        )
         kernel = self.kernel_for(
             "causal_conv1d_update",
             lambda: CausalConv1dUpdateCall(
+                extended=extended,
+                dilation=self.dilation,
+                round_products=self.round_products,
                 dim=x.shape[1],
                 width=weight.shape[1],
                 dtype=x.dtype,
@@ -180,4 +225,5 @@ class CausalConv1dUpdateFwdOp(Op):
             weight.contiguous(),
             conv_state,
             None if bias is None else bias.contiguous(),
+            *((conv_state_indices, num_accepted_tokens, query_start_loc) if extended else ()),
         )

@@ -128,8 +128,8 @@ if T is not None:
                     T.simd.vsts(y[r, 0], narrowed, one, extent=1)
 
     @functools.lru_cache(maxsize=256)
-    def build_native(m, n, dtype, correction, layout_outer=0):
-        rows = min(4, max(1, m // 64))
+    def build_native(m, n, dtype, correction, layout_outer=0, max_rows=4):
+        rows = min(max_rows, max(1, m // 64))
         while rows > 1 and 2 * rows * n * (4 if dtype == "float32" else 2) > 192 * 1024:
             rows //= 2
         while m % rows:
@@ -166,10 +166,10 @@ if T is not None:
         return tilelang.compile(main, target="ascend", out_idx=[1])
 
     @functools.lru_cache(maxsize=256)
-    def build(m, n, dtype, correction):
+    def build(m, n, dtype, correction, max_rows=4):
         width = max(32, min(16384 if dtype == "float32" else 32768, tilelang.next_power_of_2(n)))
         pitch = min(width, (n + 15) // 16 * 16)
-        rows = min(4, m)
+        rows = min(max_rows, m)
         while rows > 1 and 2 * rows * pitch * (4 if dtype == "float32" else 2) > 192 * 1024:
             rows //= 2
         groups = (m + rows - 1) // rows
