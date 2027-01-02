@@ -1,6 +1,11 @@
-"""Static host KV-block plan standalone fused output implementation: B1H1, BF16/D128, full page128 KV.
+"""Paged MHA decode and a split-KV Cube plan for B1H1 BF16 prefill.
 
-Includes the host planner, paged Cube local computation and raw SIMD merge.
+For contiguous noncausal B1H1 BF16 inputs with D=page_size=128 and more
+than four queries, the host planner uses the device Cube count and the live KV length.
+The plan cache includes the core count. Partial Q tiles and KV splits are supported.
+Single-token and speculative decode (up to four queries) use the vector
+path to avoid a host read of live lengths and a mostly empty 128-row tile.
+Graph capture also keeps metadata on the device.
 SIMD macros adapted from tile-ai/tilelang at a7cb753dafc6b2514cbbd7c8431260c9d05e7df0;
 See the repository MIT LICENSE.
 """
@@ -62,11 +67,11 @@ class Plan:
 
 
 @lru_cache(maxsize=128)
-def make_plan(q, kv, cores=28):
+def make_plan(q, kv, cores):
     if type(q) is not int or type(kv) is not int or q <= 0 or kv <= 0 or kv % 128:
         raise ValueError("positive integer Q and positive 128-aligned KV required")
-    if type(cores) is not int or not 1 <= cores <= 28:
-        raise ValueError("cores must be 1..28")
+    if type(cores) is not int or cores < 1:
+        raise ValueError("cores must be a positive integer")
     tiles, blocks = (q + 127) // 128, kv // 128
     total = tiles * blocks
     if total > 2**31 - 1:
@@ -133,7 +138,7 @@ def validate_plan(plan):
 
 
 @lru_cache(maxsize=128)
-def make_tail_plan(q, kv, cores=28, pieces=None):
+def make_tail_plan(q, kv, cores, pieces=None):
     """Whole Q tiles in full waves; split only Q tiles in the final wave."""
     make_plan(q, kv, cores)
     if pieces is not None and (type(pieces) is not int or pieces < 2):
@@ -170,7 +175,7 @@ def make_tail_plan(q, kv, cores=28, pieces=None):
 
 
 @lru_cache(maxsize=128)
-def make_q_plan(q, kv, cores=28):
+def make_q_plan(q, kv, cores):
     """Assign whole consecutive Q tiles; never create partial KV states."""
     # Reuse argument/range validation from the balanced planner.
     make_plan(q, kv, cores)
@@ -213,7 +218,7 @@ def estimate_cost(plan):
 
 
 @lru_cache(maxsize=128)
-def make_stream_plan(q, kv, cores=28):
+def make_stream_plan(q, kv, cores):
     """Whole-Q-first host assignment with a remaining-work target per core.
 
     Independent simplified implementation for fixed 128x128 dense tiles;
@@ -275,13 +280,14 @@ def make_stream_plan(q, kv, cores=28):
 
 
 @lru_cache(maxsize=128)
-def choose_stream_plan(q, kv):
+def choose_stream_plan(q, kv, cube_cores):
     """Compare split/no-split with an explicit gain threshold; no shape table."""
-    direct = make_q_plan(q, kv)
-    candidates = [make_stream_plan(q, kv, cores) for cores in range(1, 29)]
+    direct = make_q_plan(q, kv, cube_cores)
+    budgets = range(1, min(cube_cores, ((q + 127) // 128) * (kv // 128)) + 1)
+    candidates = [make_stream_plan(q, kv, cores) for cores in budgets]
     # Also allow the independent final-wave assignment with adaptive pieces.
     # This is our extension, not a claim of reproducing AscendC's final plan.
-    candidates.extend(make_tail_plan(q, kv, cores) for cores in range(1, 29))
+    candidates.extend(make_tail_plan(q, kv, cores) for cores in budgets)
     split = min(candidates, key=lambda p: (estimate_cost(p)["total_us"], p.partial_count))
     # Existing score already charges merge; require one additional block's gain.
     if (
@@ -397,7 +403,7 @@ def _make_merge(sq, slots, merge_count, max_parts, rows):
 
 
 @lru_cache(maxsize=64)
-def build_kernel(sq, kv, pool_rows):
+def build_kernel(sq, kv, pool_rows, cube_cores):
     """Build noncausal paged attention for fixed B1H1 BF16/D128 shapes.
 
     Q has shape (1, sq, 1, 128). K and V have shape (pool_rows, 1, 128).
@@ -406,7 +412,7 @@ def build_kernel(sq, kv, pool_rows):
     contain kv. All tensors must be contiguous and on the same NPU.
     Call validate_inputs outside the timed path before dispatch.
     """
-    plan = choose_stream_plan(sq, kv)
+    plan = choose_stream_plan(sq, kv, cube_cores)
     if pool_rows <= 0 or pool_rows % 128 or pool_rows < kv:
         raise ValueError("whole physical pool pages, at least KV capacity required")
     BR, BC, ROWS, VL, D, STATS_ROWS = 128, 128, 64, 64, 128, 64
@@ -750,7 +756,7 @@ def build_kernel(sq, kv, pool_rows):
 
 
 class AscendMHAPagedDecodeKernel(Kernel, MHAPagedDecodeFwdInterface):
-    """Paged attention with a 28-Cube BF16 schedule and vector split-KV decode."""
+    """Paged attention with a device-sized BF16 Cube schedule and vector split-KV decode."""
 
     devices = frozenset({"npu"})
     supported_archs = None
@@ -790,15 +796,17 @@ class AscendMHAPagedDecodeKernel(Kernel, MHAPagedDecodeFwdInterface):
         )
         if q.numel() == 0 or self.call.max_pages_per_req == 0 or k_pool.shape[0] == 0:
             return torch.zeros_like(q)
-        original_geometry = (
-            q.dtype == torch.bfloat16
+        cube_geometry = (
+            self.call.max_seqlen_q > 4
+            and q.dtype == torch.bfloat16
             and self.call.batch == self.call.heads == 1
             and self.call.dim == self.call.page_size == 128
             and not self.call.is_causal
-            and torch.npu.get_device_properties(q.device.index).cube_core_num == 28
+            and all(x.is_contiguous() for x in (q, k_pool, v_pool, block_table))
+            and not torch.npu.is_current_stream_capturing()
         )
         # Only the specialized Cube plan needs a page-aligned host length.
-        kv = int(real_seqlen_kv.item()) if original_geometry else None
+        kv = int(real_seqlen_kv.item()) if cube_geometry else None
         if kv is None or kv % 128 or kv > k_pool.shape[0]:
             part, merge = paged_programs(
                 self.call, int(get_num_vector_cores(device_id=q.device.index))
@@ -821,7 +829,8 @@ class AscendMHAPagedDecodeKernel(Kernel, MHAPagedDecodeFwdInterface):
         if kv < 0 or kv % 128 or kv // 128 > block_table.shape[1]:
             raise ValueError("live KV length must be page-aligned and fit the page table")
         pages = block_table[:, : kv // 128]
-        program = build_kernel(q.shape[1], kv, k_pool.shape[0])
+        cube_cores = torch.npu.get_device_properties(q.device.index).cube_core_num
+        program = build_kernel(q.shape[1], kv, k_pool.shape[0], cube_cores)
         program.validate_inputs(q, k_pool, v_pool, pages, real_seqlen_kv)
         return program(q, k_pool, v_pool, pages, real_seqlen_kv)
 
