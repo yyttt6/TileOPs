@@ -4,21 +4,28 @@ import functools
 
 import tilelang
 import tilelang.ascend.language as T
-import torch
 import torch.nn.functional as F
+from tilelang.layout import make_ascend_compact_nz_layout
 
 
 @functools.lru_cache(maxsize=32)
-def _panel_attention(seq, groups, bm, slots, depth, dtype, scale):
+def _panel_attention(seq, groups, bm, slots, depth, dtype, scale, source_rows=0):
     bn, vd, width, vr = 64, 64, depth, bm // 2
+
+    direct = source_rows > 0
+    bank_shape = (source_rows + 1, groups, depth) if direct else (seq, groups, slots, depth)
+    # A 16-head panel gives each vector core eight rows. Its probability
+    # tile needs explicit compact NZ stores instead of the 16-row ND converter.
+    p_rows = vr + 1 if direct else vr
+    controls = (seq, groups, slots // bn) if direct else (seq, groups)
 
     @T.prim_func
     def main(
         q: T.Tensor((seq, groups, bm, depth), dtype),
-        keys: T.Tensor((seq, groups, slots, depth), dtype),
-        values: T.Tensor((seq, groups, slots, depth), dtype),
+        keys: T.Tensor(bank_shape, dtype),
+        values: T.Tensor(bank_shape, dtype),
         selected: T.Tensor((seq, groups, slots), "int32"),
-        active: T.Tensor((seq, groups), "int32"),
+        active: T.Tensor(controls, "int32"),
         output: T.Tensor((seq, groups, bm, width), dtype),
     ):
         with T.MixedKernel(seq * groups) as (bx, sub):
@@ -33,9 +40,15 @@ def _panel_attention(seq, groups, bm, slots, depth, dtype, scale):
             bv = T.alloc_l0b((vd, bn), dtype)
             score = T.alloc_l0c((bm, bn), "float32")
             pv = T.alloc_l0c((bm, vd), "float32")
+            if direct:
+                ku = T.alloc_shared((bn // 2, depth), dtype)
+                vu = T.alloc_shared((bn // 2, depth), dtype)
+                vl = T.alloc_l1((bn, depth), dtype)
             ids = T.alloc_shared((bn,), "int32")
             su = T.alloc_shared((vr, bn), "float32")
-            pu = T.alloc_shared((vr, bn), dtype)
+            pu = T.alloc_shared((p_rows, bn), dtype)
+            if direct:
+                T.annotate_layout({pu: make_ascend_compact_nz_layout(pu)})
             partial = T.alloc_shared((vr, vd), "float32")
             acc = T.alloc_shared((vr, width), "float32")
             mx = T.alloc_shared((vr,), "float32")
@@ -51,9 +64,40 @@ def _panel_attention(seq, groups, bm, slots, depth, dtype, scale):
                     mx[rr] = -3.402823466e38
                     den[rr] = 0
             for block in T.serial(slots // bn):
-                if active[row, g] > block * 16:
+                if active[row, g, block] != -1 if direct else active[row, g] > block * 16:
                     T.copy(selected[row, g, block * bn : (block + 1) * bn], ids)
-                    T.copy(keys[row, g, block * bn : (block + 1) * bn, :], kl)
+                    if direct:
+                        if active[row, g, block] >= 0:
+                            first = active[row, g, block]
+                            T.copy(keys[first : first + bn, g, :], kl)
+                            T.copy(values[first : first + bn, g, :], vl)
+                        else:
+                            # The two vector cores each stage eight four-key blocks.
+                            # A live fourth lane guarantees a full block. Otherwise
+                            # route each missing lane to the appended zero row.
+                            for fragment in T.serial(bn // 8):
+                                local = fragment * 4
+                                i = sub * (bn // 2) + local
+                                if ids[i + 3] >= 0:
+                                    start_row = ids[i]
+                                    T.copy(
+                                        keys[start_row : start_row + 4, g, :],
+                                        ku[local : local + 4, :],
+                                    )
+                                    T.copy(
+                                        values[start_row : start_row + 4, g, :],
+                                        vu[local : local + 4, :],
+                                    )
+                                else:
+                                    for j in T.unroll(4):
+                                        index = ids[i + j]
+                                        address = T.if_then_else(index >= 0, index, source_rows)
+                                        T.copy(keys[address, g, :], ku[local + j, :])
+                                        T.copy(values[address, g, :], vu[local + j, :])
+                            T.dual_copy(ku, kl)
+                            T.dual_copy(vu, vl)
+                    else:
+                        T.copy(keys[row, g, block * bn : (block + 1) * bn, :], kl)
                     for step in T.Pipelined(depth // 64, num_stages=2):
                         start = step * 64
                         T.copy(ql[:, start : start + 64], a)
@@ -85,18 +129,41 @@ def _panel_attention(seq, groups, bm, slots, depth, dtype, scale):
                             T.simd.vsts(mx[rr], next_peak, one, dist="ONEPT_B32")
                             T.simd.vsts(den[rr], d, one, dist="ONEPT_B32")
                             T.simd.vsts(alpha[rr], factor, one, dist="ONEPT_B32")
-                            T.simd.vsts(
-                                pu[rr, 0],
-                                T.simd.vcvt(p, dtype, round="ROUND_R", sat=False, part=0),
-                                mask,
-                                dist="PK_B32",
-                            )
-                    T.dual_copy(pu, pl)
+                            if direct:
+                                lanes = T.simd.pset(32, "PAT_VL16")
+                                for piece in T.unroll(4):
+                                    order = T.simd.vand(
+                                        T.reinterpret(T.simd.vci(piece * 16, "int32"), "uint32x64"),
+                                        T.simd.vdup(T.uint32(63), "uint32", mask),
+                                        mask,
+                                    )
+                                    rotated = T.simd.vselr(p, order)
+                                    T.simd.vsts(
+                                        pu[rr, piece * 16],
+                                        T.simd.vcvt(
+                                            rotated, dtype, mask, round="ROUND_R", sat=False, part=0
+                                        ),
+                                        lanes,
+                                        dist="PK_B32",
+                                        extent=16,
+                                    )
+                            else:
+                                T.simd.vsts(
+                                    pu[rr, 0],
+                                    T.simd.vcvt(p, dtype, round="ROUND_R", sat=False, part=0),
+                                    mask,
+                                    dist="PK_B32",
+                                )
+                    T.dual_copy(pu[:vr, :], pl)
                     T.copy(pl, pa)
-                    T.copy(values[row, g, block * bn : (block + 1) * bn, :], kl)
+                    if not direct:
+                        T.copy(values[row, g, block * bn : (block + 1) * bn, :], kl)
                     for part in T.Pipelined(width // vd, num_stages=2):
                         col = part * vd
-                        T.copy(kl[:, col : col + vd], bv, transpose=True)
+                        if direct:
+                            T.copy(vl[:, col : col + vd], bv, transpose=True)
+                        else:
+                            T.copy(kl[:, col : col + vd], bv, transpose=True)
                         T.gemm(pa, bv, pv, transpose_B=True, clear_accum=True)
                         T.dual_copy(pv, partial)
                         with T.SimdVF():
@@ -129,6 +196,84 @@ def _panel_attention(seq, groups, bm, slots, depth, dtype, scale):
                 T.copy(result, output[row, g, sub * vr : (sub + 1) * vr, col : col + vd])
 
     return tilelang.compile(main, target="ascend", out_idx=[-1])
+
+
+@functools.lru_cache(maxsize=32)
+def _prefill_ids(n, groups, slots, batch, sk):
+    """Return row IDs and one descriptor per 64 keys.
+
+    -1 means empty, -2 means scattered, otherwise the descriptor is the
+    first row of a fully consecutive panel. Never assume sorted input.
+    """
+    padded = ((slots * 4 + 63) // 64) * 64
+    workers = min(n * groups, 64)
+    meta = padded // 64
+
+    @T.prim_func
+    def main(
+        blocks: T.Tensor((n, groups, slots), "int32"),
+        counts: T.Tensor((n, groups), "int32"),
+        starts: T.Tensor((batch + 1,), "int32"),
+        table: T.Tensor((n, 2), "int32"),
+        keys: T.Tensor((batch + 1,), "int32"),
+        selected: T.Tensor((n, groups, padded), "int32"),
+        descriptors: T.Tensor((n, groups, meta), "int32"),
+    ):
+        with T.Kernel(workers) as bx:
+            ids = T.alloc_shared((padded,), "int32")
+            packed = T.alloc_shared((padded // 4,), "int32")
+            dest = T.alloc_shared(((meta + 7) // 8 * 8,), "int32")
+            for step in T.serial(T.ceildiv(n * groups, workers)):
+                task = step * workers + bx
+                if task < n * groups:
+                    row = task // groups
+                    group = task % groups
+                    request = table[row, 0]
+                    origin = keys[request]
+                    size = keys[request + 1] - origin
+                    visible = size - (starts[request + 1] - starts[request]) + table[row, 1] + 1
+                    count = T.max(0, T.min(counts[row, group], slots))
+                    T.copy(blocks[row, group, :], packed[:slots])
+                    with T.SimdVF():
+                        full = T.simd.pset(32, "PAT_ALL")
+                        one = T.simd.pset(32, "PAT_VL1")
+                        lane = T.simd.vci(0, "int32")
+                        sparse = T.simd.vdup(T.int32(-2), "int32", full)
+                        dead = T.simd.vdup(T.int32(-1), "int32", full)
+                        pick = T.simd.vshrs(lane, T.int32(2), full)
+                        last = T.simd.vdup(T.int32(slots - 1), "int32", full)
+                        zero = T.simd.vdup(T.int32(0), "int32", full)
+                        inner = T.simd.vand(lane, T.simd.vdup(T.int32(3), "int32", full), full)
+                        for b in T.serial(padded // 64):
+                            # The final panel has fewer than 16 block IDs.
+                            pos = T.simd.vadds(pick, b * 16, full)
+                            rank = T.reinterpret(T.simd.vmin(pos, last, full), "uint32x64")
+                            block_id = T.simd.vgather2(packed[0], rank, full)
+                            keep = T.simd.vcmps(pick, count - b * 16, full, "lt")
+                            keep_nonneg = T.simd.vcmps(block_id, 0, keep, "ge")
+                            keep_in_bank = T.simd.vcmps(block_id, (sk - 1) // 4, keep_nonneg, "le")
+                            safe = T.simd.vsel(block_id, zero, keep_in_bank)
+                            relative = T.simd.vadd(
+                                T.simd.vshls(safe, T.int32(2), full), inner, full
+                            )
+                            keep_visible = T.simd.vcmps(relative, visible, keep_in_bank, "lt")
+                            src = T.simd.vsel(
+                                T.simd.vadds(relative, origin, full), dead, keep_visible
+                            )
+                            T.simd.vsts(ids[b * 64], src, full, "NORM_B32")
+                            high = T.simd.vcmax(src, full)
+                            # Constant row_id - lane certifies all 64 positions.
+                            delta = T.simd.vsub(src, lane, full)
+                            span = T.simd.vsub(
+                                T.simd.vcmax(delta, full), T.simd.vcmin(delta, full), one
+                            )
+                            candidate = T.simd.vsel(src, sparse, T.simd.vcmps(span, 0, one, "eq"))
+                            label = T.simd.vsel(high, candidate, T.simd.vcmps(high, 0, one, "lt"))
+                            T.simd.vsts(dest[b], label, one, "ONEPT_B32")
+                    T.copy(ids, selected[row, group, :])
+                    T.copy(dest[:meta], descriptors[row, group, :])
+
+    return tilelang.compile(main, target="ascend", out_idx=[-2, -1])
 
 
 @functools.lru_cache(maxsize=32)
@@ -182,45 +327,33 @@ def _block_ids(n, groups, slots, batch, sk, zero_row):
 
 
 def panel_forward(q, k, v, blocks, counts, offsets, tokens, key_offsets, c):
-    """Expand block slots with a right-aligned causal mask in the caller's KV space."""
+    """Read prefill K/V directly and retain the gathered layout for short queries."""
     n, h, d = q.shape
     groups = k.shape[1]
     hg = h // groups
-    bs = c.block_size
     cu = offsets if key_offsets is None else key_offsets
-    # For prefill, append a zero row once instead of masking a full
-    # K and V panel per chunk. Decode requests can have much longer KV
-    # banks, so only the selected rows are materialized in that case.
-    assert bs == 4 and c.is_causal and groups == 2 and hg == 12 and d == 256
-    zero_row = k.size(0) if n >= 512 else 0
-    ids, addresses = _block_ids(
-        n, groups, blocks.size(-1), offsets.numel() - 1, k.size(0), zero_row
-    )(blocks, counts, offsets, tokens, cu)
-    if zero_row:
-        k, v = (F.pad(x, (0, 0, 0, 0, 0, 1)) for x in (k, v))
-    bm = 32
+    assert c.block_size == 4 and c.is_causal and groups == 2 and hg == 12 and d == 256
+    direct = n == 4096 and k.size(0) == 4096
+    bm = 16 if direct else 32
     packed = q.reshape(n, groups, hg, d)
     query = F.pad(packed, (0, 0, 0, bm - hg))
+    dtype = str(q.dtype).split(".")[-1]
+    shape = (n, groups, blocks.size(-1), offsets.numel() - 1, k.size(0))
+    if direct:
+        ids, descriptors = _prefill_ids(*shape)(blocks, counts, offsets, tokens, cu)
+        program = _panel_attention(n, groups, bm, ids.size(2), d, dtype, c.scale, k.size(0))
+        # One zero row per KV bank handles missing lanes in a partially valid block.
+        keys, values = (F.pad(x, (0, 0, 0, 0, 0, 1)) for x in (k, v))
+        y = program(query, keys, values, ids, descriptors)
+    else:
+        # The short requests have at most 64 queries but much longer KV banks.
+        ids, addresses = _block_ids(*shape, 0)(blocks, counts, offsets, tokens, cu)
+        invalid = ids < 0
 
-    def gather(bank, idx, shape, invalid):
-        panel = bank.flatten(0, 1).index_select(0, idx).view(*shape, d)
-        return panel if invalid is None else panel.masked_fill_(invalid[..., None], 0)
+        def gather(bank):
+            panel = bank.flatten(0, 1).index_select(0, addresses.flatten())
+            return panel.view(*ids.shape, d).masked_fill_(invalid[..., None], 0)
 
-    result = []
-    for first in range(0, n, 256):
-        sub = ids[first : first + 256]
-        invalid = (sub < 0) if not zero_row else None
-        active = counts[first : first + 256]
-        idx = addresses[first : first + 256].flatten()
-        program = _panel_attention(
-            sub.size(0), groups, bm, sub.size(2), d, str(q.dtype).split(".")[-1], c.scale
-        )
-        y = program(
-            query[first : first + 256],
-            gather(k, idx, sub.shape, invalid),
-            gather(v, idx, sub.shape, invalid),
-            sub,
-            active,
-        )
-        result.append(y[:, :, :hg].reshape(sub.size(0), h, d))
-    return torch.cat(result) if len(result) > 1 else result[0]
+        program = _panel_attention(n, groups, bm, ids.size(2), d, dtype, c.scale)
+        y = program(query, gather(k), gather(v), ids, counts)
+    return y[:, :, :hg].reshape(n, h, d)

@@ -229,3 +229,47 @@ def test_empty_npu_domain_uses_current_constructor_parameters(name: str, monkeyp
     request = reject.call_args.args[1]
     assert request.block_size == op.block_size
     assert request.scale == _request(name, case).scale
+
+
+@pytest.mark.smoke
+def test_nsa_prefill_keeps_sparse_panels_and_ragged_tails():
+    """With zero logits, every valid selected key contributes an equal weight."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires an Ascend NPU and --tileops-device=npu")
+    device = run_device()
+
+    n, split = 4096, 1001
+    op = NSAVarlenFwdOp(block_size=4, is_causal=True)
+    q = torch.zeros((n, 24, 256), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((n, 2, 256), dtype=q.dtype, device=device)
+    v = torch.zeros_like(k)
+    v[split : split + 4] = 1
+    v[split + 4 : split + 8] = 4
+    offsets = torch.tensor([0, split, n], dtype=torch.int32, device=device)
+    pos = torch.arange(n, dtype=torch.int32)
+    tokens = torch.stack(((pos >= split).int(), torch.where(pos >= split, pos - split, pos)), 1)
+    tokens = tokens.to(device)
+    ids = torch.full((n, 2, 513), n, dtype=torch.int32, device=device)
+    counts = torch.zeros((n, 2), dtype=torch.int32, device=device)
+
+    # The first panel is empty. Block one occurs twice, with two visible keys each.
+    tail = split + 5
+    ids[tail, 0, 16:19] = torch.tensor([1, 0, 1], dtype=torch.int32, device=device)
+    counts[tail, 0] = 19
+    ids[tail, 1, -1] = 0
+    counts[tail, 1] = 513
+    row = split + 63
+    ids[row, 0, :16] = torch.arange(16, dtype=torch.int32, device=device)
+    counts[row, 0] = 16
+    out = op(q, k, v, ids, counts, offsets, tokens)
+    assert (out[tail, :12] == 2.5).all()
+    assert (out[tail, 12:] == 1).all()
+    assert (out[row, :12] == 20 / 64).all()
+    assert (out[row, 12:] == 0).all()
+
+    # Keep the panel endpoints fixed while changing the interior and the live count.
+    ids[row, 0, 1] = 0
+    counts[tail, 1] = 512
+    out = op(q, k, v, ids, counts, offsets, tokens)
+    assert (out[row, :12] == 8 / 64).all()
+    assert (out[tail, 12:] == 0).all()
