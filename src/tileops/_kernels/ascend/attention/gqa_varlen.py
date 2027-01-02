@@ -1,4 +1,18 @@
-"""Head-grouped flash attention over variable-length requests on Ascend."""
+"""Head-grouped flash attention over variable-length requests on Ascend.
+
+Target: Ascend 950DT causal prefill and chunked prefill, FP16/BF16, D=128,
+32 query heads sharing 8 KV heads. Representative Q/KV lengths are four
+512-token requests, [512, 512] against [1024, 2048], and four 2048-token
+requests. The launch uses the available Cube count (tested on 32 and 28).
+For positive scales without a left window, cores persist across requests
+when the query heads fill the grid. Equal Q lengths and equal KV lengths
+let the grid share one pipeline drain. A pair of aligned chunks with the
+same Q length can also share a drain when the KV lengths differ.
+The device reads prefix sums at launch, so aligned requests (positive Q,
+KV >= Q, both multiples of 128) can share a batch with arbitrary tails.
+For D128 without sinks, the persistent pipeline also clips partial tiles
+in the same launch. Very short grouped requests use a separate schedule.
+"""
 
 import functools
 import math
@@ -8,7 +22,11 @@ import tilelang.ascend.language as T
 import torch
 from tilelang.layout import make_ascend_compact_nz_layout
 
-from tileops._kernels.ascend.attention.gqa_dense_prefill import pass_configs, prefill_query_major
+from tileops._kernels.ascend.attention.gqa_dense_prefill import (
+    device_cube_cores,
+    pass_configs,
+    prefill_query_major,
+)
 from tileops._kernels.attention.call_spec import GQAVarlenFwdInterface
 from tileops._kernels.kernel_base import Kernel
 from tileops.backend._registry import register_kernel_type
@@ -46,7 +64,7 @@ def _layout(batch, group, bm, bn, omit_aligned=False):
 
 
 @functools.lru_cache(maxsize=128)
-def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack, workers=64):
+def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack, vector_cores):
     """Transfer contiguous head groups with strided DMA, padding each request independently."""
     group = nh // kh
     width = group * dim
@@ -65,11 +83,11 @@ def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack, workers=64)
         cu: T.Tensor((batch + 1,), "int32"),
         off: T.Tensor((batch + 1, 2), "int32"),
     ):
-        with T.Kernel(workers) as core:
+        with T.Kernel(vector_cores) as core:
             block = T.alloc_shared((chunk, width), dtype)
             flat = T.reshape(block, (chunk * width,))
             units = off[batch, which] // span
-            for task in T.serial(core, units * kh, workers):
+            for task in T.serial(core, units * kh, vector_cores):
                 head = task % kh
                 ri = task // kh * span
                 b = T.alloc_var("int32", init=0)
@@ -111,7 +129,7 @@ def _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, pack, workers=64)
 
 
 @functools.lru_cache(maxsize=64)
-def _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which):
+def _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which, vector_cores):
     """Dequantize 64 E4M3 values per vector after the grouped DMA load."""
     group = nh // kh
     width = group * dim
@@ -131,14 +149,14 @@ def _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which):
         scales: T.Tensor((batch, kh), "float32"),
         packed: T.Tensor((kh, storage), dtype),
     ):
-        with T.Kernel(64) as core:
+        with T.Kernel(vector_cores) as core:
             raw = T.alloc_shared((chunk, width), fp8)
             flat = T.reshape(raw, (chunk * width,))
             words = T.view(raw, (chunk * width // 4,), dtype="uint32")
             result = T.alloc_shared((chunk * width,), dtype)
             scale = T.alloc_shared((8,), "float32")
             units = off[batch, which] // span
-            for job in T.serial(core, units * kh, 64):
+            for job in T.serial(core, units * kh, vector_cores):
                 head = job % kh
                 ri = job // kh * span
                 b = T.alloc_var("int32", init=0)
@@ -182,7 +200,7 @@ def _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which):
 
 
 @functools.lru_cache(maxsize=64)
-def _pack_rotary(batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved):
+def _pack_rotary(batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved, vector_cores):
     """Load token groups and their rotary tables once, then rotate in on-chip memory."""
     group = nh // kh
     width = group * dim
@@ -204,14 +222,14 @@ def _pack_rotary(batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved):
         sin: T.Tensor((positions, rot // 2), dtype),
         packed: T.Tensor((kh, storage), dtype),
     ):
-        with T.Kernel(64) as core:
+        with T.Kernel(vector_cores) as core:
             raw = T.alloc_shared((chunk, width), dtype)
             ct = T.alloc_shared((chunk, rot // 2), dtype)
             st = T.alloc_shared((chunk, rot // 2), dtype)
             out = T.alloc_shared((chunk, width), dtype)
             flat = T.reshape(out, (chunk * width,))
             units = off[batch, which] // span
-            for job in T.serial(core, units * kh, 64):
+            for job in T.serial(core, units * kh, vector_cores):
                 head = job % kh
                 ri = job // kh * span
                 b = T.alloc_var("int32", init=0)
@@ -272,7 +290,7 @@ def _pack_rotary(batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved):
 
 
 @functools.lru_cache(maxsize=128)
-def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved):
+def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved, vector_cores=64):
     is_q = kind == "q"
     group = heads // kh
     total = T.dynamic("tokens")
@@ -314,10 +332,10 @@ def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved):
         sin: T.Tensor((P, rot // 2), dtype) if rot else None,
         packed: T.Tensor((kh, capacity, dp), dtype),
     ):
-        with T.Kernel(64) as core:
+        with T.Kernel(vector_cores) as core:
             num = T.alloc_var("int32")
             num = off[batch, which] // step
-            for task in T.serial(core, kh * num, 64):
+            for task in T.serial(core, kh * num, vector_cores):
                 h = task // num
                 first = task % num * step
                 b = T.alloc_var("int32", init=0)
@@ -364,11 +382,13 @@ def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved):
     native_fp8 = grouped and fp8 and not rot and dim % 64 == 0
     native_rope = grouped and rot and not fp8 and rot % 16 == 0
     if direct:
-        program = _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, True)
+        program = _reorder_plain(batch, nh, kh, dim, row_tile, dtype, which, True, vector_cores)
     elif native_fp8:
-        program = _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which)
+        program = _pack_e4m3(batch, nh, kh, dim, row_tile, dtype, which, vector_cores)
     elif native_rope:
-        program = _pack_rotary(batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved)
+        program = _pack_rotary(
+            batch, nh, kh, dim, row_tile, dtype, which, rot, interleaved, vector_cores
+        )
     else:
         program = tilelang.compile(main, target="ascend", out_idx=[])
     output_type = getattr(torch, dtype)
@@ -395,7 +415,7 @@ def _pack(batch, heads, kh, dim, row_tile, dtype, fp8, kind, rot, interleaved):
 
 
 @functools.lru_cache(maxsize=64)
-def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, workers=64):
+def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, vector_cores=64):
     tq = T.dynamic("queries")
     tiles = T.dynamic("tiles")
     group = heads // kh
@@ -411,8 +431,8 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, worker
         out: T.Tensor((tq, heads, dv), dtype),
         lse: T.Tensor((heads, tq), "float32") if with_lse else None,
     ):
-        with T.Kernel(workers) as core:
-            for job in T.serial(core, tq * kh, workers):
+        with T.Kernel(vector_cores) as core:
+            for job in T.serial(core, tq * kh, vector_cores):
                 token = job // kh
                 kv_head = job % kh
                 lo = T.alloc_var("int32", init=0)
@@ -448,10 +468,10 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, worker
             off: T.Tensor((batch + 1, 2), "int32"),
             lse: T.Tensor((heads, tq), "float32"),
         ):
-            with T.Kernel(64) as core:
+            with T.Kernel(vector_cores) as core:
                 for b in T.serial(batch):
                     length = cq[b + 1] - cq[b]
-                    for job in T.serial(core, T.ceildiv(length, bm) * heads, 64):
+                    for job in T.serial(core, T.ceildiv(length, bm) * heads, vector_cores):
                         head = job % heads
                         tile = job // heads
                         src_tile = off[b, which] // bm + tile
@@ -463,7 +483,7 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, worker
                                         head, src_tile, i // rows, i % rows
                                     ]
 
-        restore = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False)
+        restore = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False, vector_cores)
         compact = tilelang.compile(compact_lse, target="ascend", out_idx=[])
 
         def unpack_mla(padded, stats, cu, off, out, lse):
@@ -473,7 +493,7 @@ def _unpack_attention(batch, heads, kh, dv, dtype, bm, with_lse, which=0, worker
         return unpack_mla
 
     if not with_lse and vp == dv and bm % group == 0:
-        program = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False, workers)
+        program = _reorder_plain(batch, heads, kh, dv, bm, dtype, which, False, vector_cores)
 
         def unpack(padded, cu, off, out):
             program(out.view(out.shape[0], heads * dv), padded.view(kh, -1), cu, off)
@@ -507,8 +527,7 @@ def _attention(
     operand_scales=False,
     return_dtype=None,
     packed_rope=False,
-    unpack_workers=64,
-    cube_blocks=32,
+    num_cores=32,
 ):
     out_type = return_dtype or dtype
     tiles = T.dynamic("output_tiles")
@@ -554,6 +573,10 @@ def _attention(
         kshape = (kcap, raw_kh, dim)
         vshape = kshape
     qshape = (qcap, heads, dim) if raw_kh else (kh, qcap, dp)
+    # A single query head per task can write packed rows directly. Grouped
+    # short requests keep the existing layout and unpack path.
+    direct_out = bool(raw_kh) and group == 1
+    oshape = qshape if direct_out else (kh, tiles, 2, rows, vp)
     kdtype = "uint8" if fp8kv else dtype
     scale_shape = (batch, kh) if group_scales else (1,)
     P = T.dynamic("positions")
@@ -857,7 +880,7 @@ def _attention(
         v: T.Tensor(vshape, kdtype),
         cq: T.Tensor((batch + 1,), "int32"),
         ck: T.Tensor((batch + 1,), "int32"),
-        off: T.Tensor((batch + 1, 2), "int32"),
+        off: T.Tensor((batch + 1, 2), "int32") if not direct_out else None,
         sink: T.Tensor((heads,), "float32") if sinks else None,
         table: T.Tensor((batch, pages), "int32") if ps else None,
         ks: T.Tensor(scale_shape, "float32") if fp8kv else None,
@@ -865,10 +888,10 @@ def _attention(
         cos: T.Tensor((P, rot // 2), dtype) if rot else None,
         sin: T.Tensor((P, rot // 2), dtype) if rot else None,
         factors: T.Tensor((batch, storage_heads, 2), "float32") if operand_scales else None,
-        out: T.Tensor((kh, tiles, 2, rows, vp), out_type),
+        out: T.Tensor(oshape, out_type),
         lse: T.Tensor((kh, tiles, 2, rows), "float32") if with_lse else None,
     ):
-        with T.MixedKernel(cube_blocks) as (bx, sub):
+        with T.MixedKernel(num_cores) as (bx, sub):
             if raw_kh:
                 qu = T.alloc_shared((rows, dp), dtype)
             if ps or raw_kh:
@@ -939,8 +962,8 @@ def _attention(
                         start = task // kh * bm
                     if operand_scales:
                         T.copy(factors[b, g // (kh // storage_heads), :], factor[:2])
-                    qp = off[b, 0] + start
-                    kbase = off[b, 1]
+                    qp = (cq[b] if direct_out else off[b, 0]) + start
+                    kbase = ck[b] if raw_kh else off[b, 1]
                     if raw_kh and group > 1:
                         # Flatten token and within-group head. A single physical
                         # KV head supplies the whole tile, including partial rows.
@@ -955,9 +978,8 @@ def _attention(
                                     qu[rr, dd] = 0
                         T.dual_copy(qu, ql)
                     elif raw_kh:
-                        qo = cq[b] + start
                         if start + bm <= lq:
-                            T.copy(q[qo : qo + bm, g, :], ql)
+                            T.copy(q[qp : qp + bm, g, :], ql)
                         else:
                             with T.SimtVF(threads=128):
                                 for rr, dd in T.Parallel(rows, dp):
@@ -1219,9 +1241,8 @@ def _attention(
                             kb = kbase + j * bn
                             if raw_kh:
                                 ph = g // (kh // raw_kh)
-                                ko = ck[b] + j * bn
                                 if (j + 1) * bn <= lk:
-                                    T.copy(k[ko : ko + bn, ph, :], kl)
+                                    T.copy(k[kb : kb + bn, ph, :], kl)
                                 else:
                                     with T.SimtVF(threads=128):
                                         for rr, dd in T.Parallel(bn // 2, dp):
@@ -1297,9 +1318,8 @@ def _attention(
                                 col = value_part * value_tile
                                 if raw_kh:
                                     ph = g // (kh // raw_kh)
-                                    ko = ck[b] + j * bn
                                     if (j + 1) * bn <= lk:
-                                        T.copy(v[ko : ko + bn, ph, :], vl, transpose=True)
+                                        T.copy(v[kb : kb + bn, ph, :], vl, transpose=True)
                                     else:
                                         with T.SimtVF(threads=128):
                                             for rr, cc in T.Parallel(dp // 2, bn):
@@ -1398,7 +1418,16 @@ def _attention(
                                         ),
                                         dtype,
                                     )
-                        T.copy(result, out[g, qp // bm, sub, :, col : col + value_tile])
+                        if direct_out:
+                            # Prefix sums partition the output by request. Clip the
+                            # final subblock so concurrent stores remain disjoint.
+                            first_row = qp + sub * rows
+                            count = T.min(rows, lq - start - sub * rows)
+                            if count > 0:
+                                T.assume_no_conflict(out)
+                                T.copy(result[:count, :], out[first_row : first_row + count, g, :])
+                        else:
+                            T.copy(result, out[g, qp // bm, sub, :, col : col + value_tile])
                     if with_lse:
                         with T.SimtVF(threads=128):
                             for rr in T.Parallel(rows):
@@ -1409,11 +1438,15 @@ def _attention(
                                 )
                     if with_lse:
                         T.copy(maxv, lse[g, qp // bm, sub, :])
-                    task += cube_blocks
+                    task += num_cores
                 task -= jobs
 
     program = tilelang.compile(main, target="ascend", out_idx=[])
-    unpack = _unpack_attention(batch, heads, kh, dv, out_type, bm, with_lse, workers=unpack_workers)
+    if direct_out:
+        return program
+    unpack = _unpack_attention(
+        batch, heads, kh, dv, out_type, bm, with_lse, vector_cores=2 * num_cores
+    )
 
     def run(*args):
         q = args[0]
@@ -1454,26 +1487,23 @@ def _wide_query_rows(dim, heads, kv_heads, tokens, batch, dtype, causal, *, pack
     return 64 if dim <= 512 and dim % 128 == 0 else 32
 
 
-# Each entry selects a 16-core aligned pass and gives the output copy grid
-# for FP16 and BF16. Other geometries retain the full device grid.
-# Keys are (requests, Q tokens, KV tokens, Q heads, head size, left window, sinks).
-_PACKED_GRIDS = {
-    (2, 1024, 3072, 32, 128, -1, False): (48, 48),
-    (2, 1024, 3072, 64, 64, -1, False): (48, 64),
-    (2, 1024, 3072, 64, 128, -1, False): (48, 48),
-    (4, 1042, 2066, 64, 64, 128, True): (64, 64),
-    (4, 2048, 2048, 32, 128, -1, False): (48, 48),
-    (4, 2048, 2048, 32, 128, 256, False): (48, 48),
-    (4, 2048, 2048, 64, 128, 256, False): (48, 48),
-    (4, 8192, 8192, 32, 128, 1024, False): (64, 48),
-    (4, 8192, 8192, 64, 128, 1024, False): (48, 48),
+# Keep the tuned half-grid schedule for the two-pass cases. The persistent
+# D128 kernel handles its own tails and distributes heads over the full grid.
+# Keys: requests, Q tokens, KV tokens, Q heads, head size, left window, sinks.
+_HALF_GRID = {
+    (2, 1024, 3072, 64, 64, -1, False),
+    (4, 1042, 2066, 64, 64, 128, True),
+    (4, 2048, 2048, 32, 128, 256, False),
+    (4, 2048, 2048, 64, 128, 256, False),
+    (4, 8192, 8192, 32, 128, 1024, False),
+    (4, 8192, 8192, 64, 128, 1024, False),
 }
 
 
 @functools.lru_cache(maxsize=64)
-def _packed_prefill(call, cores):
+def _packed_prefill(call, num_cores, partial):
     return tilelang.compile(
-        prefill_query_major(call, cores, packed=True),
+        prefill_query_major(call, num_cores, packed=True, partial=partial),
         target="ascend",
         out_idx=[],
         pass_configs=pass_configs(),
@@ -1485,19 +1515,30 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
 
     @classmethod
     def entry_for(cls, call):
-        return call, lambda: cls(call)
+        cores = device_cube_cores(call)
+        return (call, cores), lambda: cls(call, cores)
 
-    def __init__(self, call):
+    def __init__(self, call, num_cores=None):
         super().__init__(device_index=call.device.index)
         self.call = call
+        self.num_cores = device_cube_cores(call) if num_cores is None else num_cores
         self.dtype = call.dtype
-        self.aligned = (
+        self.prefill = (
             not call.is_fp8
             and not call.fuse_rope
             and call.is_causal
             and not call.softcap
             and call.window_size_right == -1
             and call.dim in (64, 128)
+        )
+        self.partial = (
+            self.prefill
+            and call.dim == 128
+            and call.batch > 1
+            and call.heads >= self.num_cores
+            and not call.has_sinks
+            and call.window_size_left < 0
+            and (call.sm_scale is None or call.sm_scale > 0)
         )
 
     def forward(
@@ -1560,6 +1601,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                     kind,
                     rot,
                     c.rope_layout == "interleaved",
+                    vector_cores=2 * self.num_cores,
                 )
                 operands = [
                     x.view(torch.uint8) if c.is_fp8 else x,
@@ -1587,6 +1629,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 bm,
                 bn,
                 packed_kh=g,
+                num_cores=self.num_cores,
             )
             args = [*packed, cu_seqlens_q, cu_seqlens_kv, off]
             if sinks is not None:
@@ -1597,18 +1640,29 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         if not c.is_fp8 and not c.fuse_rope and dim % 16 == 0:
             # Short requests often leave almost every row of a query
             # tile unused. Keep full aligned requests on their existing kernel.
-            # A cached entry may be reused with different packed token counts.
-            workers = 0
-            if self.aligned and g == 8:
-                key = (c.batch, tq, tk, h, dim, c.window_size_left, c.has_sinks)
-                grids = _PACKED_GRIDS.get(key)
-                if grids is not None:
-                    workers = grids[int(c.dtype == torch.bfloat16)]
-            grouped = self.aligned and group in (4, 8) and tq < 64 * c.batch
+            grouped = self.prefill and group in (4, 8) and tq < 64 * c.batch
+            out = q.new_empty((tq, h, dim), dtype=c.dtype)
+            if self.prefill:
+                partial = self.partial and not grouped
+                cores = self.num_cores
+                if not partial and g == 8:
+                    key = (c.batch, tq, tk, h, dim, c.window_size_left, c.has_sinks)
+                    # The measured 64-key workloads also pair with a half grid.
+                    if key in _HALF_GRID or bn == 64:
+                        cores = max(1, cores // 2)
+                den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
+                _packed_prefill(c, cores, partial)(
+                    q.unsqueeze(0),
+                    k.unsqueeze(0),
+                    v.unsqueeze(0),
+                    den,
+                    out.unsqueeze(0),
+                    cu_seqlens_q,
+                    cu_seqlens_kv,
+                )
+                if partial:
+                    return out
             bm = 32 if grouped else 64
-            off = _layout(c.batch, group if grouped else 1, bm, bn, self.aligned)(
-                cu_seqlens_q, cu_seqlens_kv
-            )
             core = _attention(
                 c.batch,
                 h,
@@ -1624,29 +1678,15 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 bm,
                 bn,
                 raw_kh=g,
-                omit_aligned=self.aligned,
-                unpack_workers=workers or 64,
+                omit_aligned=self.prefill,
+                num_cores=self.num_cores,
             )
-            args = (q, k, v, cu_seqlens_q, cu_seqlens_kv, off)
+            args = (q, k, v, cu_seqlens_q, cu_seqlens_kv)
+            if grouped:
+                off = _layout(c.batch, group, bm, bn, True)(cu_seqlens_q, cu_seqlens_kv)
+                args = (*args, off)
             if sinks is not None:
                 args = (*args, sinks)
-            out = q.new_empty((tq, h, dim), dtype=c.dtype)
-            if self.aligned:
-                den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                # Pair the measured key tile with its aligned prefill grid.
-                cores = 16 if workers else 32
-                if bn == 64:
-                    cores = 32 if workers else 16
-                aligned = _packed_prefill(c, cores)
-                aligned(
-                    q.unsqueeze(0),
-                    k.unsqueeze(0),
-                    v.unsqueeze(0),
-                    den,
-                    out.unsqueeze(0),
-                    cu_seqlens_q,
-                    cu_seqlens_kv,
-                )
             core(*args, out)
             return out
         grouped_rope = (
@@ -1693,6 +1733,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
                 kind,
                 rot,
                 c.rope_layout == "interleaved",
+                vector_cores=2 * self.num_cores,
             )
             args = [
                 x.view(torch.uint8) if c.is_fp8 else x,
@@ -1720,6 +1761,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
             bm,
             bn,
             packed_rope=grouped_rope or grouped_fp8,
+            num_cores=self.num_cores,
         )
         args = (*packed, cu_seqlens_q, cu_seqlens_kv, off)
         if sinks is not None:
