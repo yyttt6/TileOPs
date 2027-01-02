@@ -207,6 +207,34 @@ def test_public_ascend_path_matches_the_reference(name: str, case):
 
 
 @pytest.mark.smoke
+def test_nsa_compressed_partial_second_tile():
+    """A 33rd closed chunk changes the value and LSE for just the last two tokens."""
+    if torch.device(run_device()).type != "npu" or not run_device_available():
+        pytest.skip("requires an Ascend NPU and --tileops-device=npu")
+    device = run_device()
+    n = 33 * 32 + 1
+    q = torch.zeros((n, 32, 128), dtype=torch.float16, device=device)
+    k = torch.zeros((34, 2, 128), dtype=q.dtype, device=device)
+    v = torch.ones_like(k)
+    v[32, 0] = 34
+    v[32, 1] = 67
+    v[33] = 100
+    offsets = torch.tensor([0, n], dtype=torch.int32, device=device)
+    chunks = torch.tensor([0, len(k)], dtype=torch.int32, device=device)
+    positions = torch.arange(n, dtype=torch.int32, device=device)
+    tokens = torch.stack((torch.zeros_like(positions), positions), 1)
+
+    out, lse = NSACompressedVarlenFwdOp(block_size=32)(q, k, v, offsets, chunks, tokens)
+    expected = torch.ones_like(out)
+    expected[:31] = 0
+    expected[-2:, :16] = 2
+    expected[-2:, 16:] = 3
+    torch.testing.assert_close(out, expected)
+    closed = (positions + 1) // 32
+    torch.testing.assert_close(lse, closed.float().log().expand_as(lse), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize("name", _SPECS)
 def test_empty_npu_domain_uses_current_constructor_parameters(name: str, monkeypatch):
     from tileops._ops.op_base import Op
