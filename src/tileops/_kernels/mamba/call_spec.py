@@ -42,6 +42,9 @@ class CausalConv1dCall(CallSpec):
     has_bias: bool = False
     has_init: bool = False
     silu: bool = True
+    extended: bool = False
+    dilation: int = 1
+    round_products: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,6 +56,9 @@ class CausalConv1dUpdateCall(CallSpec):
     dtype: Optional[torch.dtype] = None
     has_bias: bool = False
     silu: bool = True
+    extended: bool = False
+    dilation: int = 1
+    round_products: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

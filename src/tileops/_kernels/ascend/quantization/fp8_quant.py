@@ -227,6 +227,17 @@ class AscendFP8QuantPerTokenGroupKernel(Kernel, FP8QuantFwdInterface):
         super().__init__(device_index=call.device.index if call.device is not None else None)
         self.call = call
         rows = call.batch * call.seq_len_kv * call.kv_group
+        if call.group_eps is not None:
+            if call.index_dim not in (32, 64, 128):
+                raise ValueError("Ascend grouped FP8 supports group sizes 32, 64 and 128")
+            self._run = build_fp8_tokens(
+                rows,
+                call.index_dim,
+                str(call.dtype).split(".")[-1],
+                call.group_eps,
+                call.power_of_two,
+            )
+            return
         self._run = (
             build_fp8_tokens(rows, call.index_dim, str(call.dtype).split(".")[-1])
             if call.index_dim in (32, 64, 128)

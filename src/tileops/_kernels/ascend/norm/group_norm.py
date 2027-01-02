@@ -19,7 +19,9 @@ else:
     from tileops.backend._registry import register_kernel_type
 
     @functools.lru_cache(maxsize=256)
-    def build_lowprecision(batch, channels, spatial, groups, dtype, eps, weighted, biased):
+    def build_lowprecision(
+        batch, channels, spatial, groups, dtype, eps, weighted, biased, lanes=256
+    ):
         zero_variance_inverse = 1.0 / math.sqrt(eps)
         m = batch * groups
         cpg = channels // groups
@@ -49,7 +51,7 @@ else:
                             begin = chunk * width
                             valid = T.min(width, n - begin)
                             T.copy(X[row, begin : begin + valid], x[:valid])
-                            with T.SimtVF(threads=min(256, width)):
+                            with T.SimtVF(threads=min(lanes, width)):
                                 total = T.alloc_reducer((1,), "float32", op="sum")
                                 T.reducer_init(total)
                                 for i in T.Parallel(width):
@@ -65,7 +67,7 @@ else:
                             begin = chunk * width
                             valid = T.min(width, n - begin)
                             T.copy(X[row, begin : begin + valid], x[:valid])
-                            with T.SimtVF(threads=min(256, width)):
+                            with T.SimtVF(threads=min(lanes, width)):
                                 variance = T.alloc_reducer((1,), "float32", op="sum")
                                 T.reducer_init(variance)
                                 for i in T.Parallel(width):
@@ -104,7 +106,7 @@ else:
                                         ],
                                         b[:1],
                                     )
-                                with T.SimtVF(threads=min(256, width)):
+                                with T.SimtVF(threads=min(lanes, width)):
                                     for i in T.Parallel(width):
                                         if i < valid:
                                             if weighted or biased:
@@ -135,6 +137,20 @@ else:
     def build(batch, channels, spatial, groups, dtype, eps, weighted, biased):
         n = channels // groups * spatial
         pitch = max(16, (n + 15) // 16 * 16)
+        if (
+            groups == 32
+            and spatial == 4096
+            and weighted
+            and biased
+            and eps == 1e-5
+            and (batch, channels, dtype)
+            in ((1, 512, "bfloat16"), (8, 320, "bfloat16"), (8, 320, "float16"))
+        ):
+            from tileops._kernels.ascend.norm._group_lowprecision_simd import build_simd as resident
+
+            return resident(
+                batch, channels, spatial, groups, dtype, eps, weighted, biased, resident=True
+            )
         if (
             dtype in ("float16", "bfloat16")
             and 0 < n <= 32768

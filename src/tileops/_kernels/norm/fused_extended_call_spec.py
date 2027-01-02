@@ -39,6 +39,9 @@ class QKNormRoPECall(CallSpec):
     cache_dtype: torch.dtype = torch.float32
     eps: float = 1e-6
     layout: str = "neox"
+    centered: bool = False
+    sections: tuple[int, ...] | None = None
+    interleaved: bool = False
 
 
 class QKNormRoPEFwdInterface(KernelInterface):

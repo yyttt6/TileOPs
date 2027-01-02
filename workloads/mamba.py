@@ -891,6 +891,7 @@ def mamba2_fwd_ref(
     chunk_size: int,
     dt_softplus: bool,
     initial_states: torch.Tensor | None = None,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch reference for the Mamba-2 State-Space Dual (SSD) forward pass.
 
@@ -926,7 +927,7 @@ def mamba2_fwd_ref(
         dt_val = dt_val + dt_bias.float()
     if dt_softplus:
         dt_val = F.softplus(dt_val)
-    dt_val = torch.clamp(dt_val, min=0.0)
+    dt_val = torch.clamp(dt_val, min=dt_limit[0], max=dt_limit[1])
     dt_chunked = dt_val.reshape(b, num_chunks, Q, h).permute(0, 3, 1, 2)
     dA = dt_chunked * A.float().view(1, h, 1, 1)
     dA_cumsum = dA.cumsum(dim=-1)
@@ -999,7 +1000,16 @@ class Mamba2FwdCall(CallWorkload):
     def ref_program(self, x, dt, A, B, C, dt_bias, initial_states):
         indices = self.call.indices
         return mamba2_fwd_ref(
-            x, dt, A, B, C, dt_bias, indices["chunk_size"], indices["dt_softplus"], initial_states
+            x,
+            dt,
+            A,
+            B,
+            C,
+            dt_bias,
+            indices["chunk_size"],
+            indices["dt_softplus"],
+            initial_states,
+            indices.get("dt_limit", (0.0, float("inf"))),
         )
 
     def verification(self, *inputs):

@@ -4,6 +4,7 @@ from benchmarks._cases import Entry
 from benchmarks.api import Implementation
 from workloads.gemm import (
     BMMFP8Workload,
+    BMMW8A16Workload,
     BMMWorkload,
     GEMMFP8Workload,
     GEMMINT8W8A8Workload,
@@ -21,6 +22,7 @@ def _prepacked_weight(op, case) -> Implementation:
 
 
 ENTRIES = {
+    "BMMW8A16FwdOp": Entry(BMMW8A16Workload.from_call),
     "BMMFwdOp": Entry(BMMWorkload.from_call),
     "BMMFP8FwdOp": Entry(BMMFP8Workload.from_call),
     "GEMMFwdOp": Entry(GEMMWorkload.from_call),

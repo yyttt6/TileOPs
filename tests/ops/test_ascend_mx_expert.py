@@ -455,3 +455,46 @@ def test_masked_fp32_nz_weight_planes():
         if live:
             torch.testing.assert_close(actual[g, :live], expected[g], atol=0, rtol=0)
         assert torch.isnan(actual[g, live:]).all()
+
+
+def test_mxfp4_tight_empty_uneven_and_reused_panels():
+    """Check row ownership and output boundaries without relying on the packer's map."""
+    from tileops.moe import ContiguousLayoutSpec, MoEGroupedGEMMMXFP4FwdOp
+
+    device = torch.device(run_device())
+    if device.type != "npu":
+        pytest.skip("Ascend MXFP4 contiguous layout")
+    e, n, k = 256, 4096, 2048
+    op = MoEGroupedGEMMMXFP4FwdOp(layout=ContiguousLayoutSpec.tight_physical_psum())
+
+    def scales(shape):
+        return torch.full(shape, 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+
+    # Only the first activation contributes. Every expert has a distinct
+    # repeating code pattern across the 4096 output columns.
+    codes = (torch.arange(e)[:, None] + torch.arange(n)[None, :]) % 16
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    bank = torch.zeros(e, n, k // 2, dtype=torch.uint8, device=device)
+    bank[..., 0].copy_(codes.byte().to(device))
+    ws = scales((e, n, k // 32))
+    ends = torch.empty(e, dtype=torch.int32, device=device)
+    for rows, sizes in [
+        (3072, [0, 1, 127, 0, 129, 2815]),
+        (6, [0, 0, 4, 1, 0, 1]),
+        (3072, [5, 256, 0, 0, 129, 2682]),
+    ]:
+        counts = torch.zeros(e, dtype=torch.long)
+        counts[[0, 1, 8, 37, 119, 255]] = torch.tensor(sizes)
+        assert counts.sum() == rows
+        ends.copy_(counts.cumsum(0).int().to(device))
+        x = torch.zeros(rows, k)
+        x[:, 0] = torch.arange(rows) % 7 - 3
+        a = x.to(torch.float8_e4m3fn).to(device)
+        expected = grid[codes].repeat_interleave(counts, dim=0) * x[:, :1]
+        guard = torch.full((rows + 2, n), -97.0, device=device, dtype=torch.bfloat16)
+        out = guard[1:-1]
+        got = op(a, scales((rows, k // 128)), bank, ws, ends, out=out)
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(got.cpu(), expected.bfloat16())
+        assert torch.equal(guard[0].cpu(), torch.full((n,), -97.0, dtype=torch.bfloat16))
+        assert torch.equal(guard[-1].cpu(), torch.full((n,), -97.0, dtype=torch.bfloat16))

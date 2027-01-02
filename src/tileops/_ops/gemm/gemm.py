@@ -40,13 +40,14 @@ from tileops._kernels.gemm.w4a8_repack import W4A8_LAYOUT
 from tileops._kernels.gemm.w4a16 import W4A16_LAYOUT
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op as TypedOp
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
 __all__ = ["GEMMFP8FwdOp", "GEMMFwdOp", "GEMMINT8W8A8FwdOp", "GEMMW4A8FwdOp", "GEMMW4A16FwdOp"]
 
 
-class GEMMFwdOp(Op):
+class GEMMFwdOp(TypedOp):
     """Dense GEMM. Nothing is committed at construction: ``m, n, k`` and the dtype
     come from the ``forward`` inputs, so ``eval_roofline()`` is valid only after a call.
 
@@ -72,6 +73,8 @@ class GEMMFwdOp(Op):
         trans_a: bool = False,
         trans_b: bool = True,
         *,
+        out_dtype: torch.dtype | None = None,
+        activation: str | None = None,
         target: Target = None,
     ) -> None:
         """Build the op. Shapes and dtypes are taken from the first call.
@@ -79,20 +82,28 @@ class GEMMFwdOp(Op):
         Args:
             trans_a: Whether ``a`` is stored transposed ($[K \\times M]$).
             trans_b: Whether ``b`` is stored transposed ($[N \\times K]$). Default ``True`` (NT).
+            out_dtype: Keep the FP32 accumulator when set to torch.float32.
+            activation: Apply silu_and_mul to the rounded gate and up projections.
             target: Which set of kernels serves this op — a target name, ``BUILTIN``
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
+        self.out_dtype = out_dtype
+        self.activation = activation
         self.trans_a = trans_a
         self.trans_b = trans_b
         super().__init__(target=target)
 
-    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Multiply the two matrices under the layout the constructor selected.
 
         Args:
             a: Left operand, $[M \\times K]$, or $[K \\times M]$ when ``trans_a``.
             b: Right operand, $[N \\times K]$ under the default NT layout, or
                 $[K \\times N]$ when ``trans_b`` is false.
+
+            bias: Optional vector added to each row before narrowing.
 
         Returns:
             The product, $[M \\times N]$, in the dtype of the inputs.
@@ -113,12 +124,20 @@ class GEMMFwdOp(Op):
                 n=b.shape[0] if self.trans_b else b.shape[1],
                 k=k,
                 dtype=a.dtype,
+                has_bias=bias is not None,
+                out_dtype=self.out_dtype,
+                activation=self.activation,
                 trans_a=self.trans_a,
                 trans_b=self.trans_b,
                 device=a.device,
             )
 
-        return self.kernel_for("gemm", call)(a, b)
+        kernel = self.kernel_for("gemm", call)
+        if bias is None and self.out_dtype is None and self.activation is None:
+            return kernel(a, b)
+        if a.device.type != "npu":
+            raise NotImplementedError("The extended GEMM epilogue requires Ascend")
+        return kernel(a, b, bias)
 
     def roof_key(self) -> str:
         return tensor_core_roof(self.last_call.indices["T"])

@@ -79,6 +79,10 @@ class TopKSelectWorkload(WorkloadBase):
 class TopKSelectCall(CallWorkload, TopKSelectWorkload):
     """A manifest call of TopKSelectFwdOp; the row's generators give the windows."""
 
+    def gen_inputs(self):
+        # Preserve the original positional call shape for selectors without extras.
+        return super().gen_inputs()[:3]
+
     def __init__(self, call) -> None:
         CallWorkload.__init__(self, call)
         indices = call.indices
@@ -92,5 +96,3 @@ class TopKSelectCall(CallWorkload, TopKSelectWorkload):
             torch.float32,
             torch.int32,
         )
-
-    gen_inputs = CallWorkload.gen_inputs

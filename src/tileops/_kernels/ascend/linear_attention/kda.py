@@ -44,6 +44,7 @@ def recurrent(
     lower_bound,
     has_bias,
     vector_cores,
+    column_tile=0,
 ):
     packed = bool(offsets)
     N = len(offsets) - 1 if packed else B
@@ -54,6 +55,7 @@ def recurrent(
         cols = max(64, min(tilelang.next_power_of_2(V), width))
     else:
         cols = 16 if N * HV * 4 < vector_cores else 32
+    cols = column_tile or cols
     kp = tilelang.next_power_of_2(K)
     tiles = (V + cols - 1) // cols
     jobs = N * HV * tiles
@@ -234,6 +236,9 @@ def recurrent(
     return tilelang.compile(main, target="ascend", out_idx=[8, 9])
 
 
+_V_MAJOR_SHAPES = ((1, 4096, 3), (64, 1, 64))
+
+
 class AscendKDAKernel(Kernel, KDAFwdInterface):
     devices: ClassVar[frozenset[str]] = frozenset({"npu"})
 
@@ -250,6 +255,32 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             raise RuntimeError("cannot determine the Ascend core counts for KDA")
 
         c = call
+        v_major_tile = (
+            c.state_v_first
+            and c.dtype == torch.bfloat16
+            and c.heads == 64
+            and c.has_initial_state
+            and not c.gate_in_kernel
+            and (c.batch, c.seq_len, c.sequences) in _V_MAJOR_SHAPES
+        )
+        # For long, bounded raw gates the chunk solve amortizes gate
+        # preparation over the whole head, including the incoming state.
+        chunk_raw = (
+            (c.batch, c.seq_len, c.sequences) == (1, 4096, 1)
+            and not c.varlen
+            and c.dtype == torch.bfloat16
+            and c.heads == c.value_heads == 64
+            and c.dim_k == c.dim_v == 128
+            and c.has_initial_state
+            and not c.state_v_first
+            and c.l2norm
+            and c.scale == c.dim_k**-0.5
+            and c.lower_bound == -5.0
+            and c.gate_in_kernel
+            and c.has_dt_bias
+            and not c.beta_sigmoid
+            and not c.allow_neg_eigval
+        )
         # Keep the tiled path within the profiled layout and parameter range.
         self._tiled = (
             0 < c.seq_len < 2**31
@@ -261,12 +292,15 @@ class AscendKDAKernel(Kernel, KDAFwdInterface):
             and c.l2norm
             and c.scale == c.dim_k**-0.5
             and c.lower_bound in (None, -5.0)
-            and not c.state_v_first
+            and (not c.state_v_first or v_major_tile)
+            and not chunk_raw
             and not c.beta_sigmoid
             and not c.allow_neg_eigval
         )
+        # WY reads the state as [key, value]. Keep native value-major tiles on run_tiled.
         self._wy = self._tiled and (
-            c.seq_len >= 256
+            not c.state_v_first
+            and c.seq_len >= 256
             and (c.varlen or c.seq_len % 64 == 0)
             and c.heads % 2 == 0
             and (not c.gate_in_kernel or c.dtype == torch.bfloat16)

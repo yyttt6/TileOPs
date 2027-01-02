@@ -29,6 +29,11 @@ def test_fused_topk_bench(case) -> None:
     top_k, scoring_func, renormalize = op.top_k, op.scoring_func, op.renormalize
     num_tokens = gating_output.shape[0]
 
+    if len(case.inputs) == 3 or scoring_func == "sqrtsoftplus":
+        # The vLLM sigmoid/softmax routers select their own ids.
+        bench.Runner(op, case).compare({"torch-ref": case.reference})
+        return
+
     if op.num_expert_group > 1:
         if correction_bias is None or scoring_func != "sigmoid":
             # vLLM's fused grouped_topk takes only a biased sigmoid.

@@ -508,6 +508,7 @@ def _attention(
     return_dtype=None,
     packed_rope=False,
     unpack_workers=64,
+    cube_blocks=32,
 ):
     out_type = return_dtype or dtype
     tiles = T.dynamic("output_tiles")
@@ -867,7 +868,7 @@ def _attention(
         out: T.Tensor((kh, tiles, 2, rows, vp), out_type),
         lse: T.Tensor((kh, tiles, 2, rows), "float32") if with_lse else None,
     ):
-        with T.MixedKernel(32) as (bx, sub):
+        with T.MixedKernel(cube_blocks) as (bx, sub):
             if raw_kh:
                 qu = T.alloc_shared((rows, dp), dtype)
             if ps or raw_kh:
@@ -1408,7 +1409,7 @@ def _attention(
                                 )
                     if with_lse:
                         T.copy(maxv, lse[g, qp // bm, sub, :])
-                    task += 32
+                    task += cube_blocks
                 task -= jobs
 
     program = tilelang.compile(main, target="ascend", out_idx=[])
@@ -1519,7 +1520,7 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
         if not tq or not tk:
             return q.new_zeros((tq, h, dim), dtype=c.dtype)
         group = h // g
-        bm, bn = 32, 128
+        bm, bn = 32, _key_tile(c, tq, tk)
         if dim > 128:
             bm = _wide_query_rows(
                 dim,
@@ -1632,7 +1633,11 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
             out = q.new_empty((tq, h, dim), dtype=c.dtype)
             if self.aligned:
                 den = sinks if sinks is not None else q.new_empty((h,), dtype=torch.float32)
-                aligned = _packed_prefill(c, 16 if workers else 32)
+                # Pair the measured key tile with its aligned prefill grid.
+                cores = 16 if workers else 32
+                if bn == 64:
+                    cores = 32 if workers else 16
+                aligned = _packed_prefill(c, cores)
                 aligned(
                     q.unsqueeze(0),
                     k.unsqueeze(0),
@@ -1725,3 +1730,32 @@ class AscendGQAVarlenKernel(Kernel, GQAVarlenFwdInterface):
 
 
 register_kernel_type("GQAVarlenFwdOp", "ascend", AscendGQAVarlenKernel)
+
+
+_NARROW_KEYS = {
+    (32, 128, 66351, 32, 8, 128, True, -1, False, False, "bfloat16"),
+    (32, 128, 66351, 32, 8, 128, True, -1, False, False, "float16"),
+    (32, 543, 104589, 64, 8, 64, True, 128, True, False, "bfloat16"),
+    (32, 543, 104589, 64, 8, 64, True, 128, True, False, "float16"),
+    (256, 256, 520474, 32, 8, 128, True, -1, False, False, "bfloat16"),
+    (256, 256, 520474, 32, 8, 128, True, -1, False, False, "float16"),
+}
+
+
+def _key_tile(call, total_q, total_k):
+    if call.is_fp8 or call.softcap or call.window_size_right != -1:
+        return 128
+    key = (
+        call.batch,
+        total_q,
+        total_k,
+        call.heads,
+        call.heads_kv,
+        call.dim,
+        call.is_causal,
+        call.window_size_left,
+        call.has_sinks,
+        call.fuse_rope,
+        str(call.dtype).removeprefix("torch."),
+    )
+    return 64 if key in _NARROW_KEYS else 128

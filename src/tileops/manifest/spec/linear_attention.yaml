@@ -73,6 +73,69 @@ GDNFwdOp:
   family: linear_attention
   status: implemented
   ref_api: flashinfer.gdn_prefill.chunk_gated_delta_rule
+  overload:
+    'on': P
+    signature:
+      types:
+        State:
+          params: {vf: Bool, pooled: Bool, Ns: Dim, P: Dim, HV: Dim, K: Dim, V: Dim}
+          match: [vf, pooled]
+          cases:
+          - {when: [false, false], is: "[Ns, HV, K, V]"}
+          - {when: [true, false], is: "[Ns, HV, V, K]"}
+          - {when: [false, true], is: "[P, HV, K, V]"}
+          - {when: [true, true], is: "[P, HV, V, K]"}
+        Slots:
+          params: {spec: Bool, Ns: Dim, L: Dim}
+          match: spec
+          cases:
+          - {when: false, is: "[Ns]"}
+          - {when: true, is: "[Ns, L]"}
+      forall: {B: Dim, S: Dim, H: Dim, HV: Dim, K: Dim, V: Dim, N: Dim, P: Dim, L: Dim, T: "DType[float16 | bfloat16]", seq_lens: "Seq[Int]"}
+      params:
+        scale: {type: "float | None", default: null}
+        use_qk_l2norm_in_kernel: {type: bool, default: false}
+        use_beta_sigmoid_in_kernel: {type: bool, default: false}
+        allow_neg_eigval: {type: bool, default: false}
+        state_v_first: {type: bool, default: false}
+        use_gate_in_kernel: {type: bool, default: false}
+        validate_inputs: {type: bool, default: false, kw_only: true}
+      inputs:
+        q: {dtype: T, shape: "[B, S, H, K]"}
+        k: {dtype: T, shape: "[B, S, H, K]"}
+        v: {dtype: T, shape: "[B, S, HV, V]"}
+        g: {dtype: T, shape: "[B, S, HV]"}
+        beta: {dtype: T, shape: "[B, S, HV]"}
+        initial_state: {dtype: float32, shape: "State[state_v_first, present(state_indices), Ns, P, HV, K, V]", type: "Tensor | None", default: null, mutated: "present(state_indices)"}
+        cu_seqlens: {dtype: int64, shape: "[N + 1]", type: "Tensor | None", default: null, values: "prefix_sum(seq_lens)", requires: ["prefix_offsets(S)", "max_segment(L if present(num_accepted_tokens) else S)"]}
+        cu_seqlens_cpu: {dtype: int64, shape: "[N + 1]", type: "Tensor | None", default: null, device: cpu, values: "prefix_sum(seq_lens)", requires: ["prefix_offsets(S)", "max_segment(L if present(num_accepted_tokens) else S)"]}
+        A_log: {dtype: float32, shape: "[HV]", type: "Tensor | None", default: null}
+        dt_bias: {dtype: float32, shape: "[HV]", type: "Tensor | None", default: null}
+        state_indices: {dtype: int32, shape: "Slots[present(num_accepted_tokens), Ns, L]", type: "Tensor | None", default: null, kw_only: true, values: "distinct_ids(slots, P)", requires: ["in_range(-1, P)"]}
+        num_accepted_tokens: {dtype: int32, shape: "[Ns]", type: "Tensor | None", default: null, kw_only: true, values: "full((Ns,), 1)", requires: ["in_range(1, L + 1)"]}
+      outputs:
+        o: {dtype: T, shape: "[B, S, HV, V]"}
+        final_state: {dtype: float32, shape: "State[state_v_first, present(state_indices), Ns, P, HV, K, V]", alias: initial_state}
+      let:
+        # Sequences, and the shape of their slot indices.
+        Ns: "N if present(cu_seqlens) else B"
+        slots: "(Ns, L) if present(num_accepted_tokens) else (Ns,)"
+      shape_rules:
+      - "present(dt_bias) == use_gate_in_kernel"
+      - "present(A_log) == use_gate_in_kernel"
+      - "H > 0 and HV % H == 0"
+      - "K > 0 and V > 0"
+      - "not present(cu_seqlens_cpu) or present(cu_seqlens)"
+      - "not present(cu_seqlens) or B == 1"
+      - "not allow_neg_eigval or use_beta_sigmoid_in_kernel"
+      - "not present(scale) or -inf < scale < inf"
+      - "not present(state_indices) or present(initial_state)"
+      - "not present(num_accepted_tokens) or present(state_indices)"
+      # A sequence writes the state after each of its tokens to a slot of its own.
+      - "not present(num_accepted_tokens) or present(cu_seqlens) or S <= L"
+    roofline:
+      func: "tileops._perf.formulas.gdn_fwd_roofline"
+
   signature:
     types:
       State:
@@ -260,6 +323,12 @@ GDNFwdOp:
   - {B: 128, S: 1, H: 16, HV: 32, K: 128, V: 128, dtype_cases: [{T: float16}, {T: bfloat16}], label: q35-gva-decode-b128, some: [initial_state]}
   - {B: 256, S: 1, H: 16, HV: 32, K: 128, V: 128, dtype_cases: [{T: float16}, {T: bfloat16}], label: q35-gva-decode-b256, some: [initial_state]}
   - {B: 512, S: 1, H: 16, HV: 32, K: 128, V: 128, dtype_cases: [{T: float16}, {T: bfloat16}], label: q35-gva-decode-b512, some: [initial_state]}
+  - {B: 4, S: 1, H: 16, HV: 48, K: 128, V: 128, P: 16, use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, state_indices], label: qwen3.6-27b-dec-padded, dtype_cases: [{T: bfloat16}]}
+  - {B: 64, S: 1, H: 16, HV: 48, K: 128, V: 128, P: 256, use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, state_indices], label: qwen3.6-27b-dec-pool, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, S: 4096, H: 16, HV: 48, K: 128, V: 128, P: 256, seq_lens: [3000, 1000, 96], use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, cu_seqlens, state_indices], label: qwen3.6-27b-pf-pool, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, S: 256, H: 16, HV: 48, K: 128, V: 128, P: 512, L: 4, seq_lens: 'repeat(4, 64)', use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, cu_seqlens, state_indices, num_accepted_tokens], label: qwen3.6-27b-spec-verify, dtype_cases: [{T: bfloat16}]}
+  - {B: 64, S: 1, H: 16, HV: 32, K: 128, V: 128, P: 256, use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, state_indices], label: qwen3.6-35b-a3b-dec-pool, dtype_cases: [{T: bfloat16}]}
+  - {B: 64, S: 4, H: 16, HV: 32, K: 128, V: 128, P: 512, L: 4, use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, state_indices, num_accepted_tokens], label: qwen3.6-35b-a3b-spec, dtype_cases: [{T: bfloat16}]}
   roofline:
     # Each transform the op may leave to the kernel: normalizing one head vector is its sum
     # of squares, the epsilon, the reciprocal square root and the scale; the gate is a bias,
@@ -281,6 +350,70 @@ KDAFwdOp:
   family: linear_attention
   status: implemented
   ref_api: fla.ops.kda.fused_recurrent_kda
+  overload:
+    'on': P
+    signature:
+      types:
+        State:
+          params: {vf: Bool, pooled: Bool, Ns: Dim, P: Dim, HV: Dim, K: Dim, V: Dim}
+          match: [vf, pooled]
+          cases:
+          - {when: [false, false], is: "[Ns, HV, K, V]"}
+          - {when: [true, false], is: "[Ns, HV, V, K]"}
+          - {when: [false, true], is: "[P, HV, K, V]"}
+          - {when: [true, true], is: "[P, HV, V, K]"}
+        Slots:
+          params: {spec: Bool, Ns: Dim, L: Dim}
+          match: spec
+          cases:
+          - {when: false, is: "[Ns]"}
+          - {when: true, is: "[Ns, L]"}
+      forall: {B: Dim, S: Dim, H: Dim, HV: Dim, K: Dim, V: Dim, N: Dim, P: Dim, L: Dim, T: "DType[float16 | bfloat16]", seq_lens: "Seq[Int]"}
+      params:
+        scale: {type: "float | None", default: null}
+        use_qk_l2norm_in_kernel: {type: bool, default: false}
+        use_beta_sigmoid_in_kernel: {type: bool, default: false}
+        allow_neg_eigval: {type: bool, default: false}
+        state_v_first: {type: bool, default: false}
+        use_gate_in_kernel: {type: bool, default: false}
+        lower_bound: {type: "float | None", default: null}
+        validate_inputs: {type: bool, default: false, kw_only: true}
+      inputs:
+        q: {dtype: T, shape: "[B, S, H, K]"}
+        k: {dtype: T, shape: "[B, S, H, K]"}
+        v: {dtype: T, shape: "[B, S, HV, V]"}
+        g: {dtype: T, shape: "[B, S, HV, K]"}
+        beta: {dtype: T, shape: "[B, S, HV]"}
+        initial_state: {dtype: float32, shape: "State[state_v_first, present(state_indices), Ns, P, HV, K, V]", type: "Tensor | None", default: null, mutated: "present(state_indices)"}
+        cu_seqlens: {dtype: int64, shape: "[N + 1]", type: "Tensor | None", default: null, values: "prefix_sum(seq_lens)", requires: ["prefix_offsets(S)", "max_segment(L if present(num_accepted_tokens) else S)"]}
+        cu_seqlens_cpu: {dtype: int64, shape: "[N + 1]", type: "Tensor | None", default: null, device: cpu, values: "prefix_sum(seq_lens)", requires: ["prefix_offsets(S)", "max_segment(L if present(num_accepted_tokens) else S)"]}
+        A_log: {dtype: float32, shape: "[HV]", type: "Tensor | None", default: null}
+        dt_bias: {dtype: float32, shape: "[HV * K]", type: "Tensor | None", default: null}
+        state_indices: {dtype: int32, shape: "Slots[present(num_accepted_tokens), Ns, L]", type: "Tensor | None", default: null, kw_only: true, values: "distinct_ids(slots, P)", requires: ["in_range(-1, P)"]}
+        num_accepted_tokens: {dtype: int32, shape: "[Ns]", type: "Tensor | None", default: null, kw_only: true, values: "full((Ns,), 1)", requires: ["in_range(1, L + 1)"]}
+      outputs:
+        o: {dtype: T, shape: "[B, S, HV, V]"}
+        final_state: {dtype: float32, shape: "State[state_v_first, present(state_indices), Ns, P, HV, K, V]", alias: initial_state}
+      let:
+        # Sequences, and the shape of their slot indices.
+        Ns: "N if present(cu_seqlens) else B"
+        slots: "(Ns, L) if present(num_accepted_tokens) else (Ns,)"
+      shape_rules:
+      - "present(A_log) == use_gate_in_kernel"
+      - "H > 0 and HV % H == 0"
+      - "K > 0 and V > 0"
+      - "not present(cu_seqlens_cpu) or present(cu_seqlens)"
+      - "not present(cu_seqlens) or B == 1"
+      - "not allow_neg_eigval or use_beta_sigmoid_in_kernel"
+      - "not present(dt_bias) or use_gate_in_kernel"
+      - "not present(lower_bound) or use_gate_in_kernel"
+      - "not present(state_indices) or present(initial_state)"
+      - "not present(num_accepted_tokens) or present(state_indices)"
+      # A sequence writes the state after each of its tokens to a slot of its own.
+      - "not present(num_accepted_tokens) or present(cu_seqlens) or S <= L"
+    roofline:
+      func: "tileops._perf.formulas.kda_fwd_roofline"
+
   signature:
     types:
       State:
@@ -380,6 +513,10 @@ KDAFwdOp:
   - {B: 256, S: 1, H: 32, HV: 32, K: 128, V: 128, use_qk_l2norm_in_kernel: true, some: [initial_state], dtype_cases: [{T: bfloat16}], label: kda-tp1-decode-b256}
   - {B: 32, S: 1, H: 4, HV: 4, K: 128, V: 128, use_qk_l2norm_in_kernel: true, some: [initial_state], dtype_cases: [{T: bfloat16}], label: kda-tp8-decode-b32}
   - {B: 256, S: 1, H: 4, HV: 4, K: 128, V: 128, use_qk_l2norm_in_kernel: true, some: [initial_state], dtype_cases: [{T: bfloat16}], label: kda-tp8-decode-b256}
+  - {B: 64, S: 1, H: 64, HV: 64, K: 128, V: 128, P: 256, use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, state_indices], label: glm-5.3-flash-dec-pool, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, S: 4096, H: 64, HV: 64, K: 128, V: 128, P: 256, seq_lens: [3000, 1000, 96], use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, cu_seqlens, state_indices], label: glm-5.3-flash-pf-pool, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, S: 4096, H: 64, HV: 64, K: 128, V: 128, P: 1, use_qk_l2norm_in_kernel: true, use_gate_in_kernel: true, lower_bound: -5.0, some: [initial_state, state_indices, dt_bias, A_log], label: glm-5.3-flash-pf-raw, dtype_cases: [{T: bfloat16}]}
+  - {B: 1, S: 256, H: 64, HV: 64, K: 128, V: 128, P: 512, L: 4, seq_lens: 'repeat(4, 64)', use_qk_l2norm_in_kernel: true, state_v_first: true, some: [initial_state, cu_seqlens, state_indices, num_accepted_tokens], label: glm-5.3-flash-spec, dtype_cases: [{T: bfloat16}]}
   roofline:
     # The per-token recurrence (the signature carries no chunk size). Per token and value
     # head: exp(g), the decay, k^T S, v - k^T S and beta, the rank-1 update and the q^T S

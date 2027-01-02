@@ -31,6 +31,7 @@ def _kda_kernel(
     neg_eigval,
     scale,
     vector_cores,
+    values_per_warp=0,
 ):
     BK = (DK + 31) // 32 * 32
     RD = BK // 32
@@ -53,6 +54,10 @@ def _kda_kernel(
     VECTOR = (
         norm and abs(scale) <= 1.0 and not beta_sigmoid and not vfirst and S > 1 and DK == DV == 128
     )
+    # A whole 128-column head fits the long value-major scan. Retain
+    # two owners per head on single-token decode.
+    v_columns = 16 if S == 4096 and B == 1 and N == 3 and HV == 64 and DK == DV == 128 else 8
+    VPW = values_per_warp or (v_columns if vfirst else VPW)
     # Keep the exceptional SIMT path small even for wide SIMD tiles. Decode
     # still processes the entire warp's columns together.
     SIMT_COLS = 1 if VECTOR else VPW
@@ -62,7 +67,8 @@ def _kda_kernel(
     TASKS = N * HV * VT
     NB = min(vector_cores, TASKS)
     SP = BV + 8
-    tile_shape = (BV, BK) if VECTOR else (BK, SP)
+    native_v = vfirst and has_state and DK == DV == 128
+    tile_shape = (BV, BK) if VECTOR else ((BV, BK + 8) if native_v else (BK, SP))
     available = 216 * 1024 - tile_shape[0] * tile_shape[1] * 4 - 4096
     max_tokens = available // (18 * BK + (8 if VECTOR else 4) * PV + 18)
     CT = 1 if S == 1 or max_tokens < 8 else min(64, max_tokens // 8 * 8)
@@ -253,7 +259,7 @@ def _kda_kernel(
                     for j in T.unroll(RD):
                         state[u, j] = T.float32(0)
                         if lane + j * 32 < DK and column + u < valid_v:
-                            if VECTOR:
+                            if VECTOR or native_v:
                                 state[u, j] = su[column + u, lane + j * 32]
                             else:
                                 state[u, j] = su[lane + j * 32, column + u]
@@ -331,7 +337,7 @@ def _kda_kernel(
                 for u in T.unroll(SIMT_COLS):
                     for j in T.unroll(RD):
                         if lane + j * 32 < DK and column + u < valid_v:
-                            if VECTOR:
+                            if VECTOR or native_v:
                                 su[column + u, lane + j * 32] = state[u, j]
                             else:
                                 su[lane + j * 32, column + u] = state[u, j]
@@ -486,6 +492,8 @@ def _kda_kernel(
                         length = T.cast(offsets[seq + 1], "int32") - first
                     if not has_state:
                         T.fill(su, 0.0)
+                    elif native_v:
+                        T.copy(initial[seq, hv, voff : voff + valid_v, 0:DK], su[0:valid_v, 0:DK])
                     elif VECTOR:
                         with T.SimtVF(threads=256):
                             for j, c in T.Parallel(DK, BV):
@@ -566,7 +574,9 @@ def _kda_kernel(
                             yu[0:valid_t, 0:valid_v],
                             output[row, t0 : t0 + valid_t, hv, voff : voff + valid_v],
                         )
-                    if VECTOR:
+                    if native_v:
+                        T.copy(su[0:valid_v, 0:DK], final[seq, hv, voff : voff + valid_v, 0:DK])
+                    elif VECTOR:
                         with T.SimtVF(threads=256):
                             for j, c in T.Parallel(DK, BV):
                                 final[seq, hv, j, voff + c] = su[c, j]
@@ -585,7 +595,7 @@ def _kda_kernel(
 
 
 def run(call, q, k, v, g, beta, h0, a_log, dt_bias, offsets, vector_cores):
-    """Run the fused path on the key-major, 128-wide state."""
+    """Run the fused path on supported 128-wide state layouts."""
     if offsets is None:
         offsets = torch.empty(call.sequences + 1, device=q.device, dtype=torch.int64)
     output = torch.empty_like(v)

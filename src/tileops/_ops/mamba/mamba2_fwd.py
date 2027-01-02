@@ -25,7 +25,7 @@ from tileops._ops.mamba.ssd_chunk_cumsum import SSDChunkCumsumFwdOp
 from tileops._ops.mamba.ssd_chunk_scan import SSDChunkScanFwdOp
 from tileops._ops.mamba.ssd_chunk_state import SSDChunkStateFwdOp
 from tileops._ops.mamba.ssd_state_passing import SSDStatePassingFwdOp
-from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
@@ -54,6 +54,7 @@ class Mamba2FwdOp(Op):
         self,
         chunk_size: int = 256,
         dt_softplus: bool = True,
+        dt_limit: tuple[float, float] = (0.0, float("inf")),
         *,
         target: Target = None,
     ):
@@ -61,12 +62,14 @@ class Mamba2FwdOp(Op):
 
         Args:
             chunk_size:         Tokens per chunk (default 256).
+            dt_limit:           Lower and upper bounds after bias and optional softplus.
             dt_softplus:        Apply softplus to (dt + dt_bias) before use.
             target: Which set of kernels serves this op — a target name, ``BUILTIN``
                 for the in-tree kernels, or ``None`` to decide from the input device.
         """
         self.chunk_size = chunk_size
         self.dt_softplus = dt_softplus
+        self.dt_limit = dt_limit
         super().__init__(target=target)
         # Build the sub-ops now: a traced forward cannot build one on a miss.
         self._ssd_chunk_cumsum_op(torch.float16)
@@ -85,6 +88,8 @@ class Mamba2FwdOp(Op):
             chunk_size=self.chunk_size,
             out_dtype=dtype,
             dt_softplus=self.dt_softplus,
+            dt_min=self.dt_limit[0],
+            dt_max=self.dt_limit[1],
         )
 
     def _ssd_chunk_coupling_op(self) -> Op:

@@ -21,6 +21,7 @@ from tileops._kernels.moe import (
 )
 from tileops._ops.moe.contracts import ContiguousLayoutSpec, MaskedLayoutSpec, RoutingEpilogueSpec
 from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op as TypedOp
 from tileops._perf.profile import tensor_core_roof
 
 __all__ = [
@@ -351,7 +352,7 @@ class MoEExpertMLPFwdOp(Op):
         return self._down()(activated, w_down, layout_metadata, out=out, bias=b_down)
 
 
-class MoEPostPermuteFwdOp(Op):
+class MoEPostPermuteFwdOp(TypedOp):
     """Restore token order and apply the declared local routing epilogue.
 
     A caller-provided ``out`` must not overlap ``expert_output``, ``topk_weights``
@@ -396,6 +397,7 @@ class MoEPostPermuteFwdOp(Op):
         inverse_indices: torch.Tensor,
         *,
         out: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Restore token order, apply routing weights, reduce top-k, and cast.
 
@@ -406,6 +408,7 @@ class MoEPostPermuteFwdOp(Op):
             topk_weights: ``float32`` routing weights, $[T \\times K]$.
             inverse_indices: ``int32`` row of ``expert_output`` each route sits in,
                 $[T \\cdot K]$.
+            residual: An optional residual added after routing, before rounding.
             out: Buffer $[T \\times H]$ to write the result into, or ``None``.
 
         Returns:
@@ -431,7 +434,9 @@ class MoEPostPermuteFwdOp(Op):
                 top_k=topk_weights.shape[1],
             ),
         )
-        return kernel(expert_output, inverse_indices, topk_weights, out=out)
+        if residual is None:
+            return kernel(expert_output, inverse_indices, topk_weights, out=out)
+        return kernel(expert_output, inverse_indices, topk_weights, out=out, residual=residual)
 
 
 class MoELayoutRowsRoofline:

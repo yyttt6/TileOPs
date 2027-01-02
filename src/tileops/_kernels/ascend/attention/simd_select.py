@@ -19,6 +19,7 @@ def topk_select_simd(R: int, N: int, K: int, G: int, W: int):
     assert simd_workspace_bytes(N, K, G) <= SIMD_WORKSPACE_LIMIT
     # Amortize vector setup across a longer run of tiles on a single decode row.
     VF_TILES = 32 if R == 1 and N == 16384 and K == 2048 else 16
+    parallel_bins = W == 64 and G == 1 and K == 512 and (R, N) in ((32768, 8192), (4096, 1024))
     NP = (N + 63) // 64 * 64
     KP = (K + 63) // 64 * 64
 
@@ -171,17 +172,66 @@ def topk_select_simd(R: int, N: int, K: int, G: int, W: int):
                                     T.simd.dhistv2(f1, digits, active8, bin=1)
                                 T.simd.vsts(hist[0, 0], f0, m16, dist="NORM_B16")
                                 T.simd.vsts(hist[1, 0], f1, m16, dist="NORM_B16")
-                            selected_bin = -1
-                            bucket_cursor = T.alloc_var("int32", init=255)
-                            while selected_bin < 0:
-                                bucket_count = T.cast(
-                                    hist[bucket_cursor // 128, bucket_cursor % 128], "int32"
-                                )
-                                if remaining > bucket_count:
-                                    remaining = remaining - bucket_count
-                                    bucket_cursor = bucket_cursor - 1
-                                else:
-                                    selected_bin = bucket_cursor
+                            if parallel_bins:
+                                # Reduce 32 groups of eight buckets in one warp,
+                                # then refine the selected group to a single digit.
+                                with T.SimtVF(threads=32):
+                                    lane = T.get_thread_binding()
+                                    lo = T.alloc_var("int32", init=0)
+                                    rank = T.alloc_var("int32", init=remaining)
+                                    part = T.alloc_var("int32", init=0)
+                                    for i in T.unroll(8, explicit=True):
+                                        part += T.cast(
+                                            hist[lane // 16, (lane % 16) * 8 + i], "int32"
+                                        )
+                                    for b in T.unroll(5, explicit=True):
+                                        mid = lo + (T.int32(128) >> b)
+                                        above = T.warp_reduce_sum(
+                                            T.if_then_else(
+                                                lane * 8 >= mid
+                                                and lane * 8 < mid + (T.int32(128) >> b),
+                                                part,
+                                                0,
+                                            )
+                                        )
+                                        if rank > above:
+                                            rank -= above
+                                        else:
+                                            lo = mid
+                                    inner = lo + (lane % 8)
+                                    pick = T.cast(hist[inner // 128, inner % 128], "int32")
+                                    for b in T.unroll(3, explicit=True):
+                                        mid = lo + (T.int32(4) >> b)
+                                        above = T.warp_reduce_sum(
+                                            T.if_then_else(
+                                                lane < 8
+                                                and inner >= mid
+                                                and inner < mid + (T.int32(4) >> b),
+                                                pick,
+                                                0,
+                                            )
+                                        )
+                                        if rank > above:
+                                            rank -= above
+                                        else:
+                                            lo = mid
+                                    if lane == 0:
+                                        counts[0] = T.cast(lo, "uint32")
+                                        counts[1] = T.cast(rank, "uint32")
+                                selected_bin = T.cast(counts[0], "int32")
+                                remaining = T.cast(counts[1], "int32")
+                            else:
+                                selected_bin = -1
+                                bucket_cursor = T.alloc_var("int32", init=255)
+                                while selected_bin < 0:
+                                    bucket_count = T.cast(
+                                        hist[bucket_cursor // 128, bucket_cursor % 128], "int32"
+                                    )
+                                    if remaining > bucket_count:
+                                        remaining = remaining - bucket_count
+                                        bucket_cursor = bucket_cursor - 1
+                                    else:
+                                        selected_bin = bucket_cursor
                             prefix = prefix | (T.cast(selected_bin, "uint32") << (24 - round * 8))
                             prefix_mask = prefix_mask | (T.uint32(255) << (24 - round * 8))
                         for group in T.serial(T.ceildiv(NP // 64, VF_TILES)):

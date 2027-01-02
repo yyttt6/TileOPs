@@ -9,6 +9,37 @@ FP8QuantPerTokenGroupFwdOp:
   status: implemented
   ref_api: vllm.model_executor.layers.quantization.utils.fp8_utils.per_token_group_quant_fp8
 
+  overload:
+    'on': group_size
+    signature:
+      forall: {S: Shape, K: Dim, T: "DType[float16 | bfloat16 | float32]"}
+      params:
+        group_size: {type: int}
+        eps: {type: float, default: 1.0e-10}
+        dtype: {type: "float8_e4m3fn | None", default: null}
+        column_major_scales: {type: bool, default: false}
+        tma_aligned_scales: {type: bool, default: false}
+        use_ue8m0: {type: "bool | None", default: null}
+        scale_dtype: {type: "float32 | float8_e8m0fnu", default: float32}
+        inplace: {type: bool, default: false}
+      inputs:
+        x: {dtype: T, shape: "[*S, K]", mutated: inplace}
+        out_q: {type: "Tensor | None", dtype: float8_e4m3fn, shape: "[*S, K]", contiguous: true, default: null, mutated: "present(out_q)"}
+      outputs:
+        q: {dtype: float8_e4m3fn, shape: "[*S, K]", alias: out_q, nullable: "not inplace"}
+        scale: {dtype: scale_dtype, shape: "[*S, K // group_size]", nullable: "not inplace"}
+        output: {dtype: T, shape: "[*S, K]", nullable: inplace, alias: x}
+      shape_rules:
+      - "group_size > 0 and K % group_size == 0"
+      # float8_e8m0fnu holds only powers of two; in place, no scale or code is stored, and
+      # the power-of-two scale makes q * scale exact.
+      - "scale_dtype == 'float32' or (present(use_ue8m0) and use_ue8m0)"
+      - "not inplace or (present(use_ue8m0) and use_ue8m0 and not present(out_q))"
+    roofline:
+      # Per element: abs, the group-max comparison, the scaling and the clamp, and the multiply
+      # back in place; per group: the amax floor and the scale.
+      flops: "(5 if inplace else 4) * prod(S) * K + 2 * prod(S) * (K // group_size)"
+
   signature:
     forall: {batch: Dim, seq_len_kv: Dim, kv_group: Dim, index_dim: Dim, T: "DType[float16 | bfloat16 | float32]"}
     inputs:
@@ -23,6 +54,22 @@ FP8QuantPerTokenGroupFwdOp:
   - {batch: 1, seq_len_kv: 8192, kv_group: 1, index_dim: 64, dtype_cases: [{T: float16}, {T: bfloat16}], label: kv-index-8k}
   - {batch: 1, seq_len_kv: 4096, kv_group: 1, index_dim: 128, dtype_cases: [{T: float32}], label: kv-index-4k}
   - {batch: 1, seq_len_kv: 3072, kv_group: 1, index_dim: 128, dtype_cases: [{T: float16}, {T: bfloat16}], label: kv-index-context-chunk}
+  - {S: [2, 64], K: 7168, group_size: 128, some: [out_q], label: dsv3-act-decode-out, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 7168, group_size: 128, label: dsv3-act-prefill, dtype_cases: [{T: bfloat16}]}
+  - {S: [1], K: 448, group_size: 64, eps: 0.0001, use_ue8m0: true, inplace: true, label: dsv4-flash-kv-fq-m1, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 448, group_size: 64, eps: 0.0001, use_ue8m0: true, inplace: true, label: dsv4-flash-kv-fq-m4k, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 1024, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n1024-m4k, dtype_cases: [{T: bfloat16}]}
+  - {S: [3000], K: 2048, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n2048-m3000, dtype_cases: [{T: bfloat16}]}
+  - {S: [1], K: 4096, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n4096-m1, dtype_cases: [{T: bfloat16}]}
+  - {S: [32768], K: 4096, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n4096-m32k, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 4096, group_size: 128, eps: 0.0001, use_ue8m0: true, label: dsv4-flash-n4096-m4k, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 4096, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n4096-m4k, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 8192, group_size: 128, eps: 0.0001, use_ue8m0: true, scale_dtype: float8_e8m0fnu, label: dsv4-flash-n8192-m4k, dtype_cases: [{T: bfloat16}]}
+  - {S: [4096], K: 128, group_size: 128, label: kv-index-flat-4k, dtype_cases: [{T: float32}]}
+  - {S: [8192], K: 64, group_size: 64, label: kv-index-flat-8k, dtype_cases: [{T: bfloat16}]}
+  - {S: [8192], K: 64, group_size: 64, label: kv-index-flat-8k, dtype_cases: [{T: float16}]}
+  - {S: [3072], K: 128, group_size: 128, label: kv-index-flat-ctx-chunk, dtype_cases: [{T: bfloat16}]}
+  - {S: [3072], K: 128, group_size: 128, label: kv-index-flat-ctx-chunk, dtype_cases: [{T: float16}]}
 
   roofline:
     # Per element: abs, the row-max comparison, the scaling and the clamp; per row: the amax

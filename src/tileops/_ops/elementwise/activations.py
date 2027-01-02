@@ -43,6 +43,7 @@ from tileops._ops.elementwise._base import (
     _ParamFreeActivationOp,
     _UnaryActivationMixin,
 )
+from tileops._ops.typed.op_base import Op as TypedOp
 from tileops.backend import Target
 
 
@@ -268,10 +269,25 @@ class SoftplusFwdOp(UnaryOp):
         )
 
 
-class SiLUAndMulFwdOp(FusedGatedOp):
+class SiLUAndMulFwdOp(TypedOp):
     """SiLU-and-Mul: y = silu(gate) * value."""
 
     kernel_types = {"silu_and_mul": SiLUAndMulFwdKernel}
+    interfaces = FusedGatedOp.interfaces
+
+    def __init__(self, swiglu_limit: float = 0.0, *, target: Target = None):
+        self.swiglu_limit = swiglu_limit
+        super().__init__(target=target)
+
+    def forward(self, input: torch.Tensor, *, scale: torch.Tensor | None = None) -> torch.Tensor:
+        """Apply an optional clamp and per-row FP32 multiplier before final rounding."""
+        x = input.contiguous()
+        kernel = self.kernel_for(ELEMENTWISE, lambda: FusedGatedOp._call_spec(self, x))
+        if scale is None and self.swiglu_limit == 0:
+            return kernel(x)
+        if x.device.type != "npu":
+            raise NotImplementedError("The scaled SiLU path requires Ascend")
+        return kernel(x, scale, self.swiglu_limit)
 
 
 class GELUAndMulFwdOp(FusedGatedOp):

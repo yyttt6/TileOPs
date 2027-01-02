@@ -182,6 +182,45 @@ if _ASCEND_IMPORT_ERROR is None:
         )
         return tilelang.compile(program, target="ascend", out_idx=-1)
 
+    @functools.lru_cache(maxsize=64)
+    def _scaled(m, n, dtype, limit, has_scale, tile):
+        tiles = (n + tile - 1) // tile
+        blocks = min(64, m * tiles)
+
+        @T.prim_func
+        def main(
+            x: T.Tensor((m, 2 * n), dtype),
+            factor: T.Tensor((m,), "float32") if has_scale else None,
+            y: T.Tensor((m, n), dtype),
+        ):
+            with T.Kernel(blocks) as bx:
+                gate = T.alloc_shared((tile,), dtype)
+                value = T.alloc_shared((tile,), dtype)
+                output = T.alloc_shared((tile,), dtype)
+                for step in T.Pipelined(T.ceildiv(m * tiles, blocks), num_stages=2):
+                    job = step * blocks + bx
+                    if job < m * tiles:
+                        row = job // tiles
+                        col = job % tiles * tile
+                        live = T.min(n - col, tile)
+                        T.copy(x[row, col : col + live], gate[:live])
+                        T.copy(x[row, n + col : n + col + live], value[:live])
+                        with T.SimtVF(threads=128):
+                            for i in T.Parallel(tile):
+                                if i < live:
+                                    g = T.cast(gate[i], "float32")
+                                    v = T.cast(value[i], "float32")
+                                    gate_in = T.min(g, limit) if limit > 0 else g
+                                    up = T.min(T.max(v, -limit), limit) if limit > 0 else v
+                                    result = gate_in / (1.0 + T.exp(-gate_in)) * up
+                                    if has_scale:
+                                        output[i] = T.cast(result * factor[row], dtype)
+                                    else:
+                                        output[i] = T.cast(result, dtype)
+                        T.copy(output[:live], y[row, col : col + live])
+
+        return tilelang.compile(main, target="ascend", out_idx=[-1])
+
     class AscendSiLUAndMulKernel(Kernel, FusedGatedFwdInterface):
         """TileLang-Ascend SiluAndMul: ``y = silu(gate) * value``, ``silu`` in fp32.
 
@@ -208,7 +247,7 @@ if _ASCEND_IMPORT_ERROR is None:
             self._dtype_str = _TORCH_DTYPE_TO_TL[dtype]
             self.kernel = _build_silu_and_mul_kernel(m, n, self._dtype_str) if m and n else None
 
-        def forward(self, input: torch.Tensor) -> torch.Tensor:
+        def forward(self, input: torch.Tensor, scale=None, limit=0.0) -> torch.Tensor:
             """Return ``silu(x[:, :n]) * x[:, n:]``; nothing is written in place."""
             if (
                 input.device.type != "npu"
@@ -220,6 +259,18 @@ if _ASCEND_IMPORT_ERROR is None:
                 return torch.empty((self.m, self.n), dtype=self.dtype, device=input.device)
             if not input.is_contiguous():
                 input = input.contiguous()
+            if scale is not None or limit != 0:
+                tile = min(2048, tilelang.next_power_of_2(self.n))
+                if (
+                    self.dtype == torch.bfloat16
+                    and self.n == 2048
+                    and limit == 10.0
+                    and (self.m, scale is not None)
+                    in ((4096, False), (24576, True), (196608, True))
+                ):
+                    tile = 1024
+                program = _scaled(self.m, self.n, self._dtype_str, limit, scale is not None, tile)
+                return program(input) if scale is None else program(input, scale.contiguous())
             return self.kernel(input)
 
     register_kernel_type("SiLUAndMulFwdOp", "ascend", AscendSiLUAndMulKernel)

@@ -70,6 +70,9 @@ def _compiled(op, inputs):
             op.num_kv_heads,
             op.eps,
             op.rope_layout,
+            op.zero_centered,
+            op.mrope_section,
+            op.mrope_interleaved,
         )
         return qkv
 
@@ -79,6 +82,9 @@ def _compiled(op, inputs):
 @pytest.mark.parametrize("case", bench.cases(FusedQKNormRoPEFwdOp), ids=lambda case: case.id)
 def test_fused_qk_norm_rope_bench(case) -> None:
     op = FusedQKNormRoPEFwdOp(**case.arguments)
+    if op.zero_centered or op.mrope_section is not None:
+        bench.Runner(op, case).compare({TORCH_COMPILE_TAG: _compiled(op, case.inputs)})
+        return
     bench.Runner(op, case).compare(
         {
             VLLM_TAG: _vllm(op, case.inputs),

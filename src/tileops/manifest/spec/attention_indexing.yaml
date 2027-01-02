@@ -8,6 +8,7 @@ FP8LightningIndexerFwdOp:
     forall: {B: Dim, S: Dim, S_kv: Dim, H: Dim, G: Dim, D: Dim, first: Dim, T: "DType[bfloat16 | float8_e4m3fn]", seq_lens: "Seq[Int]"}
     params:
       clean_logits: {type: bool, default: true}
+      assume_nonnegative_scale: {type: bool, default: false}
     inputs:
       index_q: {dtype: T, shape: "[B, S, H, D]"}
       index_k: {dtype: T, shape: "[B, S_kv, G, D]"}
@@ -46,33 +47,70 @@ FP8LightningIndexerFwdOp:
     func: tileops._perf.formulas.fp8_lightning_indexer_roofline
 
 TopKSelectFwdOp:
-  # Unordered along the top_k axis: a row selects the same positions every call and may
-  # place them in different slots. A window holding fewer than top_k positions fills the
-  # rest with S_kv, which selects nothing.
+  # Unordered along the top_k axis: a row selects the same positions every call and may place
+  # them in different slots. A window of fewer than top_k positions selects them all and fills
+  # the rest with fill_value (DeepSeek-V4-Flash Indexer.forward: topk(min(k, n)), fill -1).
+  # offset is added to the selected positions: one int (Indexer.forward) or one int32 per batch
+  # row (flashinfer.top_k_ragged_transform's offsets).
+  # flashinfer.top_k has no window, tail, pool_size or tail_align. One extra slot holds the
+  # incomplete block's index or -1 (transformers Qwen4ExpTextQSAIndexer.forward); with pool_size
+  # every position of a selected pool is returned, then the unclosed pool's (GLM-5.3-Flash).
+  # Those indexers append the tail; tail_align moves it ahead of a short window's fills, which a
+  # sparse attention stopping at a row's last live entry then skips.
   family: attention
   status: implemented
   ref_api: flashinfer.top_k
   signature:
-    forall: {B: Dim, S: Dim, S_kv: Dim, G: Dim}
+    forall: {B: Dim, S: Dim, S_kv: Dim, G: Dim, R: Shape}
     params:
       top_k: {type: int}
+      # The index of a slot no key fills; None is S_kv * pool_size, one past the last position.
+      fill_value: {type: "int | None", default: null, kw_only: true}
+      # A selected key p gives positions p * pool_size to p * pool_size + pool_size - 1.
+      pool_size: {type: int, default: 1, kw_only: true}
+      # The tail starts at min(roundup(n * pool_size, tail_align), top_k * pool_size) for a
+      # window's n selected keys, the fills past it; None puts it after all of them.
+      tail_align: {type: "int | None", default: null, kw_only: true}
     inputs:
       logits: {dtype: float32, shape: "[B, S, S_kv, G]"}
       # Row (b, s) selects from logits[b, s, starts[b, s]:ends[b, s]].
       starts: {dtype: int32, shape: "[B, S]", values: "full((B, S), 0)", requires: ["in_range(0, S_kv + 1)"]}
       ends: {dtype: int32, shape: "[B, S]", values: "full((B, S), S_kv)", requires: ["in_range(0, S_kv + 1)"]}
+      # Added to each selected position, not to fill_value: the keys follow offset others. A
+      # tensor holds one offset per batch row, which all of that row's S queries share.
+      offset: {type: "int | Tensor", dtype: int32, shape: "[B]", default: 0, kw_only: true, contiguous: true, values: "random_ints((B,), 0, 2 * S_kv)", requires: ["in_range(0, 2147483647 - S_kv * pool_size)"]}
+      # Copied verbatim after each group's top-k; it may name a mandatory tail block.
+      tail: {type: "Tensor | None", dtype: int32, shape: "[B, S, *R]", default: null, kw_only: true, values: "full((B, S, prod(R)) if len(R) > 0 else (B, S), S_kv)"}
     outputs:
-      indices: {dtype: int32, shape: "[B, S, G, top_k]"}
+      indices: {dtype: int32, shape: "[B, S, G, top_k * pool_size + (prod(R) if present(tail) else 0)]"}
     shape_rules:
-    - "0 < top_k and top_k <= S_kv"
+    - "0 < top_k and 0 < pool_size"
+    - "not present(tail_align) or 0 < tail_align"
+    # The selected positions plus offset are int32, and none of them is the fill.
+    - "member(offset) != 'int' or (0 <= offset and S_kv * pool_size + offset <= 2147483647)"
+    - "member(offset) != 'int' or offset == 0 or (present(fill_value) and (fill_value < offset or fill_value >= S_kv * pool_size + offset))"
+    - "member(offset) != 'Tensor' or (present(fill_value) and fill_value < 0)"
+    # The indices are int32.
+    - "not present(fill_value) or (-2147483648 <= fill_value and fill_value <= 2147483647)"
   workloads:
   - {B: 1, S: 32768, S_kv: 65536, G: 1, top_k: 1024, label: prefill-k1024}
   - {B: 1, S: 32768, S_kv: 65536, G: 1, top_k: 2048, label: prefill-k2048}
   - {B: 1, S: 1, S_kv: 16384, G: 1, top_k: 2048, label: ds-v32-topk-decode-b1}
+  - {B: 64, S: 2, S_kv: 8192, G: 1, top_k: 512, label: glm-5.3-flash-mtp-b64}
+  - {B: 64, S: 1, S_kv: 65536, G: 1, top_k: 512, label: qwen3.8-flash-256k-b64}
+  - {B: 1, S: 4096, S_kv: 1024, G: 1, top_k: 512, label: qwen3.8-flash-prefill}
+  - {B: 64, S: 1, S_kv: 8192, G: 1, top_k: 512, fill_value: -1, some: [offset], label: dsv4-flash-dec-b64-offs}
+  - {B: 64, S: 1, S_kv: 8192, G: 1, top_k: 512, fill_value: -1, offset: 128, label: dsv4-flash-off-dec-b64}
+  - {B: 1, S: 32768, S_kv: 8192, G: 1, top_k: 512, fill_value: -1, offset: 32768, label: dsv4-flash-off-pf32k}
+  - {B: 1, S: 4096, S_kv: 1024, G: 1, top_k: 512, fill_value: -1, offset: 4096, label: dsv4-flash-off-pf4k}
+  - {B: 1, S: 1, S_kv: 25, G: 1, top_k: 512, fill_value: -1, offset: 128, label: dsv4-flash-off-short-ctx}
+  - {B: 1, S: 1, S_kv: 1032, G: 1, R: [3], top_k: 512, fill_value: -1, pool_size: 4, some: [tail], label: glm-5.3-flash-pools}
+  - {B: 1, S: 400, S_kv: 100, G: 1, R: [3], top_k: 512, fill_value: -1, pool_size: 4, tail_align: 128, some: [tail], label: glm-5.3-flash-short-ctx}
+  - {B: 2, S: 3, S_kv: 1033, G: 2, R: [], top_k: 512, fill_value: -1, some: [offset, tail], label: grouped-tail-offsets}
+  - {B: 1, S: 1, S_kv: 1032, G: 1, R: [], top_k: 512, fill_value: -1, some: [tail], label: qwen-next-tail-decode}
+  - {B: 1, S: 1, S_kv: 128, G: 1, R: [], top_k: 512, fill_value: -1, some: [tail], label: qwen-next-tail-short}
   roofline:
     func: tileops._perf.formulas.topk_select_roofline
-
-
 GatedPoolCompressFwdOp:
   # Pools every ratio tokens of a request into one entry: per channel, softmax over the
   # window's tokens of score + ape[j] (j the token's slot in the window) in float32, the
@@ -138,3 +176,43 @@ GatedPoolCompressFwdOp:
   roofline:
     # The windows that close in the call, and the state rows they read and write.
     func: "tileops._perf.formulas.gated_pool_compress_roofline"
+
+
+FP8LightningIndexQueryFwdOp:
+  # The FP8 queries and folded head weights FP8LightningIndexerFwdOp scores with, from
+  # projected queries, as DeepSeek-V4-Flash's indexer prepares them (inference/model.py
+  # Indexer.forward, then act_quant): each head row of D rotates its trailing 2 * Rh columns by
+  # adjacent pairs at table row s + seqlen_offsets, takes the Hadamard transform scaled by
+  # 1 / sqrt(D) and is fake-quantized to e2m1 per 32 columns (FP4QuantPerGroupFwdOp), each
+  # rounding to bfloat16; then it is quantized to e4m3 under its power-of-two scale, its
+  # maximum floored at 1e-4 (FP8QuantPerTokenGroupFwdOp, use_ue8m0), and index_weights is
+  # weights times that scale in float32.
+  family: attention
+  status: implemented
+  ref_api: workloads.attention.fp8_lightning_index_query.index_query
+  signature:
+    forall: {S: Dim, H: Dim, D: Dim, P: Dim, Rh: Dim, W: "DType[bfloat16 | float32]"}
+    inputs:
+      q: {dtype: bfloat16, shape: "[S, H, D]"}
+      weights: {dtype: W, shape: "[S, H]"}
+      cos: {dtype: float32, shape: "[P, Rh]"}
+      sin: {dtype: float32, shape: "[P, Rh]"}
+      seqlen_offsets: {type: "int | Tensor", dtype: int32, shape: "[1]", default: 0, values: "random_ints((1,), 0, P - S + 1)", requires: ["in_range(0, P - S + 1)"]}
+    outputs:
+      index_q: {dtype: float8_e4m3fn, shape: "[S, H, D]"}
+      index_weights: {dtype: float32, shape: "[S, H]"}
+    shape_rules:
+    - "Rh > 0 and 2 * Rh <= D"
+    # 268435456 is 2 ** 28: D is a power of two, as the Hadamard transform takes, that the
+    # 32-column FP4 blocks tile.
+    - "D >= 32 and 268435456 % D == 0"
+    - "S <= P"
+    - "member(seqlen_offsets) != 'int' or 0 <= seqlen_offsets <= P - S"
+  workloads:
+  # DeepSeek-V4-Flash: 64 heads of 128, RoPE on the trailing 64 columns.
+  - {S: 1, H: 64, D: 128, P: 32768, Rh: 32, some: [seqlen_offsets], dtype_cases: [{W: bfloat16}], label: dsv4-flash-decode}
+  - {S: 3000, H: 64, D: 128, P: 32768, Rh: 32, dtype_cases: [{W: bfloat16}], label: dsv4-flash-prefill-3000}
+  - {S: 4096, H: 64, D: 128, P: 32768, Rh: 32, dtype_cases: [{W: bfloat16}, {W: float32}], label: dsv4-flash-prefill-4k}
+  - {S: 32768, H: 64, D: 128, P: 32768, Rh: 32, dtype_cases: [{W: bfloat16}], label: dsv4-flash-prefill-32k}
+  roofline:
+    func: tileops._perf.formulas.fp8_lightning_index_query_roofline

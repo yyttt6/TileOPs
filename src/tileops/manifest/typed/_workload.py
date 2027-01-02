@@ -1104,7 +1104,7 @@ def bench_calls(plan: EntryPlan, rows: list[dict], nightly: bool) -> list[tuple[
     ]
 
 
-def check_workloads(name: str, entry: dict, adts: dict) -> list[str]:
+def check_workloads(name: str, entry: dict, adts: dict, *, legacy_calls=()) -> list[str]:
     """Row diagnostics for one entry, each prefixed with its op name."""
     try:
         plan = entry_plan(name, entry, adts, resolve=False)
@@ -1122,6 +1122,17 @@ def check_workloads(name: str, entry: dict, adts: dict) -> list[str]:
     seen = set()
     gated = {t.name: t.members for t in sig.inputs.values() if len(t.members) > 1}
     covered: dict = {t: set() for t in gated}
+    # Calls of the same operator also exercise the omitted optional
+    # arguments of the extended forward. Count only actual tensor inputs.
+    for call in legacy_calls:
+        if call.case_id in seen:
+            errors.append(f"case id {call.case_id!r} repeats")
+        seen.add(call.case_id)
+        for t in gated:
+            if t in call.signature.inputs:
+                covered[t].add("Tensor" if call.specs.get(t) is not None else "None")
+            elif "None" in sig.inputs[t].members:
+                covered[t].add("None")
     for i, row in enumerate(rows):
         problems = _row_errors(sig, row)
         if problems:

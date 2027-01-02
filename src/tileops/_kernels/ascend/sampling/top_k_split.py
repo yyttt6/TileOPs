@@ -221,7 +221,9 @@ class AscendTopKSplitKernel(Kernel, TopKMaskFwdInterface):
     def __init__(self, call):
         super().__init__(device_index=call.device.index)
         self.call = call
-        width = 8192
+        from tileops._kernels.ascend.sampling import masks
+
+        width = masks._tile_size(call.batch, call.vocab, call.dtype, "top_k")
         chunks = (call.vocab + width - 1) // width
         dtype = str(call.dtype).split(".")[-1]
         shifts = (24, 16) if dtype == "bfloat16" else (24, 16, 8, 0)

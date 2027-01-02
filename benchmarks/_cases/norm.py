@@ -14,6 +14,7 @@ from workloads.norm import (
     fused_qk_norm_rope_result,
     instance_norm_forward_result,
 )
+from workloads.rotary_rows import FusedRMSNormRoPECall
 
 
 def _batch_norm_fwd(op, case) -> Implementation:
@@ -56,3 +57,6 @@ ENTRIES.update(
         "RMSNormGatedFwdOp": Entry(RMSNormGatedCall),
     }
 )
+
+
+ENTRIES["FusedRMSNormRoPEFwdOp"] = Entry(FusedRMSNormRoPECall)

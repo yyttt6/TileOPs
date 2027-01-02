@@ -7,8 +7,14 @@ import tilelang.ascend.language as T
 
 
 @functools.lru_cache(maxsize=64)
-def build_fp8_tokens(rows: int, width: int, dtype: str):
-    tile = 8192
+def build_fp8_tokens(
+    rows: int,
+    width: int,
+    dtype: str,
+    eps: float = 1e-4,
+    power_of_two: bool = False,
+    tile: int = 8192,
+):
     lanes = 1 if width == 128 else 4
     n = rows * width
     blocks = min(64, (n + tile - 1) // tile)
@@ -40,7 +46,7 @@ def build_fp8_tokens(rows: int, width: int, dtype: str):
                             factors = T.simd.alloc_local((lanes,), "float32")
                             for lane in T.unroll(lanes):
                                 group = batch * lanes + lane
-                                peaks[lane] = T.simd.vdup(T.float32(1e-4), "float32")
+                                peaks[lane] = T.simd.vdup(T.float32(eps), "float32")
                                 if group < count // width:
                                     for part in T.unroll(T.ceildiv(width, 64)):
                                         if dtype == "float32":
@@ -68,6 +74,17 @@ def build_fp8_tokens(rows: int, width: int, dtype: str):
                                     factors[lane] = T.simd.vdiv(
                                         maximum, limit, full, precision="exact"
                                     )
+                                    if power_of_two:
+                                        # Round normalized positive values up by carrying
+                                        # any nonzero mantissa into the exponent.
+                                        bits = T.reinterpret(factors[lane], "int32x64")
+                                        rounded = T.simd.vand(
+                                            T.simd.vadds(bits, T.int32(8388607), full),
+                                            T.simd.vdup(T.int32(2139095040), "int32"),
+                                            full,
+                                        )
+                                        normal = T.simd.vmaxs(rounded, T.int32(8388608), full)
+                                        factors[lane] = T.reinterpret(normal, "float32x64")
                                     T.simd.vsts(scales[group], factors[lane], one, "ONEPT_B32")
                             for lane in T.unroll(lanes):
                                 group = batch * lanes + lane

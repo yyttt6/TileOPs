@@ -83,6 +83,11 @@ def test_rms_norm_bench(case) -> None:
     eps = case.params["eps"]
     eps = torch.finfo(torch.float32).eps if eps is None else eps
     reference = case.torch
+    if case.arguments.get("group_size") or case.arguments.get("zero_centered"):
+        bench.Runner(op, case).compare(
+            {"torch-ref": reference, TORCH_COMPILE_TAG: compiled_reference(reference)}
+        )
+        return
     library = {}
     if weight is not None and x.ndim == 2:
         library = {
@@ -111,6 +116,11 @@ def test_rms_norm_bench(case) -> None:
 @pytest.mark.parametrize("case", bench.cases(FusedAddRMSNormFwdOp), ids=lambda case: case.id)
 def test_fused_add_rms_norm_bench(case) -> None:
     op = FusedAddRMSNormFwdOp(**case.arguments)
+    if op.zero_centered or not op.round_before_norm:
+        bench.Runner(op, case).compare(
+            {"torch-ref": case.torch, TORCH_COMPILE_TAG: compiled_reference(case.torch)}
+        )
+        return
     op.request_tune()
     eps = case.params["eps"]
     bench.Runner(op, case).compare(

@@ -46,7 +46,7 @@ def _tiles(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
     splits 7168 into exactly 32 tiles — one per Cube core.
     """
     tile_m = 16 if m <= 16 else 64 if m <= 64 else 128 if m <= 256 else 256
-    tile_n = 224 if n % 224 == 0 else 256 if n % 256 == 0 else 128
+    tile_n = next(v for v in (224, 256, 128, 64) if n % v == 0)
     tile_k = 256 if k % 256 == 0 else 128
     # Two operand versions cost 2 * (rows + columns) * tile_k * stages bytes in L1.
     while tile_m > 16 and 2 * (tile_m + tile_n) * tile_k * 2 >= 512 * 1024:
@@ -387,6 +387,8 @@ def _scale_program(m: int, n: int):
     # of the resident channel scales, so a wide output is walked in column tiles: the
     # widest divisor of N that keeps the pass inside the vector unit's 192 KiB.
     ub_budget = 176 * 1024
+    if 4 * n + 12 * 128 > ub_budget:
+        return _scale_wide(m, n)
     if 16 * n <= ub_budget:
         tile_n = n
     else:
@@ -479,8 +481,8 @@ class AscendGEMMW4A8Kernel(Kernel, GEMMW4A8FwdInterface):
     def refusal(cls, call: GEMMW4A8Call) -> Optional[str]:
         if call.group_size != 128:
             return f"this schedule serves a weight group of 128, got {call.group_size}"
-        if call.k % 128 or call.n % 128:
-            return f"requires K and N multiples of 128, got n={call.n}, k={call.k}"
+        if call.k % 128 or call.n % 64:
+            return f"requires K divisible by 128 and N by 64, got n={call.n}, k={call.k}"
         return super().refusal(call)
 
     def __init__(self, call: GEMMW4A8Call):
@@ -581,3 +583,36 @@ tileops.backend._registry.register_kernel_type("GEMMW4A8FwdOp", "ascend", Ascend
 tileops.backend._registry.register_kernel_type(
     "GEMMW4A8FwdOp", "ascend_repack", AscendW4A8RepackKernel
 )
+
+
+def _scale_wide(m, n):
+    """Stream the channel scale with its accumulator tile on very wide projections."""
+    width = 2048
+    chunks = (n + width - 1) // width
+    jobs = m * chunks
+    cores = min(_NUM_AIV_CORES, jobs)
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((m, n), "float32"),
+        Token: T.Tensor((m,), "float32"),
+        Channel: T.Tensor((n,), "float32"),
+        Y: T.Tensor((m, n), _OUT_DTYPE),
+    ):
+        with T.Kernel(cores) as core:
+            x = T.alloc_shared((width,), "float32")
+            scale = T.alloc_shared((width,), "float32")
+            y = T.alloc_shared((width,), _OUT_DTYPE)
+            for j in T.serial(core, jobs, cores):
+                row = j // chunks
+                col = j % chunks * width
+                count = T.min(width, n - col)
+                T.copy(X[row, col : col + count], x[:count])
+                T.copy(Channel[col : col + count], scale[:count])
+                with T.SimtVF(threads=256):
+                    for lane in T.Parallel(width):
+                        if lane < count:
+                            y[lane] = T.cast(x[lane] * Token[row] * scale[lane], _OUT_DTYPE)
+                T.copy(y[:count], Y[row, col : col + count])
+
+    return main

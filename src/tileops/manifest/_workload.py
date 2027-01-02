@@ -411,9 +411,13 @@ def instantiate(plan: EntryPlan, row: dict, dtype_case: dict, *, metadata: bool 
     With `metadata=False`, describe tensor shapes and dtypes without generating or
     validating their contents. Shape refinements and inference are still checked.
     """
-    from tileops.manifest._dialect import TYPED_OPS
+    from tileops.manifest.typed._plan import EntryPlan as TypedPlan
 
-    if plan.sig.name in TYPED_OPS:
+    if getattr(plan, "overload", None) and plan.overload[0] in row:
+        from tileops.manifest.typed._workload import instantiate as typed_call
+
+        return typed_call(plan.overload[1], row, dtype_case, metadata=metadata)
+    if isinstance(plan, TypedPlan):
         from tileops.manifest.typed._workload import instantiate as typed_call
 
         return typed_call(plan, row, dtype_case, metadata=metadata)
@@ -778,9 +782,30 @@ def _row_errors(sig: Signature, row: object) -> list[str]:
 
 def check_workloads(name: str, entry: dict, adts: dict) -> list[str]:
     """Row diagnostics for one entry, each prefixed with its op name."""
-    from tileops.manifest._dialect import TYPED_OPS
+    from tileops.manifest._dialect import typed_entry
 
-    if name in TYPED_OPS:
+    if "overload" in entry:
+        from tileops.manifest._dialect import split_overload
+        from tileops.manifest.typed._workload import check_workloads as typed_check
+
+        _, original, extra = split_overload(entry)
+        # The schema validator requires both declarations in a full manifest.
+        # A caller checking a selected subset may have rows from only one.
+        if not extra["workloads"]:
+            return check_workloads(name, original, adts)
+        if not original["workloads"]:
+            return typed_check(name, extra, adts)
+        errors = check_workloads(name, original, adts)
+        if errors:
+            return errors
+        plan = entry_plan(name, original, adts, resolve=False)
+        calls = (
+            instantiate(plan, row, dtype, metadata=False)
+            for row in original["workloads"]
+            for dtype in row.get("dtype_cases", [{}])
+        )
+        return typed_check(name, extra, adts, legacy_calls=calls)
+    if typed_entry(name, entry):
         from tileops.manifest.typed._workload import check_workloads as typed_check
 
         return typed_check(name, entry, adts)

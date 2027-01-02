@@ -1797,6 +1797,9 @@ class _CompileBoundary:
         ]
         self.execution = [(p.name, _schema_type(cls, p)) for p in parameters]
         stem = f"tileops::{operator_name(family, cls.__name__)}"
+        # A second constructor may share a public name but take different
+        # tensor slots. Never replace the legacy torch.library registration.
+        stem += getattr(cls, "_compile_suffix", "")
         if not in_tree(cls):
             # Its own namespace and module, so it never takes an in-tree op's operator name.
             module = cls.__module__.replace(".", "_")
@@ -2246,7 +2249,12 @@ def op_entry(cls: type) -> dict | None:
         ValueError: ``spec`` fails a check the manifest validator applies to an entry.
     """
     if in_tree(cls):
-        return _try_load_entry(cls.__name__)
+        entry = _try_load_entry(cls.__name__)
+        if entry and "overload" in entry:
+            from tileops.manifest._dialect import split_overload
+
+            return split_overload(entry)[2]
+        return entry
     spec = cls.__dict__.get("spec")
     if spec is None:
         return None

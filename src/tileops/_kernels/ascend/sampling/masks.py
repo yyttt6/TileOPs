@@ -47,11 +47,28 @@ def _value_from_key(key, shift):
     return T.reinterpret(raw, "float32")
 
 
+_SINGLE_FILTER_TILES = {
+    (17, 129280, "bfloat16", "top_k"): 4096,
+    (1, 128256, "bfloat16", "top_k"): 4096,
+    (17, 50257, "float16", "top_k"): 4096,
+}
+
+
+def _tile_size(batch, vocab, dtype, mode):
+    return _SINGLE_FILTER_TILES.get((batch, vocab, str(dtype).removeprefix("torch."), mode), 8192)
+
+
 @functools.lru_cache(maxsize=256)
-def _build(batch, vocab, dtype, mode):
+def _build(batch, vocab, dtype, mode, max_width=8192):
     # Two row tiles plus reduction scratch fit in UB for every supported dtype.
-    width = min(8192, max(64, tilelang.next_power_of_2(vocab)))
+    width = min(max_width, max(64, tilelang.next_power_of_2(vocab)))
     chunks = (vocab + width - 1) // width
+    full_vectors = (batch, vocab, dtype, mode) == (
+        1,
+        128256,
+        "bfloat16",
+        "top_p",
+    ) and width % 64 == 0
     blocks = min(batch, 64)
     shift = 16 if dtype == "bfloat16" else 13 if dtype == "float16" else 0
     bits = 32 - shift
@@ -88,35 +105,76 @@ def _build(batch, vocab, dtype, mode):
                             start = chunk * width
                             count = T.min(width, vocab - start)
                             T.copy(X[row, start : start + count], x[:count])
-                            with T.SimtVF(threads=256):
-                                mx = T.alloc_reducer((1,), "float32", op="max")
-                                ns = T.alloc_reducer((1,), "float32", op="sum")
-                                T.reducer_init(mx)
-                                T.reducer_init(ns)
-                                for i in T.Parallel(width):
-                                    if i < count:
-                                        T.reducer_update(
-                                            mx[0],
-                                            T.if_then_else(
-                                                T.isnan(T.cast(x[i], "float32")),
-                                                -T.infinity("float32"),
-                                                T.cast(x[i], "float32"),
-                                            ),
+                            if full_vectors:
+                                with T.SimdVF():
+                                    full = T.simd.pset(32)
+                                    single = T.simd.pset(32, "PAT_VL1")
+                                    best = T.simd.alloc_local(1, "float32")
+                                    found = T.simd.alloc_local(1, "float32")
+                                    zero = T.simd.vdup(T.float32(0), "float32")
+                                    one = T.simd.vdup(T.float32(1), "float32")
+                                    inf = T.simd.vdup(-T.infinity("float32"), "float32")
+                                    best[0] = inf
+                                    found[0] = zero
+                                    for i in T.serial(count // 64):
+                                        word = T.simd.vcvt(
+                                            T.simd.vld(x[i * 64], dist="UNPK_B16"),
+                                            "float32",
+                                            part=0,
                                         )
-                                        T.reducer_update(
-                                            ns[0],
-                                            T.if_then_else(
-                                                T.isnan(T.cast(x[i], "float32")),
-                                                T.float32(1),
-                                                T.float32(0),
-                                            ),
+                                        bits32 = T.reinterpret(word, "uint32x64")
+                                        mag = T.simd.vand(
+                                            bits32,
+                                            T.simd.vdup(T.uint32(0x7FFFFFFF), "uint32"),
+                                            full,
                                         )
-                                a = T.alloc_fragment((1,), "float32")
-                                b = T.alloc_fragment((1,), "float32")
-                                T.finalize_reducer(mx, a)
-                                T.finalize_reducer(ns, b)
-                                stats[0] = a[0]
-                                stats[1] = b[0]
+                                        nan = T.simd.vcmps(mag, T.uint32(0x7F800000), full, op="gt")
+                                        best[0] = T.simd.vmax(
+                                            best[0], T.simd.vsel(inf, word, nan), full
+                                        )
+                                        found[0] = T.simd.vsel(one, found[0], nan)
+                                    T.simd.vsts(
+                                        stats[0],
+                                        T.simd.vcmax(best[0], full),
+                                        single,
+                                        dist="ONEPT_B32",
+                                    )
+                                    T.simd.vsts(
+                                        stats[1],
+                                        T.simd.vcmax(found[0], full),
+                                        single,
+                                        dist="ONEPT_B32",
+                                    )
+                            else:
+                                with T.SimtVF(threads=256):
+                                    mx = T.alloc_reducer((1,), "float32", op="max")
+                                    ns = T.alloc_reducer((1,), "float32", op="sum")
+                                    T.reducer_init(mx)
+                                    T.reducer_init(ns)
+                                    for i in T.Parallel(width):
+                                        if i < count:
+                                            T.reducer_update(
+                                                mx[0],
+                                                T.if_then_else(
+                                                    T.isnan(T.cast(x[i], "float32")),
+                                                    -T.infinity("float32"),
+                                                    T.cast(x[i], "float32"),
+                                                ),
+                                            )
+                                            T.reducer_update(
+                                                ns[0],
+                                                T.if_then_else(
+                                                    T.isnan(T.cast(x[i], "float32")),
+                                                    T.float32(1),
+                                                    T.float32(0),
+                                                ),
+                                            )
+                                    a = T.alloc_fragment((1,), "float32")
+                                    b = T.alloc_fragment((1,), "float32")
+                                    T.finalize_reducer(mx, a)
+                                    T.finalize_reducer(ns, b)
+                                    stats[0] = a[0]
+                                    stats[1] = b[0]
                             maximum = T.max(maximum, stats[0])
                             nan_seen = nan_seen + stats[1]
                     cutoff = T.alloc_var("uint32", init=0)
@@ -250,7 +308,13 @@ class _MaskKernel(Kernel):
         super().__init__(device_index=call.device.index)
         self.call = call
         self.kernel = (
-            _build(call.batch, call.vocab, str(call.dtype).split(".")[-1], self.mode)
+            _build(
+                call.batch,
+                call.vocab,
+                str(call.dtype).split(".")[-1],
+                self.mode,
+                _tile_size(call.batch, call.vocab, call.dtype, self.mode),
+            )
             if call.batch and call.vocab
             else None
         )

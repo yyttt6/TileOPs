@@ -17,6 +17,7 @@ from tileops._kernels.attention.call_spec import (
 )
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._ops.op_base import Op
+from tileops._ops.typed.op_base import Op as TypedOp
 from tileops._perf.profile import tensor_core_roof
 from tileops.backend import Target
 
@@ -148,7 +149,7 @@ class NSATopKVarlenFwdOp(Op):
         return tensor_core_roof(self.last_call.tensors["q"][1])
 
 
-class NSAVarlenFwdOp(Op):
+class NSAVarlenFwdOp(TypedOp):
     """Native Sparse Attention (NSA) sparse forward over a ragged batch.
 
     Attends each token to the blocks ``NSATopKVarlenFwdOp`` selected for it. Sequence
@@ -239,6 +240,8 @@ class NSAVarlenFwdOp(Op):
         block_counts: torch.Tensor,
         cu_seqlens: torch.Tensor,
         token_indices: torch.Tensor,
+        *,
+        cu_seqlens_k: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Attend each token to its selected blocks.
 
@@ -255,6 +258,8 @@ class NSAVarlenFwdOp(Op):
             Attention output [c_seq_len, heads, dim].
         """
         tensors = (q, k, v, block_indices, block_counts, cu_seqlens, token_indices)
+        if cu_seqlens_k is not None:
+            tensors = (*tensors, cu_seqlens_k)
         c_seq_len, heads, dim = q.shape
         return self.kernel_for(
             "nsa_fwd_varlen_kernel",
@@ -264,6 +269,7 @@ class NSAVarlenFwdOp(Op):
                 heads=heads,
                 heads_kv=k.shape[1],
                 dim=dim,
+                separate_keys=cu_seqlens_k is not None,
                 selected_blocks=block_indices.shape[2],
                 block_size=self.block_size,
                 scale=dim**-0.5 if self.sm_scale is None else self.sm_scale,

@@ -24,6 +24,9 @@ WhereFwdOp:
   workloads:
   - {C: [4096, 4096], A: [4096, 4096], B: [4096, 4096], dtype_cases: [{T: float16}, {T: bfloat16}, {T: float32}], label: "16M"}
   - {C: [16384, 16384], A: [16384, 16384], B: [16384, 16384], dtype_cases: [{T: float16}, {T: bfloat16}], label: "256M"}
+  - {C: [512, 512], A: [8, 16, 512, 512], B: [], label: attn-causal-mask, dtype_cases: [{T: bfloat16}]}
+  - {C: [512, 512], A: [8, 16, 512, 512], B: [], label: attn-causal-mask, dtype_cases: [{T: float16}]}
+  - {C: [512, 512], A: [8, 16, 512, 512], B: [], label: attn-causal-mask, dtype_cases: [{T: float32}]}
 
   roofline:
     flops: "prod(broadcast(C, A, B))"

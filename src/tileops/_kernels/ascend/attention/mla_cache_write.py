@@ -207,6 +207,20 @@ class AscendMLAKVCacheWriteKernel(Kernel, MLAKVCacheWriteFwdInterface):
             # The cache entry can serve decode and prefill. Select per launch
             # so short calls retain their smaller row groups.
             if (
+                self.call.dtype == torch.bfloat16
+                and kv_c.shape[0] in (64, 4096)
+                and (self.call.latent_dim, self.call.rope_dim, self.call.physical_tokens)
+                in ((448, 64, 8320 * 64), (512, 0, 32768 * 64))
+            ):
+                # One token per worker for decode, larger DMA panels for prefill.
+                kernel = build_plain_batch(
+                    self.call.latent_dim,
+                    self.call.rope_dim,
+                    self.call.physical_tokens,
+                    "bfloat16",
+                    batch=1 if kv_c.shape[0] == 64 else 32,
+                )
+            elif (
                 self.call.latent_dim == 512
                 and self.call.rope_dim == 64
                 and kv_c.shape[0] >= 64 * 64

@@ -146,6 +146,10 @@ class AscendRMSNormKernel(Kernel, RMSNormFwdInterface):
             raise ValueError("Invalid RMSNorm input signature")
         if weight is not None and (weight.numel() != n or weight.dtype != x.dtype):
             raise ValueError("Invalid RMSNorm weight signature")
+        if self.call.zero_centered or self.call.group_size is not None:
+            from tileops._kernels.ascend.norm.group_rms import normalize
+
+            return normalize(self.call, x, weight)
         rows = x.reshape(-1, n)
         # An unused input view avoids an allocation for the unweighted signature.
         w = rows[0] if weight is None else weight.reshape(n)

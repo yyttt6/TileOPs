@@ -6,7 +6,9 @@ import torch
 
 from tileops._kernels.kernel_base import Kernel, KernelInterface
 from tileops._kernels.sampling import SamplingCall, TopKTopPMaskFwdInterface, TopKTopPMaskFwdKernel
-from tileops._ops.op_base import Op
+from tileops._ops.sampling.top_k_mask import TopKMaskFwdOp
+from tileops._ops.sampling.top_p_mask import TopPMaskFwdOp
+from tileops._ops.typed.op_base import Op
 from tileops.backend import Target
 
 __all__ = ["TopKTopPMaskFwdOp"]
@@ -50,11 +52,16 @@ class TopKTopPMaskFwdOp(Op):
                 in-tree kernels, or ``None`` to decide from the input device.
         """
         super().__init__(target=target)
+        self._k_only = TopKMaskFwdOp(target=target)
+        self._p_only = TopPMaskFwdOp(target=target)
 
     def forward(
-        self, logits: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor
+        self,
+        logits: torch.Tensor,
+        top_k: torch.Tensor | None = None,
+        top_p: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Mask each row of ``logits`` to its ``top_k`` largest, then to their ``top_p`` nucleus.
+        """Apply either or both row filters in top-k then top-p order. None disables a filter.
 
         Args:
             logits: ``[B, V]`` logits, float16, bfloat16 or float32.
@@ -64,6 +71,12 @@ class TopKTopPMaskFwdOp(Op):
         Returns:
             ``[B, V]`` logits of ``logits``' dtype, ``-inf`` where masked.
         """
+        if top_k is None:
+            if top_p is None:
+                return logits.clone(memory_format=torch.contiguous_format)
+            return self._p_only(logits, top_p)
+        if top_p is None:
+            return self._k_only(logits, top_k)
         logits = logits.contiguous()
         top_k = top_k.contiguous()
         top_p = top_p.contiguous()

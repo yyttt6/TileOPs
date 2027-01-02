@@ -26,7 +26,6 @@ from workloads.gemm import (
     GEMMFP8Workload,
     GEMMWorkload,
     dequantize_row_major_w4a16_weight,
-    dequantize_w4a16_weight,
     matmul_fp32_reduction,
 )
 
@@ -444,6 +443,10 @@ def _prepare_vllm_w4a8_baseline(
 @pytest.mark.parametrize("case", bench.cases(GEMMFwdOp), ids=lambda case: case.id)
 def test_gemm_bench(case) -> None:
     workload = case.workload
+    if len(case.inputs) != 2 or case.arguments.get("activation") or case.arguments.get("out_dtype"):
+        # Plain matrix-product comparators omit the bias, output cast or activation.
+        bench.Runner(GEMMFwdOp(**case.arguments), case).compare({"torch-matmul": case.torch})
+        return
     a, b = case.inputs
     trans_a, trans_b = workload.trans_a, workload.trans_b
 

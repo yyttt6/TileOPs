@@ -128,6 +128,9 @@ IndexedExpertMLPFwdOp:
     func: "tileops._perf.formulas.routed_expert_mlp_roofline"
 
 FusedTopKFwdOp:
+  # sqrtsoftplus scores sqrt(softplus(x)), and expert_ids replaces the selection with the
+  # caller's experts; grouped_topk takes neither. Both follow DeepSeek-V4-Flash
+  # inference/model.py Gate.forward, whose hash-routed layers look the experts up by token id.
   family: moe
   status: implemented
   ref_api: vllm.model_executor.layers.fused_moe.router.grouped_topk_router.grouped_topk
@@ -135,7 +138,7 @@ FusedTopKFwdOp:
     forall: {T: Dim, E: Dim, G: "DType[float16 | bfloat16 | float32]"}
     params:
       top_k: {type: int}
-      scoring_func: {type: "'softmax' | 'sigmoid'", default: softmax}
+      scoring_func: {type: "'softmax' | 'sigmoid' | 'sqrtsoftplus'", default: softmax}
       renormalize: {type: bool, default: false}
       # DeepSeek grouped routing: the experts split into num_expert_group groups of
       # E // num_expert_group consecutive experts, the topk_group best groups are kept, and
@@ -147,23 +150,26 @@ FusedTopKFwdOp:
       routed_scaling_factor: {type: float, default: 1.0}
     inputs:
       gating_output: {dtype: G, shape: "[T, E]", contiguous: true}
-      # Added to the sigmoid scores for the selection only; the returned weights stay the
-      # unbiased scores (Kimi K2 routing).
-      correction_bias: {dtype: float32, shape: "[E]", optional: true, contiguous: true}
+      # Added to the scores for the selection only; the returned weights stay the unbiased
+      # scores (Kimi K2 routing).
+      correction_bias: {dtype: float32, shape: "[E]", type: "Tensor | None", default: null, contiguous: true}
+      # Each token's experts, chosen by the caller and distinct within a row: nothing is
+      # selected, topk_ids returns these experts, and topk_weights their scores.
+      expert_ids: {dtype: int32, shape: "[T, top_k]", type: "Tensor | None", default: null, kw_only: true, contiguous: true, values: "topk_ids(T, top_k, E)", requires: ["in_range(0, E)"]}
     outputs:
       topk_weights: {dtype: float32, shape: "[T, top_k]", contiguous: true}
       topk_ids: {dtype: int32, shape: "[T, top_k]", contiguous: true}
     shape_rules:
     - "0 < top_k"
     - "top_k <= E"
-    - "not present(correction_bias) or scoring_func == 'sigmoid'"
-    - "1 <= num_expert_group"
-    - "1 <= topk_group"
-    - "topk_group <= num_expert_group"
-    - "E % num_expert_group == 0"
-    - "top_k <= topk_group * (E // num_expert_group)"
+    # The grouping only restricts a selection, which caller-given experts skip.
+    - "present(expert_ids) or 1 <= num_expert_group"
+    - "present(expert_ids) or 1 <= topk_group"
+    - "present(expert_ids) or topk_group <= num_expert_group"
+    - "present(expert_ids) or E % num_expert_group == 0"
+    - "present(expert_ids) or top_k <= topk_group * (E // num_expert_group)"
     # The biased group score sums two experts, so each group holds at least two.
-    - "num_expert_group == 1 or not present(correction_bias) or E // num_expert_group >= 2"
+    - "present(expert_ids) or num_expert_group == 1 or not present(correction_bias) or E // num_expert_group >= 2"
     - "routed_scaling_factor > 0"
   workloads:
     # Kimi K2 routing, then Qwen3-235B-A22B, over the decode-to-prefill token range.
@@ -181,14 +187,23 @@ FusedTopKFwdOp:
   - {T: 32, E: 256, top_k: 8, num_expert_group: 8, topk_group: 4, routed_scaling_factor: 2.5, scoring_func: sigmoid, renormalize: true, some: [correction_bias], dtype_cases: [{G: bfloat16}], label: "ds-v3-grouped-t32"}
   - {T: 64, E: 256, top_k: 8, num_expert_group: 8, topk_group: 4, routed_scaling_factor: 2.5, scoring_func: sigmoid, renormalize: true, some: [correction_bias], dtype_cases: [{G: bfloat16}, {G: float16}, {G: float32}], label: "ds-v3-grouped-t64"}
   - {T: 4096, E: 256, top_k: 8, num_expert_group: 8, topk_group: 4, routed_scaling_factor: 2.5, scoring_func: sigmoid, renormalize: true, some: [correction_bias], dtype_cases: [{G: bfloat16}], label: "ds-v3-grouped-t4096"}
+  - {T: 1, E: 512, top_k: 10, scoring_func: softmax, renormalize: true, label: qwen3-8-flash-next-t1, dtype_cases: [{G: bfloat16}]}
+  - {T: 1, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [expert_ids], label: dsv4-flash-hash-t1, dtype_cases: [{G: float32}]}
+  - {T: 4096, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [expert_ids], label: dsv4-flash-hash-t4096, dtype_cases: [{G: float32}]}
+  - {T: 1, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [correction_bias], label: dsv4-flash-t1, dtype_cases: [{G: float32}]}
+  - {T: 32768, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [correction_bias], label: dsv4-flash-t32768, dtype_cases: [{G: float32}]}
+  - {T: 4096, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [correction_bias], label: dsv4-flash-t4096, dtype_cases: [{G: float32}]}
+  - {T: 64, E: 256, top_k: 6, scoring_func: sqrtsoftplus, renormalize: true, routed_scaling_factor: 1.5, some: [correction_bias], label: dsv4-flash-t64, dtype_cases: [{G: float32}]}
   roofline:
-    # Per token: scoring (sigmoid 4 per logit; softmax 3, plus the row sum and a divide per
-    # kept weight unless renormalizing), top_k compare-and-selects per logit, the bias add,
-    # and 2 * top_k to renormalize. Grouping adds the group scores (2 compare-and-selects
-    # per logit for the two best and an add per group with a bias, a max per logit without),
-    # topk_group compare-and-selects per group to keep the best groups, and a select per
-    # logit to drop the rest; a scaling factor other than one, a multiply per kept weight.
-    flops: "T * (top_k * E + (4 * E if scoring_func == 'sigmoid' else 3 * E + (0 if renormalize else E + top_k)) + (E if present(correction_bias) else 0) + (2 * top_k if renormalize else 0) + (((2 * E + num_expert_group if present(correction_bias) else E) + topk_group * num_expert_group + E) if num_expert_group > 1 else 0) + (top_k if routed_scaling_factor != 1.0 else 0))"
+    # Per token: scoring (sigmoid, sqrtsoftplus 4 per score; softmax 3, plus the row sum and a
+    # divide per kept weight unless renormalizing, or per logit when a bias selects), top_k
+    # compare-and-selects per logit, the bias add, 2 * top_k to renormalize, and a multiply per
+    # kept weight for a scaling factor other than one. Grouping adds the group scores (two
+    # compare-and-selects per logit and an add per group with a bias, a max per logit without),
+    # topk_group selects per group and a select per logit. With expert_ids only the given experts
+    # are scored and read, unless an unrenormalized softmax needs the whole row.
+    flops: "T * ((top_k if present(expert_ids) and (scoring_func != 'softmax' or renormalize) else E) * (4 if scoring_func in ('sigmoid', 'sqrtsoftplus') else 3) + (2 * E if scoring_func == 'softmax' and present(correction_bias) and not present(expert_ids) else E + top_k if scoring_func == 'softmax' and not renormalize else 0) + (0 if present(expert_ids) else top_k * E + (E if present(correction_bias) else 0) + (((2 * E + num_expert_group if present(correction_bias) else E) + topk_group * num_expert_group + E) if num_expert_group > 1 else 0)) + (2 * top_k if renormalize else 0) + (top_k if routed_scaling_factor != 1.0 else 0))"
+    bytes: "(bytes(gating_output) * top_k // E if present(expert_ids) and (scoring_func != 'softmax' or renormalize) else bytes(gating_output)) + (bytes(correction_bias) if present(correction_bias) and not present(expert_ids) else 0) + (bytes(expert_ids) if present(expert_ids) else 0) + bytes(topk_weights) + bytes(topk_ids)"
 
 FusedMoEFwdOp:
   family: moe
@@ -434,6 +449,8 @@ MoEExpertMLPFwdOp:
 MoEPostPermuteFwdOp:
   family: moe
   status: implemented
+  # moe_unpermute takes no routing scale, residual or out_dtype other than the expert output's;
+  # workloads/moe.py MoEPostPermuteWorkload.ref_program is the reference for those.
   ref_api: vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute
   signature:
     types:
@@ -454,6 +471,9 @@ MoEPostPermuteFwdOp:
       topk_weights: {dtype: float32, shape: "[T, K]", contiguous: true}
       # The materialized row each route's result sits in.
       inverse_indices: {dtype: int32, shape: "[T * K]", contiguous: true, values: "sample_indices(T * K, R)", requires: ["in_range(0, R)"]}
+      # Added to the scaled float32 reduction before the cast, as DeepSeek-V4-Flash
+      # inference/model.py MoE.forward adds its shared expert.
+      residual: {dtype: D, shape: "[T, H]", type: "Tensor | None", default: null, kw_only: true, contiguous: true}
     let:
       # Materialized rows of `expert_output`.
       R: "E * layout.max_m if layout.kind == 'masked' else P"
@@ -470,6 +490,11 @@ MoEPostPermuteFwdOp:
     # DeepSeek-V3 under EP=8: H=7168, K=8.
   - {T: 100, K: 8, P: 800, H: 7168, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float16}, {D: bfloat16}], label: "ds-v3-ep8-t100"}
   - {T: 1, K: 8, P: 8, H: 2048, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: bfloat16}], label: qwen3-30b-ep8-b1}
+  - {T: 32, K: 2, P: 64, H: 128, out_dtype: float16, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, nightly: skip, label: decode-t32-cast, dtype_cases: [{D: bfloat16}]}
+  - {T: 32, K: 2, P: 64, H: 128, out_dtype: bfloat16, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, nightly: skip, label: decode-t32-cast, dtype_cases: [{D: float16}]}
+  - {T: 1, K: 6, P: 6, H: 4096, some: [residual], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-flash-t1, dtype_cases: [{D: bfloat16}]}
+  - {T: 32768, K: 6, P: 196608, H: 4096, some: [residual], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-flash-t32768, dtype_cases: [{D: bfloat16}]}
+  - {T: 4096, K: 6, P: 24576, H: 4096, some: [residual], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-flash-t4096, dtype_cases: [{D: bfloat16}]}
   roofline:
     # The epilogue's scale is a float field of an object the language does not read.
     func: "tileops._perf.formulas.moe_post_permute_roofline"
@@ -590,54 +615,59 @@ FusedMoESharedExpertFwdOp:
 MoEGroupedGEMMFP8FwdOp:
   family: moe
   status: implemented
-  ref_api: deep_gemm.m_grouped_fp8_gemm_nt_masked
+  # The masked reference takes no contiguous layout: tight or aligned packing, and
+  # physical_psum or per_row metadata, are checked against the workload's reference only.
+  ref_api: vllm.third_party.deep_gemm.m_grouped_fp8_gemm_nt_masked
   signature:
     types:
       Rows:
-        params: {layout: MGroupedLayout, E: Dim, C: Dim}
+        params: {layout: MGroupedLayout, E: Dim, P: Dim, C: Dim}
         match: layout
         cases:
-          - {when: {masked: "_"}, is: "[E, layout.max_m, C]"}
+        - {when: {masked: "_"}, is: "[E, layout.max_m, C]"}
+        - {when: {contiguous: "_"}, is: "[P, C]"}
       LayoutMetadata:
-        params: {layout: MGroupedLayout, E: Dim}
+        params: {layout: MGroupedLayout, E: Dim, P: Dim}
         match: layout
         cases:
-          - {when: {masked: "_"}, is: "[E]"}
+        - {when: {masked: "_"}, is: "[E]"}
+        - {when: {contiguous: {metadata_kind: physical_psum}}, is: "[E]"}
+        - {when: {contiguous: {metadata_kind: per_row}}, is: "[P]"}
     forall:
+      P: Dim
       K: Dim
       N: Dim
       E: Dim
-      # Routed rows this shard receives, spread over its E experts; read only by `values`.
+      # Routed rows a masked shard receives, spread over its E experts; read only by `values`.
       T: Dim
+      # Each expert's rows in a contiguous layout; read only by `values`.
+      sizes: "Seq[Int]"
     params:
       layout: {type: MGroupedLayout}
     inputs:
-      a: {dtype: float8_e4m3fn, shape: "Rows[layout, E, K]", contiguous: true}
-      a_scale: {dtype: float32, shape: "Rows[layout, E, ceil_div(K, 128)]"}
+      a: {dtype: float8_e4m3fn, shape: "Rows[layout, E, P, K]", contiguous: true}
+      a_scale: {dtype: float32, shape: "Rows[layout, E, P, ceil_div(K, 128)]"}
       b: {dtype: float8_e4m3fn, shape: "[E, N, K]", contiguous: true}
       b_scale: {dtype: float32, shape: "[E, ceil_div(N, 128), ceil_div(K, 128)]"}
       layout_metadata:
         dtype: int32
-        shape: "LayoutMetadata[layout, E]"
+        shape: "LayoutMetadata[layout, E, P]"
         contiguous: true
-        values: "moe.masked_routed_metadata(layout, E, T)"
+        values: "moe.routed_metadata(layout, E, (T,) if layout.kind == 'masked' else sizes)"
         requires: ["moe.layout_valid(layout, R, E)"]
     let:
-      # Kinds are checked on every layout, the rejected contiguous one included, so the read of
-      # max_m needs its guard; the else arm is never taken on an accepted call.
-      R: "E * layout.max_m if layout.kind == 'masked' else 0"
+      # Materialized rows of `a`.
+      R: "E * layout.max_m if layout.kind == 'masked' else P"
     shape_rules:
-      # Contiguous layouts are outside this op; it serves masked [E, max_m, ...] slabs only.
-      - "layout.kind == 'masked'"
-      - "E > 0"
-      # The scales tile the operands in exact 128-element blocks; a ragged final block has
-      # no representation on either side.
-      - "K % 128 == 0"
-      - "N % 128 == 0"
+    - "E > 0"
+    # The scales tile the operands in exact 128-element blocks; a ragged final block has
+    # no representation on either side.
+    - "K % 128 == 0"
+    - "N % 128 == 0"
+    # An aligned layout materializes whole runs.
+    - "layout.kind == 'masked' or layout.packing == 'tight' or P % layout.alignment == 0"
     outputs:
-      output: {dtype: bfloat16, shape: "Rows[layout, E, N]", buffer: out, contiguous: true}
-  roofline:
-    func: tileops._perf.formulas.moe_grouped_gemm_fp8_roofline
+      output: {dtype: bfloat16, shape: "Rows[layout, E, P, N]", buffer: out, contiguous: true}
   workloads:
     - {N: 4096, K: 7168, E: 8, T: 768, layout: {masked: {max_m: 128}}, label: ds-v3-e8-up-masked}
     - {N: 7168, K: 2048, E: 8, T: 768, layout: {masked: {max_m: 128}}, label: ds-v3-e8-down-masked}
@@ -657,7 +687,20 @@ MoEGroupedGEMMFP8FwdOp:
     - {N: 7168, K: 2048, E: 48, T: 64, layout: {masked: {max_m: 64}}, label: kimi-k2-dec-b64-down}
     - {N: 4096, K: 7168, E: 48, T: 256, layout: {masked: {max_m: 256}}, label: kimi-k2-dec-b256-up}
     - {N: 7168, K: 2048, E: 48, T: 256, layout: {masked: {max_m: 256}}, label: kimi-k2-dec-b256-down}
+    - {N: 7168, K: 2048, E: 32, sizes: 'balanced_sizes(4096, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, label: ds-v3-ep8-prefill-down}
+    - {N: 4096, K: 7168, E: 32, sizes: 'balanced_sizes(4096, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, label: ds-v3-ep8-prefill-up}
+    - {N: 4096, K: 2048, E: 288, P: 8, sizes: 'balanced_sizes(8, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-b1-dec-e288-down}
+    - {N: 4096, K: 4096, E: 288, P: 8, sizes: 'balanced_sizes(8, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-b1-dec-e288-up}
+    - {N: 4096, K: 2048, E: 288, P: 8192, sizes: 'balanced_sizes(8192, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-prefill-t1024-down}
+    - {N: 4096, K: 4096, E: 288, P: 8192, sizes: 'balanced_sizes(8192, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-prefill-t1024-up}
+    - {N: 4096, K: 2048, E: 288, P: 32768, sizes: 'balanced_sizes(32768, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-prefill-t4096-down}
+    - {N: 4096, K: 4096, E: 288, P: 32768, sizes: 'balanced_sizes(32768, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: glm5-prefill-t4096-up}
+    - {N: 2048, K: 768, E: 16, sizes: [360, 34, 103, 889, 352, 155, 1993, 31, 363, 749, 160, 899, 142, 558, 0, 55], layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, label: qwen3-30b-ep8-skew-down}
+    - {N: 1536, K: 2048, E: 16, sizes: [360, 34, 103, 889, 352, 155, 1993, 31, 363, 749, 160, 899, 142, 558, 0, 55], layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, label: qwen3-30b-ep8-skew-up}
 
+
+  roofline:
+    func: tileops._perf.formulas.moe_grouped_gemm_block_scaled_roofline
 
 MoEGroupedGEMMMXFP4FwdOp:
   # MoEGroupedGEMMFP8FwdOp with MXFP4 weights, as DeepSeek-V4-Flash fp4_gemm per expert:
@@ -731,5 +774,203 @@ MoEGroupedGEMMMXFP4FwdOp:
   - {N: 4096, K: 2048, E: 32, sizes: 'balanced_sizes(3072, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, dtype_cases: [{S: float8_e8m0fnu}], label: dsv4-ep8-4k-down}
   - {N: 4096, K: 4096, E: 32, sizes: 'balanced_sizes(24576, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, dtype_cases: [{S: float8_e8m0fnu}], label: dsv4-ep8-32k-up}
   - {N: 4096, K: 2048, E: 32, sizes: 'balanced_sizes(24576, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, dtype_cases: [{S: float8_e8m0fnu}], label: dsv4-ep8-32k-down}
+  - {N: 4096, K: 2048, E: 256, P: 6, sizes: 'balanced_sizes(6, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-dec-e256-down, dtype_cases: [{S: float8_e8m0fnu}]}
+  - {N: 4096, K: 4096, E: 256, P: 6, sizes: 'balanced_sizes(6, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-dec-e256-up, dtype_cases: [{S: float8_e8m0fnu}]}
+  - {N: 4096, K: 2048, E: 256, P: 24576, sizes: 'balanced_sizes(24576, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-pre4k-down, dtype_cases: [{S: float8_e8m0fnu}]}
+  - {N: 4096, K: 4096, E: 256, P: 24576, sizes: 'balanced_sizes(24576, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-pre4k-up, dtype_cases: [{S: float8_e8m0fnu}]}
+  - {N: 4096, K: 2048, E: 256, P: 3072, sizes: 'balanced_sizes(3072, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-pre512-down, dtype_cases: [{S: float8_e8m0fnu}]}
+  - {N: 4096, K: 4096, E: 256, P: 3072, sizes: 'balanced_sizes(3072, 256)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, label: dsv4-b1-pre512-up, dtype_cases: [{S: float8_e8m0fnu}]}
   roofline:
     func: tileops._perf.formulas.moe_grouped_gemm_block_scaled_roofline
+
+
+MoEPrePermuteWithScalesFwdOp:
+  # Groups each route's row by expert; the rows also carry the scales applied to them later:
+  # hidden_scales, the per-group scales of quantized hidden states, are copied with their
+  # token's rows; topk_weights come back in row order, as DeepSeek-V4-Flash Expert.forward
+  # scales the SwiGLU output of each row by its route's weight. An aligned layout's padding
+  # rows are zero in both.
+  family: moe
+  status: implemented
+  ref_api: vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_permute
+  signature:
+    types:
+      LayoutMetadata:
+        params: {layout: MGroupedLayout, E: Dim, P: Dim}
+        match: layout
+        cases:
+        - {when: {contiguous: {metadata_kind: physical_psum}}, is: "[E]"}
+        - {when: {contiguous: {metadata_kind: per_row}}, is: "[P]"}
+    forall: {T: Dim, H: Dim, K: Dim, G: Dim, D: "DType[float16 | bfloat16 | float8_e4m3fn]", S: "DType[float32 | float8_e8m0fnu]"}
+    params:
+      layout: {type: MGroupedLayout}
+      num_local_experts: {type: int}
+    inputs:
+      hidden_states: {dtype: D, shape: "[T, H]", contiguous: true}
+      local_expert_ids: {dtype: int32, shape: "[T, K]", contiguous: true, values: "topk_ids(T, K, num_local_experts)", requires: ["in_range(0, num_local_experts)"]}
+      hidden_scales: {dtype: S, shape: "[T, G]", type: "Tensor | None", default: null, contiguous: true}
+      topk_weights: {dtype: float32, shape: "[T, K]", type: "Tensor | None", default: null, contiguous: true}
+    let:
+      P: "moe.capacity(layout, T * K, num_local_experts)"
+    outputs:
+      expert_input: {dtype: D, shape: "[P, H]", contiguous: true}
+      layout_metadata: {dtype: int32, shape: "LayoutMetadata[layout, num_local_experts, P]", contiguous: true}
+      inverse_indices: {dtype: int32, shape: "[T * K]", contiguous: true}
+      expert_scales: {dtype: S, shape: "[P, G]", contiguous: true, nullable: "present(hidden_scales)"}
+      expert_weights: {dtype: float32, shape: "[P]", contiguous: true, nullable: "present(topk_weights)"}
+    shape_rules:
+    # A masked slab holds at most max_m routes per expert, which the ids do not promise.
+    - "layout.kind == 'contiguous'"
+    - "num_local_experts > 0"
+    - "T > 0"
+    - "K > 0"
+  workloads:
+  - {T: 32, H: 128, K: 2, num_local_experts: 4, some: [topk_weights], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float16}, {D: bfloat16}], label: "decode-t32"}
+  - {T: 512, H: 128, K: 2, G: 1, num_local_experts: 4, some: [hidden_scales], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float8_e4m3fn, S: float32}], label: "prefill-t512"}
+  - {T: 32, H: 128, K: 2, num_local_experts: 4, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float16}, {D: bfloat16}], label: "decode-t32-ids-only"}
+  - {T: 512, H: 128, K: 2, num_local_experts: 4, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float16}, {D: bfloat16}], label: "prefill-t512-ids-only"}
+  - {T: 100, H: 7168, K: 8, num_local_experts: 32, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float16}, {D: bfloat16}], label: "ds-v3-ep8-t100"}
+  - {T: 1, H: 2048, K: 8, num_local_experts: 16, layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: bfloat16}], label: qwen3-30b-ep8-b1}
+  # DeepSeek-V4-Flash: FP8 rows of hidden 4096 under 1x128 e8m0 scales, top 6 of 256 experts,
+  # and the routing weights the routed SwiGLU applies, at a decode token and a 4096-token prefill.
+  - {T: 1, H: 4096, K: 6, G: 32, num_local_experts: 256, some: [hidden_scales, topk_weights], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float8_e4m3fn, S: float8_e8m0fnu}], label: dsv4-flash-t1}
+  - {T: 4096, H: 4096, K: 6, G: 32, num_local_experts: 256, some: [hidden_scales, topk_weights], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float8_e4m3fn, S: float8_e8m0fnu}], label: dsv4-flash-t4096}
+  # GLM-5.3-Flash: FP8 rows of hidden 4096 under 1x128 float32 scales, top 8 of 288 experts,
+  # at a decode token.
+  - {T: 1, H: 4096, K: 8, G: 32, num_local_experts: 288, some: [hidden_scales], layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, dtype_cases: [{D: float8_e4m3fn, S: float32}], label: glm-5.3-flash-t1}
+  roofline:
+    # A gather: no arithmetic.
+    flops: "0"
+
+
+IndexedExpertGateUpFP8FwdOp:
+  # output = fp8_quant(swiglu(x @ w_gate_up[topk_ids]^T)) per route, what MoEGroupedGEMMFP8FwdOp,
+  # SiLUAndMulFwdOp and FP8QuantPerTokenGroupFwdOp(128) compute on expert-sorted rows.
+  family: moe
+  status: implemented
+  ref_api: workloads.moe.ref_indexed_gate_up_fp8
+  signature:
+    forall: {T: Dim, H: Dim, F: Dim, E: Dim, K: Dim}
+    params:
+      swiglu_limit: {type: float, default: 0.0}
+      eps: {type: float, default: 1.0e-10}
+    inputs:
+      x: {dtype: float8_e4m3fn, shape: "[T, H]", contiguous: true}
+      x_scale: {dtype: float32, shape: "[T, H // 128]", contiguous: true}
+      w_gate_up: {dtype: float8_e4m3fn, shape: "[E, 2 * F, H]", contiguous: true}
+      w_gate_up_scale: {dtype: float32, shape: "[E, 2 * F // 128, H // 128]", contiguous: true}
+      topk_ids: {dtype: int32, shape: "[T, K]", contiguous: true, values: "topk_ids(T, K, E)", requires: ["in_range(0, E)"]}
+    outputs:
+      codes: {dtype: float8_e4m3fn, shape: "[T, K, F]"}
+      scale: {dtype: float32, shape: "[T, K, F // 128]"}
+    shape_rules:
+    - "T > 0"
+    - "K > 0"
+    - "H > 0 and H % 128 == 0"
+    - "F > 0 and F % 128 == 0"
+    - "swiglu_limit >= 0"
+    - "eps > 0"
+  workloads:
+  # GLM-5.3-Flash's routed experts at batch-1 decode.
+  - {T: 1, E: 288, K: 8, H: 4096, F: 2048, swiglu_limit: 10.0, eps: 1.0e-4, label: glm5-b1-dec}
+  # The extents of DeepSeek-V3 and Qwen3-235B-A22B at batch-1 decode, their FFN without a clamp.
+  - {T: 1, E: 256, K: 8, H: 7168, F: 2048, label: ds-v3-b1-dec}
+  - {T: 1, E: 128, K: 8, H: 4096, F: 1536, label: qwen3-235b-b1-dec}
+  roofline:
+    func: "tileops._perf.formulas.indexed_expert_gate_up_fp8_roofline"
+
+
+IndexedExpertDownFP8FwdOp:
+  # output = sum_k topk_weights[k] * (x[k] @ w_down[topk_ids[k]]^T) + residual, what
+  # MoEGroupedGEMMFP8FwdOp and MoEPostPermuteFwdOp compute on expert-sorted rows.
+  family: moe
+  status: implemented
+  ref_api: workloads.moe.ref_indexed_down_fp8
+  signature:
+    forall: {T: Dim, H: Dim, F: Dim, E: Dim, K: Dim}
+    params: {}
+    inputs:
+      x: {dtype: float8_e4m3fn, shape: "[T, K, F]", contiguous: true}
+      x_scale: {dtype: float32, shape: "[T, K, F // 128]", contiguous: true}
+      w_down: {dtype: float8_e4m3fn, shape: "[E, H, F]", contiguous: true}
+      w_down_scale: {dtype: float32, shape: "[E, H // 128, F // 128]", contiguous: true}
+      topk_weights: {dtype: float32, shape: "[T, K]", contiguous: true}
+      topk_ids: {dtype: int32, shape: "[T, K]", contiguous: true, values: "topk_ids(T, K, E)", requires: ["in_range(0, E)"]}
+      residual: {dtype: bfloat16, shape: "[T, H]", type: "Tensor | None", default: null, kw_only: true, contiguous: true}
+    outputs:
+      output: {dtype: bfloat16, shape: "[T, H]", buffer: out, contiguous: true}
+    shape_rules:
+    - "T > 0"
+    - "K > 0"
+    - "H > 0 and H % 128 == 0"
+    - "F > 0 and F % 128 == 0"
+  workloads:
+  - {T: 1, E: 288, K: 8, H: 4096, F: 2048, some: [residual], label: glm5-b1-dec}
+  - {T: 1, E: 256, K: 8, H: 7168, F: 2048, label: ds-v3-b1-dec}
+  - {T: 1, E: 128, K: 8, H: 4096, F: 1536, label: qwen3-235b-b1-dec}
+  roofline:
+    func: "tileops._perf.formulas.indexed_expert_down_fp8_roofline"
+
+
+MoEGroupedGateUpFP8FwdOp:
+  # codes, scale = fp8_quant(swiglu(a @ b[g]^T)) per expert's rows: what MoEGroupedGEMMFP8FwdOp,
+  # SiLUAndMulFwdOp and FP8QuantPerTokenGroupFwdOp(128) compute in turn on contiguous expert
+  # rows, b holding each expert's gate rows then its up rows.
+  family: moe
+  status: implemented
+  ref_api: workloads.moe.ref_moe_grouped_gate_up_fp8
+  signature:
+    types:
+      LayoutMetadata:
+        params: {layout: MGroupedLayout, E: Dim, P: Dim}
+        match: layout
+        cases:
+        - {when: {contiguous: {metadata_kind: physical_psum}}, is: "[E]"}
+        - {when: {contiguous: {metadata_kind: per_row}}, is: "[P]"}
+    forall:
+      P: Dim
+      K: Dim
+      N: Dim
+      E: Dim
+      # Each expert's rows; read only by `values`.
+      sizes: "Seq[Int]"
+    params:
+      layout: {type: MGroupedLayout}
+      swiglu_limit: {type: float, default: 0.0}
+      eps: {type: float, default: 1.0e-10}
+    inputs:
+      a: {dtype: float8_e4m3fn, shape: "[P, K]", contiguous: true}
+      a_scale: {dtype: float32, shape: "[P, K // 128]"}
+      b: {dtype: float8_e4m3fn, shape: "[E, N, K]", contiguous: true}
+      b_scale: {dtype: float32, shape: "[E, N // 128, K // 128]"}
+      layout_metadata:
+        dtype: int32
+        shape: "LayoutMetadata[layout, E, P]"
+        contiguous: true
+        values: "moe.routed_metadata(layout, E, sizes)"
+        requires: ["moe.layout_valid(layout, R, E)"]
+    let:
+      # Materialized rows of `a`.
+      R: "P"
+    shape_rules:
+    - "layout.kind == 'contiguous'"
+    - "E > 0"
+    - "K % 128 == 0"
+    # Each output group of 128 columns reads 128 gate rows and 128 up rows.
+    - "N % 256 == 0"
+    - "layout.packing == 'tight' or P % layout.alignment == 0"
+    - "swiglu_limit >= 0"
+    - "eps > 0"
+    outputs:
+      codes: {dtype: float8_e4m3fn, shape: "[P, N // 2]"}
+      scale: {dtype: float32, shape: "[P, N // 256]"}
+  workloads:
+  # GLM-5.3-Flash's routed gate/up projection in prefill: top 8 of 288 experts over 1024 and
+  # 4096 tokens, in tight runs.
+  - {N: 4096, K: 4096, E: 288, P: 8192, sizes: 'balanced_sizes(8192, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, swiglu_limit: 10.0, eps: 1.0e-4, label: glm5-prefill-t1024}
+  - {N: 4096, K: 4096, E: 288, P: 32768, sizes: 'balanced_sizes(32768, 288)', layout: {contiguous: {packing: tight, metadata_kind: physical_psum, alignment: 1}}, swiglu_limit: 10.0, eps: 1.0e-4, label: glm5-prefill-t4096}
+  # DeepSeek-V3's gate/up projection under EP8 in DeepGEMM's contiguous layout, its FFN
+  # without a clamp.
+  - {N: 4096, K: 7168, E: 32, sizes: 'balanced_sizes(4096, 32)', layout: {contiguous: {packing: aligned, metadata_kind: per_row, alignment: 128}}, label: ds-v3-ep8-prefill-up}
+  roofline:
+    func: tileops._perf.formulas.moe_grouped_gate_up_fp8_roofline

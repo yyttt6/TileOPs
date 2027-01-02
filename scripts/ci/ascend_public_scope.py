@@ -1,6 +1,8 @@
-"""Ascend nightly and CI public inventory, pinned to the November 25 upstream manifest."""
+"""Ascend nightly and CI public inventory, including additive upstream extensions."""
 
-UPSTREAM_REVISION = "2aa61fbff7bb7bcc778c8554d720543df293ab66"
+# The manifest union retains older Ascend entries absent from the newer NV tree.
+ORIGINAL_SCOPE_REVISION = "2aa61fbff7bb7bcc778c8554d720543df293ab66"
+UPSTREAM_REVISION = "895a3bd4af7095f11c9fa4550c4ddcc00de21b2a"
 
 PUBLIC_OPERATORS = frozenset(
     [
@@ -23,12 +25,14 @@ PUBLIC_OPERATORS = frozenset(
         "AvgPool3dFwdOp",
         "BMMFP8FwdOp",
         "BMMFwdOp",
+        "BMMW8A16FwdOp",
         "BatchNormBwdOp",
         "BatchNormFwdOp",
         "BitwiseAndFwdOp",
         "BitwiseNotFwdOp",
         "BitwiseOrFwdOp",
         "BitwiseXorFwdOp",
+        "BlockIndexPrepareFwdOp",
         "CausalConv1dFwdOp",
         "CausalConv1dUpdateFwdOp",
         "CeilFwdOp",
@@ -61,6 +65,7 @@ PUBLIC_OPERATORS = frozenset(
         "Expm1FwdOp",
         "FFTC2CFwdOp",
         "FP4QuantPerGroupFwdOp",
+        "FP8LightningIndexQueryFwdOp",
         "FP8LightningIndexerFwdOp",
         "FP8QuantPerBlockFwdOp",
         "FP8QuantPerTokenGroupFwdOp",
@@ -69,10 +74,12 @@ PUBLIC_OPERATORS = frozenset(
         "FusedAddLayerNormFwdOp",
         "FusedAddRMSNormFwdOp",
         "FusedAddRMSNormPerTokenQuantFwdOp",
+        "FusedGatedDeltaNetDecodeFwdOp",
         "FusedMoEExpertsFwdOp",
         "FusedMoEFwdOp",
         "FusedMoESharedExpertFwdOp",
         "FusedQKNormRoPEFwdOp",
+        "FusedRMSNormRoPEFwdOp",
         "FusedTopKFwdOp",
         "GDNFwdOp",
         "GELUAndMulFwdOp",
@@ -92,6 +99,9 @@ PUBLIC_OPERATORS = frozenset(
         "GQAPagedFwdOp",
         "GQAVarlenFwdOp",
         "GatedPoolCompressFwdOp",
+        "GatedResidualMixFwdOp",
+        "GatedResidualProjectionFwdOp",
+        "GatedStreamMeanFwdOp",
         "GeFwdOp",
         "GroupNormFwdOp",
         "GroupedGEMMFwdOp",
@@ -102,6 +112,7 @@ PUBLIC_OPERATORS = frozenset(
         "HardtanhFwdOp",
         "HyperConnectionHeadFwdOp",
         "HyperConnectionPostFwdOp",
+        "HyperConnectionPostPreFwdOp",
         "HyperConnectionPreFwdOp",
         "INT4QuantPerGroupFwdOp",
         "INT8DequantPerBlockFwdOp",
@@ -110,7 +121,11 @@ PUBLIC_OPERATORS = frozenset(
         "INT8QuantPerChannelFwdOp",
         "INT8QuantPerTensorFwdOp",
         "INT8QuantPerTokenGroupFwdOp",
+        "IndexedAttentionDecodeFwdOp",
+        "IndexedExpertDownFP8FwdOp",
+        "IndexedExpertGateUpFP8FwdOp",
         "IndexedExpertMLPFwdOp",
+        "IndexedMoEResidualFwdOp",
         "InstanceNormFwdOp",
         "IsfiniteFwdOp",
         "IsinfFwdOp",
@@ -156,9 +171,12 @@ PUBLIC_OPERATORS = frozenset(
         "MoEGroupedGEMMFP8FwdOp",
         "MoEGroupedGEMMFwdOp",
         "MoEGroupedGEMMMXFP4FwdOp",
+        "MoEGroupedGateUpFP8FwdOp",
         "MoEPermuteAlignFwdOp",
         "MoEPostPermuteFwdOp",
         "MoEPrePermuteFwdOp",
+        "MoEPrePermuteWithScalesFwdOp",
+        "MoEResidualMergeFwdOp",
         "MulFwdOp",
         "NGramHashFwdOp",
         "NSACompressedVarlenFwdOp",
@@ -175,8 +193,10 @@ PUBLIC_OPERATORS = frozenset(
         "RMSNormFwdOp",
         "RMSNormGatedFwdOp",
         "ReLUFwdOp",
+        "ReLUIndexScoresFwdOp",
         "ReciprocalFwdOp",
         "RemainderFwdOp",
+        "ResidualStreamInjectFwdOp",
         "RoPECosSinFwdOp",
         "RoPEFwdOp",
         "RoPELlama31FwdOp",
@@ -234,5 +254,5 @@ def require_full_inventory(operators):
     present = set(operators)
     if present != PUBLIC_OPERATORS:
         raise ValueError(
-            f"Ascend inventory differs from {UPSTREAM_REVISION}: missing={sorted(PUBLIC_OPERATORS - present)}, unexpected={sorted(present - PUBLIC_OPERATORS)}"
+            f"Ascend union through {UPSTREAM_REVISION} differs from the registered inventory: missing={sorted(PUBLIC_OPERATORS - present)}, unexpected={sorted(present - PUBLIC_OPERATORS)}"
         )

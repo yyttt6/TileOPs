@@ -29,6 +29,18 @@ class FP8QuantPerTokenGroupFwdOp(Op):
     kernel_types: ClassVar[Mapping[str, type[Kernel]]] = {"fp8_quant_kernel": FP8QuantKernel}
     interfaces: ClassVar[Mapping[str, type[KernelInterface]]] = {"fp8_quant": FP8QuantFwdInterface}
 
+    def __new__(cls, *args, target: Target = None, **kwargs):
+        """An explicit group size selects the general last-axis interface.
+
+        Without it the four-dimensional index operator keeps its original
+        call, two results, and registered torch operator schema.
+        """
+        if args or "group_size" in kwargs:
+            from tileops._ops.quantization import grouped_fp8
+
+            return grouped_fp8.FP8QuantPerTokenGroupFwdOp(*args, target=target, **kwargs)
+        return super().__new__(cls)
+
     def __init__(
         self,
         *,

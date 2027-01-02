@@ -4,6 +4,11 @@ import torch
 
 from benchmarks._cases import Entry
 from benchmarks.api import Implementation
+from workloads.fp8_experts import (
+    IndexedExpertDownFP8Workload,
+    IndexedExpertGateUpFP8Workload,
+    MoEGroupedGateUpFP8Workload,
+)
 from workloads.moe import (
     FusedMoESharedExpertWorkload,
     FusedMoEWorkload,
@@ -16,6 +21,7 @@ from workloads.moe import (
     MoEGroupedGEMMWorkload,
     MoEPermuteAlignWorkload,
     MoEPostPermuteWorkload,
+    MoEPrePermuteWithScalesWorkload,
     MoEPrePermuteWorkload,
     SharedExpertMLPWorkload,
 )
@@ -33,13 +39,19 @@ def _private_output(op, case) -> Implementation:
 
 def _topk_inputs(workload) -> tuple:
     """The router logits, and the correction bias only where the call passes one."""
-    gating_output, correction_bias = workload.gen_inputs()
+    gating_output, correction_bias, expert_ids = workload.gen_inputs()
+    if expert_ids is not None:
+        return gating_output, correction_bias, expert_ids
     return (gating_output,) if correction_bias is None else (gating_output, correction_bias)
 
 
 ENTRIES = {
     "FusedTopKFwdOp": Entry(FusedTopKWorkload, inputs=_topk_inputs),
     "MoEPermuteAlignFwdOp": Entry(MoEPermuteAlignWorkload),
+    "IndexedExpertGateUpFP8FwdOp": Entry(IndexedExpertGateUpFP8Workload),
+    "IndexedExpertDownFP8FwdOp": Entry(IndexedExpertDownFP8Workload),
+    "MoEGroupedGateUpFP8FwdOp": Entry(MoEGroupedGateUpFP8Workload),
+    "MoEPrePermuteWithScalesFwdOp": Entry(MoEPrePermuteWithScalesWorkload),
     "MoEPrePermuteFwdOp": Entry(MoEPrePermuteWorkload),
     "MoEPostPermuteFwdOp": Entry(MoEPostPermuteWorkload),
     "MoEGroupedGEMMFwdOp": Entry(MoEGroupedGEMMWorkload),

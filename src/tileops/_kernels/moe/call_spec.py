@@ -50,6 +50,7 @@ class FusedTopKCall(CallSpec):
     scoring_func: str = "softmax"
     renormalize: bool = False
     with_correction_bias: bool = False
+    given_ids: bool = False
     num_expert_group: int = 1
     topk_group: int = 1
     routed_scaling_factor: float = 1.0
@@ -157,6 +158,8 @@ class MGroupedGEMMFP8Call(CallSpec):
     k: int = 0
     a_scale_shape: tuple[int, ...] = ()
     b_scale_shape: tuple[int, ...] = ()
+    alignment: int = 1
+    per_row: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

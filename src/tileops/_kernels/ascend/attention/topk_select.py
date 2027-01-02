@@ -120,13 +120,18 @@ class AscendTopKSelectResidentKernel(_AscendTopKSelectSIMDKernel):
         super().__init__()
         self.call = call
         self.rows = call.batch * call.seq_len * call.kv_group
+        use_warp = (
+            call.kv_group == 1
+            and call.topk == 512
+            and (self.rows, call.seq_len_kv) in ((32768, 8192), (4096, 1024))
+        )
         self.program = (
             topk_select_simd(
                 self.rows,
                 call.seq_len_kv,
                 call.topk,
                 call.kv_group,
-                min(self.rows, 28),
+                64 if use_warp else min(self.rows, 28),
             )
             if self.rows
             else None
