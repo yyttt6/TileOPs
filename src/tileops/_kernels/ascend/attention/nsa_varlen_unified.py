@@ -12,7 +12,6 @@ from tileops._kernels.ascend.attention.nsa_common import (
     VECTOR_LANES,
     calibrated_cube_blocks,
     check_inputs,
-    normalize_cast_rows,
 )
 from tileops._kernels.attention.call_spec import NSACall, NSAFwdInterface
 from tileops._kernels.kernel_base import Kernel
@@ -66,7 +65,10 @@ def _make_nsa_varlen_kernel(
     assert num_blocks > 0, "num_blocks must be positive"
     head_tile = 16
     vector_rows = 8
-    key_tile = 32
+    # With multiple slots, each vector core stages one 32-key block. A pair
+    # fills the 64 lanes of one softmax vector and shares a single QK/PV pass.
+    pack = 1 if selected_blocks == 1 else 2
+    key_tile = block_size * pack
     softmax_tile = VECTOR_LANES
     kv_versions = 2 if selected_blocks > 1 else 1
     tokens = T.dynamic("tokens")
@@ -74,15 +76,53 @@ def _make_nsa_varlen_kernel(
     tasks = tokens * heads_kv
     grid = T.min(num_blocks, tasks)
     steps = T.ceildiv(tasks, grid)
-    normalize = normalize_cast_rows(vector_rows, dim, dtype)
+
+    # Compute the eight reciprocals in one vector division and reuse across columns.
+    @T.macro
+    def normalize(src, total, inv, dst):
+        with T.SimdVF():
+            rows = T.simd.pset(32, "PAT_VL8")
+            one = T.simd.vdup(T.float32(1.0), "float32", rows)
+            den = T.simd.vld(total[0])
+            active = T.simd.vcmps(den, T.float32(0), rows, op="gt")
+            safe = T.simd.vsel(den, one, active)
+            reciprocal = T.simd.vdiv(one, safe, rows, precision="exact")
+            T.simd.vsts(inv[0], reciprocal, rows, dist="NORM_B32", extent=vector_rows)
+        with T.SimdVF():
+            mask = T.simd.pset(32, "PAT_ALL")
+            zero = T.simd.vdup(T.float32(0), "float32", mask)
+            for r in T.serial(vector_rows):
+                factor = T.simd.vld(inv[r], dist="BRC_B32")
+                denom = T.simd.vld(total[r], dist="BRC_B32")
+                positive = T.simd.vcmps(denom, T.float32(0), mask, op="gt")
+                for j in T.serial(dim // VECTOR_LANES):
+                    val = T.simd.vld(src[r, j * VECTOR_LANES])
+                    scaled = T.simd.vmul(val, factor, mask)
+                    normalized = T.simd.vsel(scaled, zero, positive)
+                    packed = T.simd.vcvt(normalized, dtype, mask, round="ROUND_R", sat=False)
+                    T.simd.vsts(
+                        dst[r, j * VECTOR_LANES], packed, mask, dist="PK_B32", extent=VECTOR_LANES
+                    )
 
     @T.macro
-    def softmax_simd(scores, maximum, alpha, block_sum, probabilities, valid, first):
+    def softmax_simd(
+        scores, maximum, alpha, denominator, probabilities, valid, second_valid, first
+    ):
         with T.SimdVF():
             full = T.simd.pset(32, "PAT_ALL")
             one = T.simd.pset(32, "PAT_VL1")
             lanes = T.simd.vci(0, "int32")
-            valid_mask = T.simd.vcmps(lanes, T.cast(valid, "int32"), full, op="lt")
+            # Either half can be empty or end at a different causal boundary.
+            if pack == 2:
+                primary = T.simd.vcmps(lanes, T.int32(32), full, op="lt")
+                bound = T.simd.vsel(
+                    T.simd.vdup(T.cast(valid, "int32"), "int32", full),
+                    T.simd.vdup(T.cast(second_valid, "int32") + 32, "int32", full),
+                    primary,
+                )
+                valid_mask = T.simd.vcmp(lanes, bound, full, op="lt")
+            else:
+                valid_mask = T.simd.vcmps(lanes, T.cast(valid, "int32"), full, op="lt")
             negative_infinity = T.simd.vdup(-T.infinity("float32"), "float32", full)
             for row in T.serial(vector_rows):
                 score = T.simd.vld(scores[row, 0])
@@ -100,35 +140,32 @@ def _make_nsa_varlen_kernel(
                     T.simd.vsts(maximum[row], row_max, one, dist="ONEPT_B32", extent=1)
                 probability = T.simd.vexpdif(masked, row_max, full)
                 total = T.simd.vcadd(probability, full)
-                T.simd.vsts(block_sum[row], total, one, dist="ONEPT_B32", extent=1)
-                converted = T.simd.vcvt(
-                    probability, dtype, full, round="ROUND_R", sat=False, part=0
-                )
+                # Update the running denominator while the rescaling factor is live.
+                if selected_blocks > 1 and not first:
+                    previous = T.simd.alloc_var("float32")
+                    previous = T.simd.vld(denominator[row], dist="BRC_B32")
+                    T.simd.vmadd(previous, factor, total, full)
+                    T.simd.vsts(denominator[row], previous, one, dist="ONEPT_B32", extent=1)
+                else:
+                    T.simd.vsts(denominator[row], total, one, dist="ONEPT_B32", extent=1)
                 store_mask = T.simd.pset(32, "PAT_VL16")
-                T.simd.vsts(
-                    probabilities[row, 0],
-                    converted,
-                    store_mask,
-                    dist="PK_B32",
-                    extent=16,
-                )
-                second_indices = T.simd.vci(16, "int32")
-                second_indices = T.simd.vand(
-                    T.reinterpret(second_indices, "uint32x64"),
-                    T.simd.vdup(T.uint32(63), "uint32", full),
-                    full,
-                )
-                second = T.simd.vselr(probability, second_indices)
-                converted_second = T.simd.vcvt(
-                    second, dtype, full, round="ROUND_R", sat=False, part=0
-                )
-                T.simd.vsts(
-                    probabilities[row, 16],
-                    converted_second,
-                    store_mask,
-                    dist="PK_B32",
-                    extent=16,
-                )
+                for piece in T.unroll(key_tile // 16):
+                    indices = T.simd.vand(
+                        T.reinterpret(T.simd.vci(piece * 16, "int32"), "uint32x64"),
+                        T.simd.vdup(T.uint32(63), "uint32", full),
+                        full,
+                    )
+                    rotated = T.simd.vselr(probability, indices)
+                    converted = T.simd.vcvt(
+                        rotated, dtype, full, round="ROUND_R", sat=False, part=0
+                    )
+                    T.simd.vsts(
+                        probabilities[row, piece * 16],
+                        converted,
+                        store_mask,
+                        dist="PK_B32",
+                        extent=16,
+                    )
 
     @T.prim_func
     def main(
@@ -159,7 +196,9 @@ def _make_nsa_varlen_kernel(
             value_tile = T.alloc_shared((vector_rows, dim), "float32")
             result = T.alloc_shared((vector_rows, dim), dtype)
             block_maximum = T.alloc_shared((vector_rows,), "float32")
-            block_sum = T.alloc_shared((vector_rows,), "float32")
+            # A vector load reads a complete register even with only eight live lanes.
+            denominator = T.alloc_shared((VECTOR_LANES,), "float32")
+            inv_den = T.alloc_shared((VECTOR_LANES,), "float32")
             T.annotate_layout(
                 {
                     probabilities: make_ascend_compact_nz_layout(probabilities),
@@ -184,15 +223,15 @@ def _make_nsa_varlen_kernel(
                     value_tile: 1,
                     result: 1,
                     block_maximum: 1,
-                    block_sum: 1,
+                    denominator: 1,
+                    inv_den: 1,
                 }
             )
             if selected_blocks > 1:
                 maximum = T.alloc_shared((vector_rows,), "float32")
-                denominator = T.alloc_shared((vector_rows,), "float32")
                 numerator = T.alloc_shared((vector_rows, dim), "float32")
                 alpha = T.alloc_shared((vector_rows,), "float32")
-                T.annotate_buffer_versions({maximum: 1, denominator: 1, numerator: 1, alpha: 1})
+                T.annotate_buffer_versions({maximum: 1, numerator: 1, alpha: 1})
 
             # Each core maintains its own scalar from the same immutable metadata.
             # Only SPU control writes it; no VF result is shared through a scalar.
@@ -214,38 +253,63 @@ def _make_nsa_varlen_kernel(
 
                     for slot in (
                         T.Pipelined(
-                            T.min(count, selected_blocks),
+                            T.ceildiv(T.min(count, selected_blocks), pack),
                             num_stages=2,
                             annotations={"enable_offset": True},
                         )
                         if selected_blocks > 1
-                        else T.serial(T.min(count, selected_blocks))
+                        else T.serial(1)
                     ):
-                        if slot < count:
-                            block = block_indices[token, kv_head, slot]
+                        if slot * pack < count:
+                            # The multi-slot profiles have even capacity. The last live
+                            # pair can still have only one slot, so mask its partner.
+                            block = block_indices[token, kv_head, slot * pack]
                             start = T.cast(block, "int64") * block_size
-                            if block >= 0 and start < limit:
+                            if pack == 2:
+                                valid = T.if_then_else(
+                                    block >= 0 and start < limit,
+                                    T.cast(T.min(block_size, limit - start), "int32"),
+                                    0,
+                                )
+                                other = block_indices[token, kv_head, slot * pack + 1]
+                                start_b = T.cast(other, "int64") * block_size
+                                second_valid = T.if_then_else(
+                                    slot * pack + 1 < count and other >= 0 and start_b < limit,
+                                    T.cast(T.min(block_size, limit - start_b), "int32"),
+                                    0,
+                                )
+                                has_rows = valid + second_valid > 0
+                            else:
+                                has_rows = block >= 0 and start < limit
                                 valid = T.min(key_tile, limit - start)
+                                second_valid = 0
+                            if has_rows:
                                 with T.Stage(0) if selected_blocks > 1 else nullcontext():
-                                    if valid == key_tile:
+                                    if pack == 1 and valid == key_tile:
                                         load_start = begin + T.cast(start, "int32")
-                                        # Complete blocks bypass UB staging.
                                         T.copy(
-                                            k[load_start : load_start + key_tile, kv_head, :],
-                                            k_l1,
+                                            k[load_start : load_start + key_tile, kv_head, :], k_l1
                                         )
                                         T.copy(
-                                            v[load_start : load_start + key_tile, kv_head, :],
-                                            v_l1,
+                                            v[load_start : load_start + key_tile, kv_head, :], v_l1
                                         )
                                     else:
-                                        local_start = sid * (key_tile // 2)
-                                        local_valid = T.max(
-                                            0, T.min(key_tile // 2, valid - local_start)
-                                        )
-                                        load_start = begin + T.cast(start, "int32") + local_start
-                                        # Zero only missing rows; DMA reads exactly the
-                                        # valid prefix, including the last request's tail.
+                                        if pack == 2:
+                                            local_valid = T.if_then_else(
+                                                sid == 0, valid, second_valid
+                                            )
+                                            local_offset = T.if_then_else(sid == 0, start, start_b)
+                                            load_start = begin + T.cast(local_offset, "int32")
+                                        else:
+                                            local_start = sid * (key_tile // 2)
+                                            local_valid = T.max(
+                                                0, T.min(key_tile // 2, valid - local_start)
+                                            )
+                                            load_start = (
+                                                begin + T.cast(start, "int32") + local_start
+                                            )
+                                        # Never read masked values from another request. They
+                                        # can contain NaNs even when their weight is zero.
                                         if local_valid < key_tile // 2:
                                             with T.SimdVF():
                                                 zero_bits = T.simd.vdup(T.uint32(0), "uint32")
@@ -304,9 +368,10 @@ def _make_nsa_varlen_kernel(
                                                 scores,
                                                 maximum,
                                                 alpha,
-                                                block_sum,
+                                                denominator,
                                                 probabilities,
                                                 valid,
+                                                second_valid,
                                                 True,
                                             )
                                         else:
@@ -314,9 +379,10 @@ def _make_nsa_varlen_kernel(
                                                 scores,
                                                 maximum,
                                                 alpha,
-                                                block_sum,
+                                                denominator,
                                                 probabilities,
                                                 valid,
+                                                second_valid,
                                                 False,
                                             )
                                     else:
@@ -324,9 +390,10 @@ def _make_nsa_varlen_kernel(
                                             scores,
                                             block_maximum,
                                             block_maximum,
-                                            block_sum,
+                                            denominator,
                                             probabilities,
                                             valid,
+                                            second_valid,
                                             True,
                                         )
                                     T.dual_copy(probabilities[:vector_rows, :], p_l1)
@@ -338,53 +405,15 @@ def _make_nsa_varlen_kernel(
                                         transpose_B=False,
                                         clear_accum=True,
                                     )
-                                    T.dual_copy(value_l0c, value_tile)
                                     if selected_blocks > 1:
                                         if seen_epoch == 0:
-                                            with T.SimdVF():
-                                                full = T.simd.pset(32, "PAT_ALL")
-                                                one = T.simd.pset(32, "PAT_VL1")
-                                                for h in T.serial(vector_rows):
-                                                    block_total = T.simd.vld(
-                                                        block_sum[h], dist="BRC_B32"
-                                                    )
-                                                    T.simd.vsts(
-                                                        denominator[h],
-                                                        block_total,
-                                                        one,
-                                                        dist="ONEPT_B32",
-                                                        extent=1,
-                                                    )
-                                                    for part in T.serial(dim // VECTOR_LANES):
-                                                        value = T.simd.vld(
-                                                            value_tile[h, part * VECTOR_LANES]
-                                                        )
-                                                        T.simd.vsts(
-                                                            numerator[h, part * VECTOR_LANES],
-                                                            value,
-                                                            full,
-                                                        )
+                                            T.dual_copy(value_l0c, numerator)
                                         else:
+                                            T.dual_copy(value_l0c, value_tile)
                                             with T.SimdVF():
                                                 full = T.simd.pset(32, "PAT_ALL")
-                                                one = T.simd.pset(32, "PAT_VL1")
                                                 for h in T.serial(vector_rows):
                                                     rescale = T.simd.vld(alpha[h], dist="BRC_B32")
-                                                    block_total = T.simd.vld(
-                                                        block_sum[h], dist="BRC_B32"
-                                                    )
-                                                    total = T.simd.alloc_var("float32")
-                                                    total = T.simd.vld(
-                                                        denominator[h], dist="BRC_B32"
-                                                    )
-                                                    T.simd.vmadd(total, rescale, block_total, full)
-                                                    T.simd.vsts(
-                                                        denominator[h],
-                                                        total,
-                                                        one,
-                                                        dist="ONEPT_B32",
-                                                        extent=1,
-                                                    )
                                                     for part in T.serial(dim // VECTOR_LANES):
                                                         value = T.simd.vld(
                                                             value_tile[h, part * VECTOR_LANES]
@@ -401,6 +430,8 @@ def _make_nsa_varlen_kernel(
                                                             accumulated,
                                                             full,
                                                         )
+                                    else:
+                                        T.dual_copy(value_l0c, value_tile)
                                     seen_epoch = 1
 
                     if seen_epoch == 0:
@@ -411,9 +442,9 @@ def _make_nsa_varlen_kernel(
                             for row in T.serial(vector_rows):
                                 T.simd.vsts(result[row, 0], zero, mask, dist="NORM_B16", extent=dim)
                     elif selected_blocks == 1:
-                        normalize(value_tile, block_sum, result)
+                        normalize(value_tile, denominator, inv_den, result)
                     else:
-                        normalize(numerator, denominator, result)
+                        normalize(numerator, denominator, inv_den, result)
                     T.dual_copy(result, output[token, head_start : head_start + head_tile, :])
 
     return main
